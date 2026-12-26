@@ -1310,9 +1310,30 @@ impl ToolCallError {
     }
 }
 
+/// Keep a rejected restore's safe Core envelope independent of the operation,
+/// requested session name and any secondary settlement diagnostics.
+fn restore_rejected_tool_error(error: &SessionError) -> Option<ToolCallError> {
+    let error = error.primary_error();
+    error.is_restore_rejected().then(|| {
+        ToolCallError::new(
+            meerkat_contracts::error::session_transport_error_code(error).jsonrpc_code(),
+            error.to_string(),
+            meerkat_contracts::error::session_error_details(error),
+        )
+    })
+}
+
+fn session_operation_tool_error(error: SessionError, context: &str) -> ToolCallError {
+    restore_rejected_tool_error(&error)
+        .unwrap_or_else(|| ToolCallError::internal(format!("{context}: {error}")))
+}
+
 /// A refused session-owner wake (or a refused standalone attach of a mob
 /// member's session), in its typed wire form.
 fn session_owner_wake_tool_error(error: SessionError) -> ToolCallError {
+    if let Some(typed) = restore_rejected_tool_error(&error) {
+        return typed;
+    }
     let wire = meerkat_contracts::WireError::from(error);
     ToolCallError::new(wire.code.jsonrpc_code(), wire.message, wire.details)
 }
@@ -1335,7 +1356,7 @@ fn mob_member_session_tool_error(
 /// `kind = "session_hosting_unavailable"`), and one whose durable tail is
 /// withheld from resume (`SESSION_DURABLE_TAIL_HELD_FOR_RECOVERY` and the
 /// other durable holds, with the typed `durable_resume_hold` payload; the
-/// content is retained); anything else is internal.
+/// content is retained). Restore rejections retain their safe details.
 fn prepare_session_tool_error(error: SessionError) -> ToolCallError {
     // A hosting refusal, and a session whose durable tail is withheld from
     // resume (its content retained), keep their typed wire form.
@@ -1347,7 +1368,7 @@ fn prepare_session_tool_error(error: SessionError) -> ToolCallError {
         let wire = meerkat_contracts::WireError::from(error);
         return ToolCallError::new(wire.code.jsonrpc_code(), wire.message, wire.details);
     }
-    ToolCallError::internal(format!("Failed to prepare session: {error}"))
+    session_operation_tool_error(error, "Failed to prepare session")
 }
 
 fn map_config_runtime_error(err: ConfigRuntimeError) -> ToolCallError {
@@ -3138,11 +3159,13 @@ fn account_model_refused_tool_error(error: &SessionError) -> Option<ToolCallErro
 }
 
 /// The tool error of a failure this server answers with typed data: a
-/// refused `reasoning_effort` level, a model the account behind the route
-/// does not serve, or a build that provider authentication prevented.
+/// rejected restore, a refused `reasoning_effort` level, a model the account
+/// behind the route does not serve, or a build that provider authentication
+/// prevented.
 /// `None` for any other error.
 fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
-    reasoning_effort_refused_tool_error(error)
+    restore_rejected_tool_error(error)
+        .or_else(|| reasoning_effort_refused_tool_error(error))
         .or_else(|| account_model_refused_tool_error(error))
         .or_else(|| provider_auth_tool_error(error))
 }
@@ -3325,6 +3348,10 @@ fn post_commit_session_created_error(
     // prevented keep their typed form; the data also names the session
     // this call created, as its other failures do.
     if let Some(mut typed) = typed_session_tool_error(err) {
+        // A rejected restore cannot promise a resumable session.
+        if err.is_restore_rejected() {
+            return typed;
+        }
         if let Some(Value::Object(data)) = typed.data.as_mut() {
             data.insert("session_id".to_string(), json!(session_id.to_string()));
             data.insert("session_ref".to_string(), json!(session_id.to_string()));
@@ -3801,9 +3828,7 @@ pub async fn handle_tools_call_with_notifier(
         "meerkat_read" => {
             let input: MeerkatSessionIdInput = serde_json::from_value(arguments.clone())
                 .map_err(|e| ToolCallError::invalid_params(format!("Invalid arguments: {e}")))?;
-            handle_meerkat_read(state, input)
-                .await
-                .map_err(ToolCallError::internal)
+            handle_meerkat_read(state, input).await
         }
         "meerkat_sessions" => {
             let input: MeerkatSessionListInput = serde_json::from_value(arguments.clone())
@@ -3834,9 +3859,7 @@ pub async fn handle_tools_call_with_notifier(
         "meerkat_interrupt" => {
             let input: MeerkatSessionIdInput = serde_json::from_value(arguments.clone())
                 .map_err(|e| ToolCallError::invalid_params(format!("Invalid arguments: {e}")))?;
-            handle_meerkat_interrupt(state, input)
-                .await
-                .map_err(ToolCallError::internal)
+            handle_meerkat_interrupt(state, input).await
         }
         "meerkat_archive" => {
             let input: MeerkatSessionIdInput = serde_json::from_value(arguments.clone())
@@ -5252,34 +5275,34 @@ fn canonical_skill_keys(
 async fn handle_meerkat_read(
     state: &MeerkatMcpState,
     input: MeerkatSessionIdInput,
-) -> Result<Value, String> {
-    let session_id =
-        meerkat::SessionId::parse(&input.session_id).map_err(invalid_session_id_message)?;
+) -> Result<Value, ToolCallError> {
+    let session_id = meerkat::SessionId::parse(&input.session_id)
+        .map_err(|error| ToolCallError::internal(invalid_session_id_message(error)))?;
     let view = state
         .service
         .read(&session_id)
         .await
-        .map_err(|e| format!("Failed to read session: {e}"))?;
+        .map_err(|error| session_operation_tool_error(error, "Failed to read session"))?;
     let payload = json!({
         "session_id": session_id.to_string(),
         "session_ref": meerkat_contracts::format_session_ref(&state.realm_id, &session_id),
         "state": view.state,
         "billing": view.billing
     });
-    wrap_tool_payload(payload)
+    wrap_tool_payload(payload).map_err(ToolCallError::internal)
 }
 
 async fn handle_meerkat_interrupt(
     state: &MeerkatMcpState,
     input: MeerkatSessionIdInput,
-) -> Result<Value, String> {
-    let session_id =
-        meerkat::SessionId::parse(&input.session_id).map_err(invalid_session_id_message)?;
+) -> Result<Value, ToolCallError> {
+    let session_id = meerkat::SessionId::parse(&input.session_id)
+        .map_err(|error| ToolCallError::internal(invalid_session_id_message(error)))?;
     state
         .service
         .read(&session_id)
         .await
-        .map_err(|e| format!("Failed to interrupt session: {e}"))?;
+        .map_err(|error| session_operation_tool_error(error, "Failed to interrupt session"))?;
     match state
         .runtime_adapter
         .hard_cancel_current_run(&session_id, "MCP session interrupt")
@@ -5295,16 +5318,21 @@ async fn handle_meerkat_interrupt(
             | meerkat_runtime::RuntimeDriverError::Destroyed,
         ) => {}
         Err(meerkat_runtime::RuntimeDriverError::NotReady { state }) => {
-            return Err(format!(
+            return Err(ToolCallError::internal(format!(
                 "Failed to interrupt session: runtime is not interruptible while {state}"
-            ));
+            )));
         }
-        Err(e) => return Err(format!("Failed to interrupt session: {e}")),
+        Err(e) => {
+            return Err(ToolCallError::internal(format!(
+                "Failed to interrupt session: {e}"
+            )));
+        }
     }
     wrap_tool_payload(json!({
         "session_id": session_id.to_string(),
         "interrupted": true
     }))
+    .map_err(ToolCallError::internal)
 }
 
 fn interrupt_not_ready_is_noop(state: meerkat_runtime::RuntimeState) -> bool {
@@ -6638,6 +6666,7 @@ pub(crate) enum McpResumeRefusal {
 /// of a rebuild when it is a help session.
 pub(crate) struct McpResumeRecord {
     pub(crate) session: meerkat::Session,
+    metadata: Option<meerkat_core::SessionMetadata>,
     pub(crate) help_session: Option<meerkat::help::HelpSessionNotResumable>,
 }
 
@@ -6645,9 +6674,9 @@ impl McpResumeRecord {
     /// The settings the session was stored with, which a resume builds from.
     pub(crate) fn stored_metadata(
         &self,
-    ) -> Result<meerkat_core::SessionMetadata, McpResumeRefusal> {
-        self.session
-            .session_metadata()
+    ) -> Result<&meerkat_core::SessionMetadata, McpResumeRefusal> {
+        self.metadata
+            .as_ref()
             .ok_or(McpResumeRefusal::NoSessionMetadata)
     }
 
@@ -6657,7 +6686,7 @@ impl McpResumeRecord {
     pub(crate) fn for_rebuild(
         self,
     ) -> Result<(meerkat::Session, meerkat_core::SessionMetadata), McpResumeRefusal> {
-        let stored_metadata = self.stored_metadata()?;
+        let stored_metadata = self.metadata.ok_or(McpResumeRefusal::NoSessionMetadata)?;
         match self.help_session {
             Some(refusal) => Err(McpResumeRefusal::HelpSession(refusal)),
             None => Ok((self.session, stored_metadata)),
@@ -6701,16 +6730,6 @@ pub(crate) async fn load_session_for_mcp_resume(
         .await
         .map_err(McpResumeRefusal::RecordUnreadable)?
         .ok_or(McpResumeRefusal::NotStored)?;
-    // A mob member's session that no mob in this process owns is its mob's to
-    // materialize: a standalone resume would build the member outside its
-    // mob, bypassing its wake. Refused typed; deliver through the mob.
-    if let Some(binding) = session
-        .session_metadata()
-        .and_then(|metadata| metadata.mob_member_binding)
-        && !meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global().owned(session_id)
-    {
-        return Err(McpResumeRefusal::MemberOfAMobNotHostedHere(binding));
-    }
     if service
         .session_archived_by_authority(session_id, &session)
         .await
@@ -6718,11 +6737,28 @@ pub(crate) async fn load_session_for_mcp_resume(
     {
         return Err(McpResumeRefusal::Archived);
     }
+    // The same committed snapshot supplies the member check and rebuild.
+    // A rejected binding can never authorize a standalone resume.
+    let metadata = session
+        .restored_metadata()
+        .map_err(McpResumeRefusal::RecordUnreadable)?;
+    if let Some(binding) = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.mob_member_binding.as_ref())
+        && !meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global().owned(session_id)
+    {
+        return Err(McpResumeRefusal::MemberOfAMobNotHostedHere(binding.clone()));
+    }
+    // Validate before callback staging, admission or runtime replacement.
+    session
+        .validate_for_resume()
+        .map_err(McpResumeRefusal::RecordUnreadable)?;
     // A help session continues only on the live session its help entry
     // point built, where its help tools are.
     let help_session = meerkat::help::HelpSessionNotResumable::check(&session).err();
     Ok(McpResumeRecord {
         session,
+        metadata,
         help_session,
     })
 }
@@ -6738,7 +6774,7 @@ fn mcp_resume_refusal_tool_error(
         McpResumeRefusal::OwnerWake(error) => session_owner_wake_tool_error(error),
         McpResumeRefusal::Prepare(error) => prepare_session_tool_error(error),
         McpResumeRefusal::RecordUnreadable(error) => {
-            ToolCallError::internal(format!("Failed to load session: {error}"))
+            session_operation_tool_error(error, "Failed to load session")
         }
         McpResumeRefusal::NotStored | McpResumeRefusal::Archived => {
             ToolCallError::new(-32004, format!("Session not found: {named}"), None)
@@ -6747,7 +6783,7 @@ fn mcp_resume_refusal_tool_error(
             mob_member_session_tool_error(session_id, &binding)
         }
         McpResumeRefusal::ArchiveStateUnreadable(error) => {
-            ToolCallError::internal(format!("Failed to load session archive state: {error}"))
+            session_operation_tool_error(error, "Failed to load session archive state")
         }
         McpResumeRefusal::HelpSession(refusal) => help_session_not_resumable_tool_error(&refusal),
         McpResumeRefusal::NoSessionMetadata => ToolCallError::internal(format!(
@@ -6940,12 +6976,14 @@ pub(crate) fn mcp_resume_plan(
         shell_env: None,
         // A rebuild keeps the session's recorded timeout unless the
         // resume asks for another.
-        shell_timeout_secs: requested_shell_timeout(input.builtin_config.as_ref()).or_else(|| {
-            inputs
+        shell_timeout_secs: match requested_shell_timeout(input.builtin_config.as_ref()) {
+            Some(timeout) => Some(timeout),
+            None => inputs
                 .session
-                .build_state()
-                .and_then(|state| state.shell_timeout_secs)
-        }),
+                .restored_build_state()
+                .map_err(|error| session_operation_tool_error(error, "Failed to load session"))?
+                .and_then(|state| state.shell_timeout_secs),
+        },
         resume_override_mask: ResumeOverrideMask {
             model: input.model.is_some(),
             provider: inputs.llm_binding.provider_overridden,
@@ -7199,7 +7237,10 @@ async fn handle_meerkat_resume(
             .service
             .stage_tool_results(&session_id, StageToolResultsRequest { results })
             .await
-            .map_err(|error| ToolCallError::invalid_params(error.to_string()))?;
+            .map_err(|error| {
+                restore_rejected_tool_error(&error)
+                    .unwrap_or_else(|| ToolCallError::invalid_params(error.to_string()))
+            })?;
         if callback_resume_is_already_applied(staged.disposition) {
             return wrap_tool_payload(json!({
                 "status": "callback_results_already_accepted",
@@ -7216,7 +7257,7 @@ async fn handle_meerkat_resume(
         mcp_resume_refusal_tool_error(&session_id, &input.session_id, refusal)
     })?;
 
-    let (keep_alive, keep_alive_override) = resume_keep_alive(&input, &stored_metadata)?;
+    let (keep_alive, keep_alive_override) = resume_keep_alive(&input, stored_metadata)?;
     let model = input
         .model
         .as_ref()
@@ -7308,7 +7349,7 @@ async fn handle_meerkat_resume(
                 .service
                 .reserve_runtime_turn_admission(&session_id)
                 .await
-                .map_err(|err| ToolCallError::internal(format!("Agent error: {err}")))?,
+                .map_err(|error| session_operation_tool_error(error, "Agent error"))?,
         )
     } else {
         None
@@ -7374,7 +7415,7 @@ async fn handle_meerkat_resume(
         },
         session_id: &session_id,
         session,
-        stored_metadata: &stored_metadata,
+        stored_metadata,
         input: &input,
         prompt: &prompt,
         model: &model,
@@ -7439,7 +7480,7 @@ async fn handle_meerkat_resume(
                     .service
                     .reserve_runtime_turn_admission(&session_id)
                     .await
-                    .map_err(|err| ToolCallError::internal(format!("Agent error: {err}")))?,
+                    .map_err(|error| session_operation_tool_error(error, "Agent error"))?,
             );
             // RuntimeTurnMetadata carries the keep_alive mutation; the
             // session service applies it only after generated turn-admission
@@ -7499,7 +7540,7 @@ async fn handle_meerkat_resume(
                 .service
                 .reserve_runtime_turn_admission(&session_id)
                 .await
-                .map_err(|err| ToolCallError::internal(format!("Agent error: {err}")))?,
+                .map_err(|error| session_operation_tool_error(error, "Agent error"))?,
         };
         let turn_result = state
             .service
@@ -7540,6 +7581,13 @@ async fn handle_meerkat_resume(
             }
         }
     };
+    // A later restore refusal (e.g. from actor creation) is terminal.
+    // Do not reconfigure ingress or replace it with a follow-up error.
+    if let Err(error) = &result
+        && let Some(typed) = restore_rejected_tool_error(error)
+    {
+        return Err(typed);
+    }
     // Presence and archive state, read body-free: a run still going on the
     // session (this resume queued behind it) holds a provisional tail.
     let session_exists = match runtime_ingress::committed_source_archived(
@@ -7844,6 +7892,72 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::time::{Duration, timeout};
+
+    #[test]
+    fn restore_rejected_preserves_safe_mcp_read_resume_and_turn_errors() {
+        use meerkat_core::service::SessionRestoreRecord;
+        let id = meerkat_core::SessionId::new();
+        let rejected = || SessionError::restore_rejected(SessionRestoreRecord::Metadata);
+        assert!(matches!(
+            live_turn_failure(rejected(), Some(())),
+            LiveTurnFailure::Surface(error) if error.is_restore_rejected()
+        ));
+        let expected = json!({
+            "kind": "session_restore_rejected",
+            "record": "metadata",
+            "retryable": false,
+        });
+        for answer in [
+            session_operation_tool_error(rejected(), "Failed to read session"),
+            prepare_session_tool_error(rejected()),
+            mcp_resume_refusal_tool_error(
+                &id,
+                "private request name",
+                McpResumeRefusal::RecordUnreadable(rejected()),
+            ),
+            format_agent_result_tool(Err(rejected()), &id).expect_err("refused turn"),
+            post_commit_session_created_error(&id, &rejected()),
+            runtime_ingress::session_error_to_tool_error(rejected(), "private context"),
+        ] {
+            assert_eq!(answer.code, -32603);
+            assert_eq!(answer.message, rejected().to_string());
+            assert_eq!(answer.data.as_ref(), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn restore_rejected_is_distinct_from_missing_or_archived_sessions_and_absent_metadata() {
+        let id = meerkat_core::SessionId::new();
+        for refusal in [McpResumeRefusal::NotStored, McpResumeRefusal::Archived] {
+            let answer = mcp_resume_refusal_tool_error(&id, "requested", refusal);
+            assert_eq!(answer.code, -32004);
+            assert_eq!(answer.message, "Session not found: requested");
+            assert!(answer.data.is_none());
+        }
+        let member = meerkat_core::MobMemberBinding {
+            mob_id: "test-mob".into(),
+            role: "test-role".into(),
+            member: "test-member".into(),
+        };
+        let expected = mob_member_session_tool_error(&id, &member);
+        let refusal = mcp_resume_refusal_tool_error(
+            &id,
+            "requested",
+            McpResumeRefusal::MemberOfAMobNotHostedHere(member),
+        );
+        assert_eq!(refusal.code, expected.code);
+        assert_eq!(refusal.message, expected.message);
+        assert_eq!(refusal.data, expected.data);
+        let missing =
+            mcp_resume_refusal_tool_error(&id, "requested", McpResumeRefusal::NoSessionMetadata);
+        assert_eq!(missing.code, -32603);
+        assert!(missing.message.contains("missing session metadata"));
+        assert!(missing.data.is_none());
+        let read =
+            session_operation_tool_error(SessionError::NotFound { id }, "Failed to read session");
+        assert!(read.message.starts_with("Failed to read session: "));
+        assert!(read.data.is_none());
+    }
 
     /// `meerkat_resume` of a session whose durable tail is withheld from
     /// resume refuses with the hold's own wire code and its typed

@@ -200,6 +200,8 @@ mod context {
             overrides: meerkat_core::SurfaceSessionRecoveryOverrides,
             binding_mode: RecoveryRuntimeBindingMode,
         ) -> Result<RecoveredCreateRequest, RecoveryError> {
+            // Reject unreadable settings before preparing either kind of runtime binding.
+            session.restore_settings()?;
             let current_generation = self.recovery_config_generation().await;
             let runtime_was_registered = self.runtime_adapter.contains_session(session_id).await;
             let bindings = match binding_mode {
@@ -260,6 +262,7 @@ mod context {
             overrides: meerkat_core::SurfaceSessionRecoveryOverrides,
             bindings: meerkat_core::SessionRuntimeBindings,
         ) -> Result<meerkat_core::service::CreateSessionRequest, RecoveryError> {
+            session.restore_settings()?;
             let current_generation = self.recovery_config_generation().await;
             self.lower_recovered_create_request(session, overrides, bindings, current_generation)
         }
@@ -295,8 +298,7 @@ mod context {
                     backend: self.backend.map(ToString::to_string),
                     config_generation: current_generation,
                 },
-            )
-            .map_err(RecoveryError::Recovery)?;
+            )?;
             Ok(recovered.into_deferred_create_request())
         }
     }

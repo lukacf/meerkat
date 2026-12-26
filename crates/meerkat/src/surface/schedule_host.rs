@@ -500,6 +500,8 @@ pub fn parse_mob_member_schedule_identity(identity: &str) -> Option<MobMemberSch
     }
 }
 
+/// Project a member from a session whose metadata has already been validated.
+/// Hosts reading a stored snapshot use the fallible projection below.
 pub fn recover_mob_member_identity_from_session_target(
     binding: &SessionTargetBinding,
     session: Option<&Session>,
@@ -507,13 +509,29 @@ pub fn recover_mob_member_identity_from_session_target(
     let SessionTargetBinding::ResumableSession { action, .. } = binding else {
         return None;
     };
-    let owner = session
-        .and_then(Session::session_metadata)
-        .and_then(|metadata| metadata.mob_member_binding)?;
+    let owner = session?.session_metadata()?.mob_member_binding?;
     Some(IdentityTargetBinding::resumable(
         mob_member_schedule_identity(&owner),
         action.clone(),
     ))
+}
+
+/// Recover a scheduled member without treating a rejected owner as absent.
+pub fn try_recover_mob_member_identity_from_session_target(
+    binding: &SessionTargetBinding,
+    session: Option<&Session>,
+) -> Result<Option<IdentityTargetBinding>, ScheduleDomainError> {
+    let (SessionTargetBinding::ResumableSession { action, .. }, Some(session)) = (binding, session)
+    else {
+        return Ok(None);
+    };
+    let owner = session
+        .restored_metadata()
+        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?
+        .and_then(|metadata| metadata.mob_member_binding);
+    Ok(owner.map(|owner| {
+        IdentityTargetBinding::resumable(mob_member_schedule_identity(&owner), action.clone())
+    }))
 }
 
 /// What a session host states about a session a wake is owed to

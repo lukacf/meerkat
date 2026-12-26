@@ -1212,12 +1212,9 @@ impl CoreExecutor for SessionRuntimeExecutor {
         match result {
             Ok(output) => Ok(output),
             Err(rpc_err) => {
-                // A session build that provider authentication prevented
-                // (the session's build, or the client of the
-                // reconfiguration before the turn), or that was refused
-                // because the account behind the route does not serve the
-                // session's model, fails the apply like any other build
-                // failure: the cause and the turn error the runtime makes
+                // A rejected restore, a provider authentication failure or
+                // an account model refusal fails the apply like any other
+                // build failure. The cause and the turn error the runtime makes
                 // from it keep their released members and carry the
                 // failure's sentence only. Its typed data is known here: it
                 // is put on the record of the inputs this apply was the

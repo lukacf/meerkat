@@ -221,6 +221,18 @@ pub enum SessionError {
     ForkInstructionRefused(crate::ForkInstructionRefusal),
 }
 
+/// The durable record whose generated restore authority rejected the snapshot.
+/// This closed set is safe to return without revealing any stored value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("Stored session settings could not be restored.")]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRestoreRecord {
+    Metadata,
+    DeferredTurn,
+    LifecycleTerminal,
+    BuildState,
+}
+
 /// Why a durable session refuses to serve a resume while its content stays
 /// intact on disk. Typed companion of
 /// [`SessionError::DurableTailHeldForRecovery`],
@@ -629,6 +641,43 @@ impl SessionError {
     const CREDENTIAL_ACCOUNT_ROUTE_CAUSE: &'static str = "credential_account_route";
     /// Structured-data key carrying [`DurableResumeHold`] across every surface.
     pub const DURABLE_RESUME_HOLD_KEY: &'static str = "durable_resume_hold";
+
+    /// A rejected record cannot be treated as absent or retried unchanged.
+    /// Decoder diagnostics can include stored values and stay off the wire.
+    pub fn restore_rejected(record: SessionRestoreRecord) -> Self {
+        Self::FailedWithData {
+            message: record.to_string(),
+            data: serde_json::json!({
+                "kind": Self::RESTORE_REJECTED,
+                "record": record,
+                "retryable": false,
+            }),
+        }
+    }
+
+    const RESTORE_REJECTED: &'static str = "session_restore_rejected";
+
+    /// Recover the closed category across a transport boundary. Never
+    /// reconstruct an error from display text or copy arbitrary fields.
+    pub fn restore_rejection_record_from_data(
+        data: &serde_json::Value,
+    ) -> Option<SessionRestoreRecord> {
+        if data.get("kind")?.as_str()? != Self::RESTORE_REJECTED
+            || data.get("retryable")?.as_bool()?
+        {
+            return None;
+        }
+        SessionRestoreRecord::deserialize(data.get("record")?).ok()
+    }
+
+    /// True when a generated restore check rejected a durable session record.
+    pub fn is_restore_rejected(&self) -> bool {
+        matches!(
+            self.primary_error(),
+            Self::FailedWithData { data, .. }
+                if Self::restore_rejection_record_from_data(data).is_some()
+        )
+    }
 
     /// Preserve the typed class of an LLM identity/client construction
     /// failure across the generic session-builder boundary. Remote member

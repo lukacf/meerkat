@@ -8901,6 +8901,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
                 )),
             ));
         }
+        session.validate_for_resume()?;
         let command_tx = self
             .sessions
             .read(|sessions| -> Result<_, SessionError> {

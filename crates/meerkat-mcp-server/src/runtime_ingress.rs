@@ -1968,6 +1968,9 @@ pub(crate) fn session_error_to_tool_error(
     error: SessionError,
     context: impl std::fmt::Display,
 ) -> crate::ToolCallError {
+    if let Some(typed) = crate::restore_rejected_tool_error(&error) {
+        return typed;
+    }
     match error {
         SessionError::FailedWithData { message, data }
             if data

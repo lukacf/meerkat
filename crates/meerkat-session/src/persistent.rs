@@ -697,18 +697,16 @@ impl CommittedSessionMetadata {
         })
     }
 
-    fn try_into_view(
-        self,
-    ) -> Result<meerkat_core::PersistedSessionMetadataView, serde_json::Error> {
+    fn try_into_view(self) -> Result<meerkat_core::PersistedSessionMetadataView, SessionError> {
         match self {
-            Self::Document(document) => document.try_into_view(),
+            Self::Document(document) => document.restore_into_view(),
             Self::Snapshot(snapshot) => {
-                meerkat_core::PersistedSessionMetadataView::try_from_session(snapshot.session())
+                meerkat_core::PersistedSessionMetadataView::restore_from_session(snapshot.session())
             }
             Self::Head {
                 session_id,
                 metadata,
-            } => meerkat_core::PersistedSessionMetadataView::try_from_metadata_map(
+            } => meerkat_core::PersistedSessionMetadataView::restore_from_metadata_map(
                 session_id, &metadata,
             ),
         }
@@ -4733,9 +4731,9 @@ fn pending_blob_is_definitively_invalid(error: &meerkat_core::ImageBlobIntegrity
     }
 }
 
-fn view_from_authoritative_session(session: &Session) -> SessionView {
-    let metadata = session.session_metadata();
-    SessionView {
+fn view_from_authoritative_session(session: &Session) -> Result<SessionView, SessionError> {
+    let metadata = session.restored_metadata()?;
+    Ok(SessionView {
         state: SessionInfo {
             session_id: session.id().clone(),
             created_at: session.created_at(),
@@ -4757,7 +4755,7 @@ fn view_from_authoritative_session(session: &Session) -> SessionView {
             total_tokens: session.total_tokens(),
             usage: session.reported_total_usage(),
         },
-    }
+    })
 }
 
 /// The summary a session listing answers for one entry of the runtime
@@ -9365,7 +9363,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     {
         Box::pin(async move {
             let child_member = forked
-                .session_metadata()
+                .restored_metadata()?
                 .and_then(|metadata| metadata.mob_member_binding);
             // A session's store is a function of its mob alone.
             if source_member.map(|binding| binding.mob_id.as_str())
@@ -13846,19 +13844,11 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // provisional tail does not change: a session whose durable run is
         // open at a committed round is read through its committed snapshot
         // here, and the attach or resume that follows decides the tail.
-        if let Some(session) = self.load_committed_session_tolerating_tail(id).await? {
-            self.reject_if_archived_session(id, &session)
-                .await
-                .map_err(crate::control_error_into_session_error)?;
-        }
+        self.check_stored_turn_admission(id).await?;
         match self.inner.acquire_runtime_context_admission(id).await {
             Ok(admission) => Ok(admission),
             Err(SessionError::NotFound { .. }) => {
-                if self
-                    .load_committed_session_tolerating_tail(id)
-                    .await?
-                    .is_some()
-                {
+                if self.check_stored_turn_admission(id).await? {
                     self.inner.acquire_runtime_capacity_admission().await
                 } else {
                     Err(SessionError::NotFound { id: id.clone() })
@@ -13866,6 +13856,19 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// The committed body can change between the two admission reads.
+    /// Check each selected snapshot before reserving capacity for it.
+    async fn check_stored_turn_admission(&self, id: &SessionId) -> Result<bool, SessionError> {
+        let Some(session) = self.load_committed_session_tolerating_tail(id).await? else {
+            return Ok(false);
+        };
+        self.reject_if_archived_session(id, &session)
+            .await
+            .map_err(crate::control_error_into_session_error)?;
+        session.validate_for_resume()?;
+        Ok(true)
     }
 
     pub async fn create_session_with_reserved_admission(
@@ -15118,7 +15121,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// binding its own metadata holds.
     fn blob_store_of_session(&self, session: &Session) -> Result<Arc<dyn BlobStore>, SessionError> {
         let binding = session
-            .session_metadata()
+            .restored_metadata()?
             .and_then(|metadata| metadata.mob_member_binding);
         self.blob_store_of_member(binding.as_ref())
     }
@@ -15130,16 +15133,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         &self,
         build: Option<&meerkat_core::service::SessionBuildOptions>,
     ) -> Result<Arc<dyn BlobStore>, SessionError> {
-        let binding = build.and_then(|build| {
-            build.mob_member_binding.clone().or_else(|| {
-                build
-                    .resume_session
-                    .as_ref()
-                    .and_then(Session::session_metadata)
-                    .and_then(|metadata| metadata.mob_member_binding)
-            })
-        });
-        self.blob_store_of_member(binding.as_ref())
+        if let Some(binding) = build.and_then(|build| build.mob_member_binding.as_ref()) {
+            return self.blob_store_of_member(Some(binding));
+        }
+        match build.and_then(|build| build.resume_session.as_ref()) {
+            Some(session) => self.blob_store_of_session(session),
+            None => self.blob_store_of_member(None),
+        }
     }
 
     /// The store the live session `id` reads and writes its blobs in: the
@@ -19920,44 +19920,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .as_ref()
                 .map(|session| session.id().clone())
         };
-        // The session's runtime driver keeps a durable copy of every input
-        // it admits, with the input's images in a blob store, and the
-        // session's agent reads them back from the session's own store.
-        // The machine registers a session by its id and so gave the driver
-        // its own store: give it the session's, on the registration this
-        // build serves, before the session's actor exists. A session the
-        // machine has no registration for has no driver to give it to. A
-        // create whose id this service generates has no id yet: it gives
-        // the store once the create returns one.
-        if let Some(session_id) = known_session_id.as_ref() {
-            let adapter = self
-                .runtime_adapter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(adapter) = adapter {
-                let registered = adapter
-                    .bind_session_blob_store(session_id, Arc::clone(&session_blob_store))
-                    .await;
-                // A session whose store is another than this service's own
-                // (its mob's) is built on a registration its owner prepared
-                // first. Where the runtime holds none, the store is kept for
-                // the session's next registration and no driver has it yet:
-                // that order is not the one a mob's build keeps, and is said.
-                let of_its_mob = !std::ptr::addr_eq(
-                    Arc::as_ptr(&session_blob_store),
-                    Arc::as_ptr(&self.blob_store),
-                );
-                if !registered && of_its_mob {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        "a session with a blob store of its mob's own was built with no \
-                         registration in the runtime; the store is kept for the session's \
-                         next registration"
-                    );
-                }
-            }
-        }
         let runtime_binding_session_id =
             req.build
                 .as_ref()
@@ -19998,26 +19960,64 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .build
             .as_ref()
             .and_then(|build| build.resume_session.as_ref())
-            && self
+        {
+            if self
                 .session_archived_by_authority(session.id(), session)
                 .await?
-            && !archived_resume_authorization.allows_archived_resume()
-        {
-            return Err(SessionError::NotFound {
-                id: session.id().clone(),
-            });
+                && !archived_resume_allowed
+            {
+                return Err(SessionError::NotFound {
+                    id: session.id().clone(),
+                });
+            }
+            // The committed or continued body can replace the requested
+            // snapshot. Refuse it before binding the driver or reviving it.
+            session.validate_for_resume()?;
+        }
+        // The session's runtime driver keeps a durable copy of every input
+        // it admits, with the input's images in a blob store, and the
+        // session's agent reads them back from the session's own store.
+        // The machine registers a session by its id and so gave the driver
+        // its own store: give it the session's, on the registration this
+        // build serves, before the session's actor exists. A session the
+        // machine has no registration for has no driver to give it to. A
+        // create whose id this service generates has no id yet: it gives
+        // the store once the create returns one.
+        if let Some(session_id) = known_session_id.as_ref() {
+            let adapter = self
+                .runtime_adapter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(adapter) = adapter {
+                let registered = adapter
+                    .bind_session_blob_store(session_id, Arc::clone(&session_blob_store))
+                    .await;
+                // A session whose store is another than this service's own
+                // (its mob's) is built on a registration its owner prepared
+                // first. Where the runtime holds none, the store is kept for
+                // the session's next registration and no driver has it yet:
+                // that order is not the one a mob's build keeps, and is said.
+                let of_its_mob = !std::ptr::addr_eq(
+                    Arc::as_ptr(&session_blob_store),
+                    Arc::as_ptr(&self.blob_store),
+                );
+                if !registered && of_its_mob {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        "a session with a blob store of its mob's own was built with no \
+                         registration in the runtime; the store is kept for the session's \
+                         next registration"
+                    );
+                }
+            }
         }
         if archived_resume_allowed
             && let Some(session) = req
                 .build
                 .as_mut()
                 .and_then(|build| build.resume_session.as_mut())
-            && session.try_lifecycle_terminal().map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "archived resume session {} has malformed lifecycle terminal: {error}",
-                    session.id()
-                )))
-            })? == Some(SessionLifecycleTerminal::Archived)
+            && session.restored_lifecycle_terminal()? == Some(SessionLifecycleTerminal::Archived)
         {
             let mut authority = SessionDocumentMachineAuthority::new();
             let document_key = SessionDocumentKey::new(session.id().to_string());
@@ -21890,7 +21890,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                         .await
                         .map_err(crate::control_error_into_session_error)?;
                     retry.finish();
-                    return Ok(view_from_authoritative_session(&session));
+                    return view_from_authoritative_session(&session);
                 }
                 LiveSessionAuthority::LiveAuthoritative { snapshot } => {
                     let view = match self.inner.read(id).await {
@@ -21938,7 +21938,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                     self.reject_if_archived_session(id, &session)
                         .await
                         .map_err(crate::control_error_into_session_error)?;
-                    return Ok(view_from_authoritative_session(&session));
+                    return view_from_authoritative_session(&session);
                 }
             }
         }
@@ -23121,7 +23121,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let effective =
             meerkat_core::effective_operator_instructions(session.id(), session.messages())
                 .map_err(meerkat_core::InstructionStateError::MalformedHistory)?;
-        let lowering = match session.session_metadata() {
+        let lowering = match session.restored_metadata()? {
             Some(metadata) => {
                 let identity = metadata.llm_identity();
                 match lowerings.get(&identity) {
@@ -25095,6 +25095,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     "resumed run {run_id} of session {id} has no provisional tail to continue from"
                 )))
             })?;
+        continuation.candidate.validate_for_resume()?;
         self.inner
             .abort_uncommitted_compaction_projections(id)
             .await?;
@@ -25498,7 +25499,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             )
             || (runtime_state.is_none()
                 && session
-                    .lifecycle_terminal()
+                    .restored_lifecycle_terminal()?
                     .is_some_and(SessionLifecycleTerminal::is_archived));
         let materialization = if !archived {
             PreparedCommittedBoundaryResumeMaterialization::Active
@@ -25515,6 +25516,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 observation,
             });
         };
+        session.validate_for_resume()?;
         let preparation = CommittedBoundaryResumePreparationReceipt {
             session_id: id.clone(),
             observation: observation.clone(),
@@ -25570,7 +25572,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .is_some_and(SessionLifecycleTerminal::is_archived)
             || seed
                 .candidate
-                .lifecycle_terminal()
+                .restored_lifecycle_terminal()?
                 .is_some_and(SessionLifecycleTerminal::is_archived);
         if archived {
             return Ok(
@@ -25584,6 +25586,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             );
         }
         let session = seed.candidate.clone();
+        session.validate_for_resume()?;
         let preparation = CommittedBoundaryResumePreparationReceipt {
             session_id: id.clone(),
             observation: observation.clone(),
@@ -25732,9 +25735,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let Some(committed) = self.load_committed_session_metadata(id).await? else {
             return Ok(None);
         };
-        committed.try_into_view().map(Some).map_err(|err| {
-            durable_session_restore_error(id, "durable metadata failed typed restore", err)
-        })
+        committed.try_into_view().map(Some)
     }
 
     /// Load the build state the session's committed document records
@@ -25760,8 +25761,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let Some(committed) = self.load_committed_session_metadata(id).await? else {
             return Ok(None);
         };
-        committed.try_build_state().map_err(|err| {
-            durable_session_restore_error(id, "durable build state failed typed restore", err)
+        committed.try_build_state().map_err(|_| {
+            SessionError::restore_rejected(meerkat_core::service::SessionRestoreRecord::BuildState)
         })
     }
 
@@ -26044,6 +26045,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restore_rejected_metadata_only_view_identifies_the_failed_record() {
+        use meerkat_core::session::{SESSION_LIFECYCLE_TERMINAL_KEY, SESSION_METADATA_KEY};
+        let mut valid = Session::new();
+        valid.set_session_metadata(fork_source_metadata()).unwrap();
+        for (key, expected) in [
+            (SESSION_LIFECYCLE_TERMINAL_KEY, "lifecycle_terminal"),
+            (SESSION_METADATA_KEY, "metadata"),
+        ] {
+            let mut encoded = serde_json::to_value(&valid).unwrap();
+            encoded["metadata"][key] = serde_json::json!(42);
+            let bytes = serde_json::to_vec(&encoded).unwrap();
+            let session: Session = serde_json::from_slice(&bytes).unwrap();
+            let document = meerkat_core::session_metadata_document_from_slice(&bytes).unwrap();
+            let head = CommittedSessionMetadata::Head {
+                session_id: session.id().clone(),
+                metadata: session.metadata().clone(),
+            };
+            let full = session.validate_for_resume().unwrap_err().structured_data();
+            assert_eq!(full.as_ref().unwrap()["record"], expected);
+            for result in [
+                head.try_into_view(),
+                CommittedSessionMetadata::Document(document).try_into_view(),
+                meerkat_core::PersistedSessionMetadataView::restore_from_session(&session),
+            ] {
+                let error = result.unwrap_err();
+                assert!(error.is_restore_rejected());
+                assert_eq!(error.structured_data(), full);
+            }
+        }
+    }
+
+    #[test]
+    fn restore_rejected_view_does_not_report_a_default_model() {
+        let mut encoded = serde_json::to_value(Session::new()).unwrap();
+        encoded["metadata"][meerkat_core::session::SESSION_METADATA_KEY] = serde_json::json!(42);
+        let session: Session = serde_json::from_value(encoded).unwrap();
+        let Err(error) = view_from_authoritative_session(&session) else {
+            panic!("a rejected metadata record cannot supply a session view");
+        };
+        assert!(error.is_restore_rejected());
+        assert_eq!(error.structured_data().unwrap()["record"], "metadata");
+    }
+
     /// Session read and list report a pre-0.8.22 session's raw summed cache
     /// counters normalized, and leave the stored total untouched.
     #[test]
@@ -26056,7 +26101,7 @@ mod tests {
             "cache_read_tokens": 50000
         });
         let session: Session = serde_json::from_value(encoded).unwrap();
-        let view = view_from_authoritative_session(&session);
+        let view = view_from_authoritative_session(&session).unwrap();
         assert_eq!(view.billing.usage.input_tokens, 1000);
         assert_eq!(view.billing.usage.cache_read_tokens, Some(1000));
         assert_eq!(view.billing.usage.cache_creation_tokens, Some(0));

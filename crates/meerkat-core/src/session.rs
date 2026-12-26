@@ -23,7 +23,7 @@ use crate::realtime_transcript_sidecar::{
     PreparedRealtimeTranscriptRebase, RealtimeTranscriptSidecarError,
     RealtimeTranscriptSnapshotReasonV1, SessionRealtimeTranscriptProjection,
 };
-use crate::service::MobToolAuthorityContext;
+use crate::service::{MobToolAuthorityContext, SessionError, SessionRestoreRecord};
 use crate::session_durable_config_authority;
 use crate::time_compat::SystemTime;
 #[cfg(target_arch = "wasm32")]
@@ -1724,6 +1724,11 @@ impl SessionMetadataDocument {
     pub fn try_into_view(self) -> Result<PersistedSessionMetadataView, serde_json::Error> {
         PersistedSessionMetadataView::try_from_metadata_map(self.session_id, &self.metadata)
     }
+
+    /// Project the committed document for a caller without returning decoder details.
+    pub fn restore_into_view(self) -> Result<PersistedSessionMetadataView, SessionError> {
+        PersistedSessionMetadataView::restore_from_metadata_map(self.session_id, &self.metadata)
+    }
 }
 
 /// Partially decode a persisted session envelope into its metadata-only
@@ -1936,6 +1941,14 @@ fn persisted_session_decode_error(message: impl Into<String>) -> serde_json::Err
         std::io::ErrorKind::InvalidData,
         message.into(),
     ))
+}
+
+/// The settings decoded together from one snapshot before actor construction.
+/// A missing record is distinct from a rejected one.
+pub struct RestoredSessionSettings {
+    pub metadata: Option<SessionMetadata>,
+    pub deferred_turn: Option<SessionDeferredTurnState>,
+    pub build_state: Option<SessionBuildState>,
 }
 
 impl Session {
@@ -8648,6 +8661,56 @@ impl Session {
         try_session_metadata_from_map(&self.metadata)
     }
 
+    /// Read metadata for a caller, preserving absence and redacting decoder details.
+    pub fn restored_metadata(&self) -> Result<Option<SessionMetadata>, SessionError> {
+        self.try_session_metadata()
+            .map_err(|_| SessionError::restore_rejected(SessionRestoreRecord::Metadata))
+    }
+
+    /// Read lifecycle terminal for a caller, preserving absence and redacting decoder details.
+    pub fn restored_lifecycle_terminal(
+        &self,
+    ) -> Result<Option<SessionLifecycleTerminal>, SessionError> {
+        self.try_lifecycle_terminal()
+            .map_err(|_| SessionError::restore_rejected(SessionRestoreRecord::LifecycleTerminal))
+    }
+
+    /// Read build state for a caller, preserving absence and redacting decoder details.
+    pub fn restored_build_state(&self) -> Result<Option<SessionBuildState>, SessionError> {
+        self.try_build_state()
+            .map_err(|_| SessionError::restore_rejected(SessionRestoreRecord::BuildState))
+    }
+
+    /// Check the exact body selected for actor construction before handing
+    /// it to code that relies on already restored machine facts. Independent
+    /// observations such as history need only decode the records they use.
+    pub fn validate_for_resume(&self) -> Result<(), SessionError> {
+        self.restore_settings()
+            .map(drop)
+            .map_err(SessionError::restore_rejected)
+    }
+
+    /// Decode the selected snapshot once. The runtime store remains the
+    /// authority for archive status even when the document terminal decodes.
+    pub fn restore_settings(&self) -> Result<RestoredSessionSettings, SessionRestoreRecord> {
+        let metadata = self
+            .try_session_metadata()
+            .map_err(|_| SessionRestoreRecord::Metadata)?;
+        let deferred_turn = self
+            .try_deferred_turn_state()
+            .map_err(|_| SessionRestoreRecord::DeferredTurn)?;
+        self.try_lifecycle_terminal()
+            .map_err(|_| SessionRestoreRecord::LifecycleTerminal)?;
+        let build_state = self
+            .try_build_state()
+            .map_err(|_| SessionRestoreRecord::BuildState)?;
+        Ok(RestoredSessionSettings {
+            metadata,
+            deferred_turn,
+            build_state,
+        })
+    }
+
     /// Store durable deferred-turn control state in the session metadata map.
     pub fn set_deferred_turn_state(
         &mut self,
@@ -11900,19 +11963,38 @@ impl PersistedSessionMetadataView {
         session_id: SessionId,
         metadata: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            session_id,
-            session_metadata: try_session_metadata_from_map(metadata)?,
-            lifecycle_terminal: try_lifecycle_terminal_from_map(metadata)?,
-        })
+        Self::decode(session_id, metadata).map_err(|(_, error)| error)
     }
 
     /// Project the view from a fully materialized session document.
     pub fn try_from_session(session: &Session) -> Result<Self, serde_json::Error> {
+        Self::try_from_metadata_map(session.id().clone(), session.metadata())
+    }
+
+    /// Preserve the failed record for callers without disclosing its contents.
+    pub fn restore_from_metadata_map(
+        session_id: SessionId,
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, SessionError> {
+        Self::decode(session_id, metadata)
+            .map_err(|(record, _)| SessionError::restore_rejected(record))
+    }
+
+    /// Apply the same caller projection when a store supplies a full snapshot.
+    pub fn restore_from_session(session: &Session) -> Result<Self, SessionError> {
+        Self::restore_from_metadata_map(session.id().clone(), session.metadata())
+    }
+
+    fn decode(
+        session_id: SessionId,
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, (SessionRestoreRecord, serde_json::Error)> {
         Ok(Self {
-            session_id: session.id().clone(),
-            session_metadata: session.try_session_metadata()?,
-            lifecycle_terminal: session.try_lifecycle_terminal()?,
+            session_id,
+            session_metadata: try_session_metadata_from_map(metadata)
+                .map_err(|error| (SessionRestoreRecord::Metadata, error))?,
+            lifecycle_terminal: try_lifecycle_terminal_from_map(metadata)
+                .map_err(|error| (SessionRestoreRecord::LifecycleTerminal, error))?,
         })
     }
 
@@ -11926,6 +12008,43 @@ impl PersistedSessionMetadataView {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+
+    #[test]
+    fn restore_rejected_preserves_record_kind_and_absence() {
+        fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_unwind_safe::<crate::SurfaceSessionRecoveryError>();
+        let empty = Session::new();
+        assert!(empty.restored_metadata().unwrap().is_none());
+        empty.validate_for_resume().unwrap();
+        for (key, record) in [
+            (SESSION_METADATA_KEY, "metadata"),
+            (SESSION_DEFERRED_TURN_STATE_KEY, "deferred_turn"),
+            (SESSION_LIFECYCLE_TERMINAL_KEY, "lifecycle_terminal"),
+            (SESSION_BUILD_STATE_KEY, "build_state"),
+        ] {
+            let mut session = Session::new();
+            let sentinel = serde_json::json!("private test value");
+            session.set_metadata_unchecked(key, sentinel.clone());
+            let Err(crate::SurfaceSessionRecoveryError::RestoreRejected(category)) =
+                crate::session_recovery::SessionDefaults::from_session(&session)
+            else {
+                panic!("a rejected snapshot must not supply defaults");
+            };
+            assert_eq!(serde_json::to_value(category).unwrap(), record);
+            let refusal = session.validate_for_resume().unwrap_err();
+            assert!(refusal.is_restore_rejected());
+            assert!(!refusal.to_string().contains("private test value"));
+            assert_eq!(
+                refusal.structured_data().unwrap(),
+                serde_json::json!({
+                    "kind": "session_restore_rejected",
+                    "record": record,
+                    "retryable": false
+                })
+            );
+            assert_eq!(session.metadata().get(key), Some(&sentinel));
+        }
+    }
 
     #[test]
     fn a_system_notice_record_appends_its_requests_once_with_its_notice() {

@@ -89,6 +89,12 @@ pub enum RecoveryError {
     Session(#[from] SessionError),
 }
 
+impl From<meerkat_core::service::SessionRestoreRecord> for RecoveryError {
+    fn from(record: meerkat_core::service::SessionRestoreRecord) -> Self {
+        Self::Recovery(SurfaceSessionRecoveryError::RestoreRejected(record))
+    }
+}
+
 impl RecoveryError {
     /// Stable error code slug for surface→wire mapping.
     #[must_use]
@@ -100,6 +106,9 @@ impl RecoveryError {
             }
             Self::Recovery(SurfaceSessionRecoveryError::MissingSessionBuildState(_)) => {
                 "MISSING_SESSION_BUILD_STATE"
+            }
+            Self::Recovery(SurfaceSessionRecoveryError::RestoreRejected(_)) => {
+                "SESSION_RESTORE_REJECTED"
             }
             Self::BindingPreparation { .. } => "BINDING_PREPARATION",
             Self::Session(_) => "SESSION",
@@ -408,4 +417,24 @@ pub enum LiveContextSummaryError {
     Serialization(#[from] serde_json::Error),
     #[error("live summary source read failed: {0}")]
     Session(#[from] SessionError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_rejected_preserves_session_details_during_recovery() {
+        let record = meerkat_core::service::SessionRestoreRecord::Metadata;
+        for recovered in [
+            RecoveryError::from(SurfaceSessionRecoveryError::RestoreRejected(record)),
+            RecoveryError::from(record),
+        ] {
+            assert_eq!(recovered.code(), "SESSION_RESTORE_REJECTED");
+            assert!(matches!(
+                recovered,
+                RecoveryError::Recovery(SurfaceSessionRecoveryError::RestoreRejected(actual)) if actual == record
+            ));
+        }
+    }
 }

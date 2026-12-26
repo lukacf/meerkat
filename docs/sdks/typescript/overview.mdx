@@ -39,7 +39,10 @@ service APIs. For agents that run in the browser itself, use the
     binary path yourself. Contributors working from a checkout can build it
     with `make build` instead.
 
-    You also need an API key for at least one LLM provider (e.g. `ANTHROPIC_API_KEY`).
+    The example below explicitly selects Claude. Set `RKAT_ANTHROPIC_API_KEY`
+    or `ANTHROPIC_API_KEY` in the shell that starts Node.js. See
+    [Configure one provider](/quickstart#configure-one-provider). For a
+    different provider, change both the model and the credentials.
   </Step>
   <Step title="Configure tsconfig">
     The SDK ships as an ES module. Save the next example as `quick.mts`, or
@@ -64,18 +67,26 @@ service APIs. For agents that run in the browser itself, use the
     import { MeerkatClient } from "@rkat/sdk";
 
     const client = new MeerkatClient();
-    await client.connect();
+    try {
+      await client.connect();
+      const session = await client.createSession(
+        "What is the capital of Sweden?",
+        { model: "claude-sonnet-4-6" },
+      );
+      console.log(session.text);
+      console.log(session.id);
 
-    const session = await client.createSession("What is the capital of Sweden?");
-    console.log(session.text);
-    console.log(session.id);
-
-    const result = await session.turn("And what is its population?");
-    console.log(result.text);
-
-    await session.archive();
-    await client.close();
+      const result = await session.turn("And what is its population?");
+      console.log(result.text);
+      await session.archive();
+    } finally {
+      await client.close();
+    }
     ```
+
+    For `quick.mts`, run `npx tsc` in the directory with `tsconfig.json`,
+    then `node quick.mjs`. Look for Stockholm, a session ID and a reply
+    to the follow-up question.
   </Step>
 </Steps>
 
@@ -382,6 +393,10 @@ new MeerkatClient(rkatPath?: string)
 `MEERKAT_BIN_PATH` wins when set, then an explicit `rkatPath`, then `rkat-rpc` on `$PATH`. Otherwise the SDK downloads the release binary of its own version for the current platform and caches it in `~/.cache/meerkat/bin/rkat-rpc`.
 
 ### The rkat-rpc binary
+
+A successful connection does not prove that the SDK and `rkat-rpc` have
+identical versions. [Check which binary starts](/quickstart#check-the-rpc-version)
+if an upgrade seems to have had no effect.
 
 The SDK runs `MEERKAT_BIN_PATH`, an explicit `rkatPath` and `rkat-rpc` on
 `$PATH` as they are: trusting a binary you chose is your decision. Only the

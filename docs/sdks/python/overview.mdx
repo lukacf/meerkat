@@ -27,6 +27,10 @@ pip install -e "sdks/python[dev]"
 
 ## The rkat-rpc binary
 
+A successful connection does not prove that the SDK and `rkat-rpc` have
+identical versions. [Check which binary starts](/quickstart#check-the-rpc-version)
+if an upgrade seems to have had no effect.
+
 `MeerkatClient` starts the first `rkat-rpc` it finds: `MEERKAT_BIN_PATH` when
 set, then an explicit `MeerkatClient(rkat_path=...)`, then `rkat-rpc` on
 `PATH`. The SDK runs those as they are: trusting a binary you chose is your

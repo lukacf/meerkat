@@ -4,6 +4,11 @@ description: "Install Meerkat, configure one provider, and run a first realm-bac
 icon: "bolt"
 ---
 
+Choose **one** interface below. For the shortest path, use the CLI in a
+fresh directory. You need access to a model, not a checkout or a running
+Meerkat server. Your provider may charge for the prompt. Already using
+Meerkat? Read the [upgrade guide](/guides/upgrading) before replacing binaries.
+
 ## Install
 
 <Tabs>
@@ -17,13 +22,19 @@ icon: "bolt"
     (see [Linux without Homebrew](#linux-without-homebrew)).
   </Tab>
   <Tab title="Python">
+    Use Python 3.10 or later. In Bash, run:
+
     ```bash
-    pip install meerkat-sdk
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install meerkat-sdk
     ```
 
     The SDK resolves and can download a compatible `rkat-rpc` by default.
   </Tab>
   <Tab title="TypeScript">
+    Use Node.js 20.19 or later in the 20.x line, or Node.js 22.12 or later.
+
     ```bash
     npm install @rkat/sdk
     ```
@@ -68,46 +79,80 @@ icon: "bolt"
 
 ### Linux without Homebrew
 
-Each GitHub release has one archive per binary per target, plus
-`checksums.sha256`. Download the binaries you need, verify them, and put
-them on your `PATH`. The archives are unpacked only if the check passes, and
-only the one binary each holds is taken out:
+This Bash example installs the [latest Core release](https://github.com/lukacf/meerkat/releases/latest)
+on Linux x86-64 or Arm64 with glibc 2.31 or later. It does not support
+musl distributions such as Alpine (see the [Linux glibc floor](/guides/deploying#linux-glibc-floor)).
+You need `curl`, `awk`, `tar`, `gzip` and GNU coreutils.
+
+The script checks both downloads before installing `rkat` and `rkat-rpc`
+in `~/.local/bin`. It replaces existing files with those names. The last
+two lines of output should show the same version.
 
 ```bash
-VERSION=<version>   # x.y.z, without the leading v
-TARGET=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu
-BASE=https://github.com/lukacf/meerkat/releases/download/v$VERSION
-curl -fLO "$BASE/checksums.sha256"
-for bin in rkat rkat-rpc; do
-  curl -fLO "$BASE/$bin-$VERSION-$TARGET.tar.gz"
-done
-sha256sum --ignore-missing -c checksums.sha256 &&
-  tar -xzf "rkat-$VERSION-$TARGET.tar.gz" rkat &&
-  tar -xzf "rkat-rpc-$VERSION-$TARGET.tar.gz" rkat-rpc &&
-  mkdir -p ~/.local/bin && mv rkat rkat-rpc ~/.local/bin/
+export PATH="$HOME/.local/bin:$PATH"
+(
+  set -eu
+  case "$(uname -m)" in
+    x86_64|aarch64) target="$(uname -m)-unknown-linux-gnu" ;;
+    *) echo 'Expected Linux x86_64 or aarch64' >&2; exit 1 ;;
+  esac
+  releases=https://github.com/lukacf/meerkat/releases
+  url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$releases/latest")
+  version=${url##*/v}
+  base="$releases/download/v$version"
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  cd "$tmp"
+  curl -fsSLO "$base/checksums.sha256"
+  for bin in rkat rkat-rpc; do
+    archive="$bin-$version-$target.tar.gz"
+    curl -fsSLO "$base/$archive"
+    awk -v file="$archive" '$2 == file {print $1 "  " file}' checksums.sha256 > check
+    sha256sum -c check
+    tar -xzf "$archive" "$bin"
+  done
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 rkat rkat-rpc "$HOME/.local/bin/"
+  rkat --version
+  rkat-rpc --version
+)
 ```
 
-Add `rkat-rest` or `rkat-mcp` in the same way if you need them. `rkat-rpc` is
-the binary the Python and TypeScript SDKs drive. The Linux binaries need
-glibc 2.31 or later; musl distributions such as Alpine are not supported
-(see [Linux glibc floor](/guides/deploying#linux-glibc-floor)).
+The `PATH` change lasts for this shell. Add the `export PATH` line to your
+shell startup file to use the commands in new terminals. Python and
+TypeScript use `rkat-rpc`. You do not need `rkat-rest` or `rkat-mcp` for
+this walkthrough.
 
 ## Configure One Provider
 
-The fastest path is a dedicated Meerkat environment variable:
+Choose one provider. These Bash commands read your API key without displaying
+it or putting its value in your command history. Keep this terminal open for
+the next step.
 
 <CodeGroup>
 
 ```bash OpenAI
-export RKAT_OPENAI_API_KEY="sk-..."
+{
+  read -rsp 'API key: ' RKAT_OPENAI_API_KEY
+  echo
+  export RKAT_OPENAI_API_KEY
+}
 ```
 
 ```bash Anthropic
-export RKAT_ANTHROPIC_API_KEY="sk-ant-..."
+{
+  read -rsp 'API key: ' RKAT_ANTHROPIC_API_KEY
+  echo
+  export RKAT_ANTHROPIC_API_KEY
+}
 ```
 
 ```bash Gemini
-export RKAT_GEMINI_API_KEY="AIza..."
+{
+  read -rsp 'API key: ' RKAT_GEMINI_API_KEY
+  echo
+  export RKAT_GEMINI_API_KEY
+}
 ```
 
 </CodeGroup>
@@ -136,7 +181,7 @@ when needed.
     rkat run "What is the capital of France? Answer in one sentence."
     ```
 
-    With another provider, select a matching model:
+    For Anthropic or Gemini, run only the command for the key you set:
 
     ```bash
     rkat run --model claude-sonnet-4-6 "Explain async/await"
@@ -144,6 +189,10 @@ when needed.
     ```
   </Tab>
   <Tab title="Python">
+    Save this as `first.py` and run `python first.py` in the activated
+    environment. For another provider, add a model argument such as
+    `model="claude-sonnet-4-6"` after the prompt.
+
     ```python
     import asyncio
     from meerkat import MeerkatClient
@@ -152,7 +201,7 @@ when needed.
     async def main():
         async with MeerkatClient() as client:
             session = await client.create_session(
-                "What is the capital of France? Answer in one sentence."
+                "What is the capital of France? Answer in one sentence.",
             )
             print(session.text)
 
@@ -161,22 +210,47 @@ when needed.
     ```
   </Tab>
   <Tab title="TypeScript">
+    Save this as `first.mjs` alongside `node_modules` and run `node first.mjs`.
+    This example uses the TypeScript SDK directly from JavaScript. For
+    another provider, pass a second argument such as
+    `{ model: "gemini-3.8-flash" }` to `createSession`.
+
     ```typescript
     import { MeerkatClient } from "@rkat/sdk";
 
     const client = new MeerkatClient();
     await client.connect();
-    const session = await client.createSession(
-      "What is the capital of France? Answer in one sentence.",
-    );
-    console.log(session.text);
-    await client.close();
+    try {
+      const session = await client.createSession(
+        "What is the capital of France? Answer in one sentence.",
+      );
+      console.log(session.text);
+    } finally {
+      await client.close();
+    }
     ```
   </Tab>
 </Tabs>
 
 The SDKs connect to `rkat-rpc`; the CLI constructs the same runtime-backed
 session in-process.
+
+You should see a model reply. For the capital question, look for **Paris**.
+You can stop here. The remaining sections are optional.
+
+### If the first run fails
+
+- **Command not found:** Check `command -v rkat` in the terminal where you
+  installed the CLI. Installing an SDK alone does not install the CLI.
+- **SDK cannot start the server:** Check for an older `rkat-rpc` on your
+  `PATH`. See the [Python](/sdks/python/overview) or
+  [TypeScript](/sdks/typescript/overview) binary setup instructions.
+- **Authentication or model access error:** Check the [provider key](/guides/auth)
+  in the shell that starts the program. `rkat models` lists catalog entries,
+  not the models enabled for your account.
+- **Still stuck?** See [how to report a bug](https://github.com/lukacf/meerkat#reporting-a-bug).
+  Include the version, OS and minimal steps, not credentials, private prompts
+  or session data.
 
 ## Share State Across Surfaces
 

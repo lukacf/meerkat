@@ -230,6 +230,7 @@ docs/internal/archive/public-docs-removed-2026-05-11/guides/self-hosted-gemma4.m
 docs/internal/archive/public-docs-removed-2026-05-11/guides/self-hosted-gemma4.mdx	rkat run --resume -m gemma-4-e4b "Keep going, but faster"
 docs/internal/archive/public-docs-removed-2026-05-11/guides/self-hosted-gemma4.mdx	rkat models
 docs/internal/archive/public-docs-removed-2026-05-11/guides/self-hosted-gemma4.mdx	rkat doctor
+docs/quickstart.mdx	rkat --version
 docs/quickstart.mdx	rkat run "What is the capital of France? Answer in one sentence."
 docs/quickstart.mdx	rkat run --model claude-sonnet-4-6 "Explain async/await"
 docs/quickstart.mdx	rkat run --model gemini-3.8-flash "Explain async/await"

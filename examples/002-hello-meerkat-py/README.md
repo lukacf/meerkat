@@ -5,21 +5,32 @@ communicates via JSON-RPC, so no HTTP server setup is required.
 
 ## Prerequisites
 
+Use Python 3.10+. Start with `--check`: no provider key or paid model call is needed.
+
 The quickest way is the released SDK, with nothing else to install. When
 `MEERKAT_BIN_PATH` is not set and no `rkat-rpc` is on `PATH`, it downloads
 the `rkat-rpc` runtime of its own version on first use and checks it against
 a digest pinned in the package. A binary you name or have on `PATH` is used
 as it is, without that check:
 
+Use the example file from this checkout. Older copies may ignore `--check`
+and send a paid prompt if credentials are available.
+
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install meerkat-sdk
+python examples/002-hello-meerkat-py/main.py --check
 ```
 
-This example follows the main branch. If it uses something newer than the SDK
-you installed, run the copy of it at the release tag that matches your SDK's
-version instead.
+Expect `Connected to rkat-rpc.` followed by a capability count and `No model called.`
+This checks the local runtime connection, not provider access. For a live answer,
+set `ANTHROPIC_API_KEY` through your shell or secret manager and run
+`python examples/002-hello-meerkat-py/main.py` without `--check`. This sends a prompt to Sonnet 5.6 and may
+incur charges. Use a matching SDK and runtime from 0.9.30 or later. To reproduce
+an exact release, install `meerkat-sdk==X.Y.Z` and use the example from tag `vX.Y.Z`.
+
+## Build from source instead
 
 To run against this checkout, build the SDK and the runtime from the
 repository root. A source install of the SDK pins no runtime digest and
@@ -41,12 +52,12 @@ export MEERKAT_BIN_PATH="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_T
 - `create_session()` — returns a `Session` handle
 - `Session` — `.id`, `.text`, `.usage`, `.turns`
 
-## Run
+## Check the source build
 
 From the repository root:
 
 ```bash
-ANTHROPIC_API_KEY=sk-... python examples/002-hello-meerkat-py/main.py
+python examples/002-hello-meerkat-py/main.py --check
 ```
 
 Run it with the interpreter of the environment you installed the SDK into

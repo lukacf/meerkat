@@ -6,7 +6,9 @@ download includes the Forge UI, Python dependencies and native tools.
 Forge needs **CPython 3.12** on the same architecture as the download.
 You can run the native tools independently.
 
-This guide targets 0.9.31. You can
+Use the guide shipped with your download. The `colony-v` tag identifies
+the paired Core and Meta release. Standalone Connect and the Forge installer
+have their own version numbers. You can
 [add a tool to a running colony](#add-a-read-without-stopping),
 [review a write](#review-one-service-write) or
 [run a private game studio](#run-a-private-game-studio).
@@ -30,7 +32,10 @@ prebuilt download and require no Rust build, npm or pip install.
 
 ## Verify and unpack
 
-Download these three files into one directory. Keep the original names.
+Save these three files from the same release in one directory. Keep the
+original names. If your browser expands the archive automatically, download
+it again with automatic extraction off. You need the original `.tar.gz`
+to verify it.
 
 - `meerkat-connect-forge-{version}-{target}.tar.gz`
 - `meerkat-connect-forge-{version}-{target}.tar.gz.sha256`
@@ -38,37 +43,34 @@ Download these three files into one directory. Keep the original names.
 
 In that directory, set `VERSION` to the version without the leading `v`,
 `TARGET` to the table entry above and `SOURCE_SHA` to the full build commit
-identified by the release. Check the index against those values. Use the
-GitHub CLI to verify the build attestations, then check both lines in
-the checksum file.
+identified by the release. Check the index against those values. Use a
+GitHub CLI with `gh attestation verify` support. The commands below verify
+all three files, check both checksum lines and extract into a new private
+directory as your own user. Stop on any failure. Expect two `OK` lines.
 
 ```sh
 base="meerkat-connect-forge-${VERSION:?}-${TARGET:?}"
 (
-  set -e
   for file in "$base.tar.gz" "$base-index.json" "$base.tar.gz.sha256"; do
     gh attestation verify "$file" --repo lukacf/meerkat \
       --signer-workflow lukacf/meerkat/.github/workflows/connect-forge-downloads.yml \
-      --source-digest "${SOURCE_SHA:?}"
+      --source-digest "${SOURCE_SHA:?}" || exit 1
   done
   if command -v sha256sum >/dev/null; then
     sha256sum -c "$base.tar.gz.sha256"
   else
     shasum -a 256 -c "$base.tar.gz.sha256"
   fi
-)
+) &&
+  root=$(mktemp -d "$HOME/meerkat-forge.XXXXXXXX") &&
+  (umask 077 && tar -xzpf "$base.tar.gz" -C "$root") &&
+  cd "$root/$base" &&
+  printf 'Ready in %s\n' "$PWD"
 ```
 
-Stop on any failure. Expect `OK` for both the archive and the index.
-As your own user, extract into a new private directory and preserve the
-archive permissions. Keep the directory intact.
-
-```sh
-umask 077
-root=$(mktemp -d "$HOME/meerkat-forge.XXXXXXXX") &&
-  tar -xzpf "$base.tar.gz" -C "$root" &&
-  cd "$root/$base"
-```
+Continue only after `Ready in` prints the new directory. Keep that folder
+intact. For a single agent, [start Connect](#give-one-agent-a-tool-during-a-conversation)
+from there. To set up a team, continue with Forge.
 
 ## Install the Forge shortcut
 
@@ -85,6 +87,15 @@ The launcher checks the files, permissions and native programs and installs
 Keep the unpacked directory and Python installation in place. The shortcut
 uses both on every launch. If a file changed or an extra file appeared,
 unpack a fresh copy of the verified archive and install the shortcut again.
+
+If the shortcut fails to open, run `./meta-forge serve --colony --prepare-only`
+from the extracted folder in a terminal. This checks the installation
+without starting a team. Look for `Prepared Core/Meta` and the release
+version. If Python is missing, set `PYTHON_BIN` to the absolute path to
+CPython 3.12 for the same CPU as the download and reinstall the shortcut.
+If the operating system blocks a program, stop and check with your
+administrator. A GitHub build attestation does not establish Apple
+Developer ID signing or notarization.
 
 For local Node MCPB packages, install a trusted Node.js runtime before
 installing the shortcut. The shortcut remembers the resolved executable

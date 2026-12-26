@@ -176,6 +176,31 @@ check_downloads() {
   done
 }
 check_downloads "$work/readback"
+```
+
+### Check first launch from the draft
+
+For each advertised desktop, record the OS, CPU, CPython version and
+archive digest. Start with a clean user profile. Download the three draft files
+from the authenticated release page in a browser. Match their digests to
+the accepted files. Follow [the download guide](colony/README.md) through
+verification and shortcut installation. Open **Meerkat Forge** from the
+applications menu. Check that the
+browser shows the first setup screen without sending a prompt. Close the
+tab and open the shortcut again. Record the result and any system prompt.
+Check the packaged `bin/meerkat-connect agent --help` separately.
+
+On Mac, keep the browser's download protections in place. If the system
+refuses to open a program, record which step failed and stop. The package
+job checks native signatures and installs the shortcut in a temporary
+home. Neither that job nor a GitHub attestation establishes that a desktop
+user can open the browser download.
+
+### Publish and check the public files
+
+After the owner confirms the draft checks, continue in the same shell.
+
+```bash
 gh release edit "$tag" --repo "$repo" --draft=false --latest=false
 check_downloads "$work/published"
 gh release view "$tag" --repo "$repo" --json url,isDraft,tagName,assets

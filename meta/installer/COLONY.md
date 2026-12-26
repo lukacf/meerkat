@@ -1,14 +1,18 @@
 # Run Forge and Connect from source
 
-This guide targets 0.9.31. For 0.9.28, use the
+Use this guide with the Git revision you are building. For 0.9.28, use the
 [0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 Use [Forge](#start-a-colony-with-forge) to design and launch a team,
 [Connect](#give-one-agent-a-missing-tool) to find tools for one agent,
 or [the colony host](#run-an-exported-team) to run an existing design.
 You can use each independently. This guide builds the programs locally.
-For a release with a `colony-v` companion, the [prebuilt download](release/colony/README.md)
-includes the same three programs, web interface and Python dependencies.
+To skip the build, look for a matching `colony-v` release and follow
+the [download guide](release/colony/README.md) for that version. Choose
+only a platform listed on the release. The package includes all three
+programs, the web interface and Python dependencies. Packaged Forge requires
+CPython 3.12 for the same CPU as the download. The native Connect agent
+can run on its own.
 
 ## Prepare the checkout
 

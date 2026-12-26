@@ -1326,13 +1326,16 @@ semver-breaks-meta:
 # `rpc_dispatch_path_fits_debug_worker_stack_budget` (4 MiB at opt-level 0).
 # Nightly only: a release build of meerkat-rpc's tests is minutes of runner
 # time that must not land on the release path.
+# The router tests live in the library. Filter at Cargo target selection
+# in both phases so nextest never builds unrelated integration binaries.
+# The nightly job supplies the MCP fixture separately before this target.
 stack-budget-release:
 	@echo "$(GREEN)Measuring the RPC dispatch path on 1 MiB release worker stacks...$(NC)"
-	$(CARGO) nextest run --release -p meerkat-rpc --all-features --no-run
+	$(CARGO) nextest run --release -p meerkat-rpc --all-features --lib --no-run
 	@# RUST_MIN_STACK sizes every spawned thread of every process it reaches,
 	@# rustc's included (it segfaults at 1 MiB), so build first and only run
 	@# the test binaries under the budget.
-	RUST_MIN_STACK=1048576 $(CARGO) nextest run --release -p meerkat-rpc --all-features --no-fail-fast -E 'test(/router::tests::/)'
+	RUST_MIN_STACK=1048576 $(CARGO) nextest run --release -p meerkat-rpc --all-features --lib --no-fail-fast -E 'test(/router::tests::/)'
 
 semver-breaks-selftest:
 	@echo "$(GREEN)Self-testing the semver-breaks gates...$(NC)"

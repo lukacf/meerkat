@@ -1266,16 +1266,17 @@ fi
 bb_client_exec() {
   env -i "${bb_client_env[@]}" "${bb_bin}" "$@"
 }
-# The same client, with stderr also copied to a log. The tee redirect sits on
-# the simple `env -i` command here and must never be put on a call of a
-# function: bash keeps a process substitution's pipe open in the shell while a
-# function runs, the client inherits it as an extra descriptor, the Bazel
-# server it daemonizes keeps it for --max_idle_secs, and the `wait` for tee
-# below then blocked for 600 s after every build (#1744).
+# Copy only stderr to the run log. A process substitution can leave an
+# extra pipe writer in the Bazel server, keeping the caller's log reader
+# open until --max_idle_secs even after this script returns (#1744).
+# A foreground pipeline drains tee before we read the log. Save stdout
+# on fd 3 and close that copy in both children. pipefail propagates errors.
 bb_client_exec_logged() {
   local log="$1"
   shift
-  env -i "${bb_client_env[@]}" "${bb_bin}" "$@" 2> >(tee "${log}" >&2)
+  {
+    env -i "${bb_client_env[@]}" "${bb_bin}" "$@" 2>&1 1>&3 3>&- | tee "${log}" >&2 3>&-
+  } 3>&1
 }
 if [[ "${#extra_args[@]}" -gt 0 ]]; then
   bb_args+=("${extra_args[@]}")
@@ -1559,8 +1560,6 @@ for attempt in 1 2; do
   started_at="$(date +%s)"
   bb_client_exec_logged "${run_log}" "${bb_args[@]}"
   status="$?"
-  # Let the tee process substitution finish flushing before the log is read.
-  wait 2>/dev/null
   drained_at="$(date +%s)"
   set -e
   bazel_elapsed="$(sed -n 's/.*INFO: Elapsed time: \([0-9][0-9]*\)\(\.[0-9]*\)\{0,1\}s.*/\1/p' "${run_log}" | tail -n 1)"

@@ -7532,9 +7532,8 @@ async fn run_s100_morning_standup(evidence: Journal) -> Result<(), Box<dyn std::
             .await?;
         let barge_in_end = fixture_end_entry(&timeline, barge_in).ok_or("barge-in fixture_end")?;
         let overlap_ms = barge_in_end.detail_u64("overlap_ms").unwrap_or(0);
-        let barge_in_start_ms = fixture_start_entry(&timeline, barge_in)
-            .map(|e| e.t_ms)
-            .ok_or("barge-in fixture_start")?;
+        let barge_in_start = fixture_start_entry(&timeline, barge_in).ok_or("barge-in fixture_start")?;
+        let barge_in_start_ms = barge_in_start.t_ms;
         // The reply to the barge-in is judged by what the user hears: the
         // assistant says "done" in speech that started after the user's
         // barge-in speech did (provider audio clock), whether or not the
@@ -7542,7 +7541,7 @@ async fn run_s100_morning_standup(evidence: Journal) -> Result<(), Box<dyn std::
         // before the user finishes (soak d98607e1 R5: "Done." while the user
         // was still saying "... just say done"); talking over the user is
         // judged by the talk-over check below, not by event order.
-        let (timeline, reissued) = s100_wait_barge_in_reply(&mut live, barge_in_start_ms).await?;
+        let (timeline, reissued) = s100_wait_barge_in_reply(&mut live, barge_in_start).await?;
         let barge_in_timing = SpokenTurn::from_timeline(&timeline, barge_in).ok_or("barge-in timing")?;
         let assistant_quiet_after_barge_in_ms = timeline
             .iter()
@@ -8726,26 +8725,30 @@ fn quiet_lane_timeout(
 /// can exclude this reply when the user finishes speaking after "done".
 async fn s100_wait_barge_in_reply(
     live: &mut PublicLiveHarness,
-    barge_in_start_ms: u64,
+    barge_in_start: &TimelineEntry,
 ) -> Result<(Vec<TimelineEntry>, String), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
-        let timeline = live.peer.timeline().await?;
-        let events = live.peer.events().await?;
+        // Check speech and transcript at the same instant. A new reply can
+        // start between two separate reads of the peer.
+        let snapshot = live.peer.snapshot().await?;
+        let timeline: Vec<TimelineEntry> = serde_json::from_value(snapshot["timeline"].clone())?;
+        let events = snapshot["events"]
+            .as_array()
+            .ok_or("barge-in snapshot missing events")?;
+        let reply = s100_barge_in_reply(barge_in_start, events)?;
         let audio_ended = timeline
             .iter()
             .rev()
             .find(|e| {
-                e.t_ms >= barge_in_start_ms
+                e.t_ms >= barge_in_start.t_ms
                     && matches!(
                         e.kind,
                         TimelineKind::AssistantAudioStart | TimelineKind::AssistantAudioEnd
                     )
             })
             .is_some_and(|e| e.kind == TimelineKind::AssistantAudioEnd);
-        if audio_ended
-            && let Some(reply) = s100_barge_in_reply(&timeline, &events, barge_in_start_ms)
-        {
+        if audio_ended && let Some(reply) = reply {
             return Ok((timeline, reply.to_owned()));
         }
         if Instant::now() >= deadline {
@@ -8760,32 +8763,28 @@ async fn s100_wait_barge_in_reply(
 }
 
 /// The assistant output delta saying "done" that started (provider audio
-/// clock) at or after the user's first barge-in input delta. The barge-in's
-/// first input delta is the first user input event after the last provider
-/// event the peer logged at or before the barge-in onset (the timeline's
-/// `first_input_delta` is recorded once per session, not per utterance: soak
-/// 93b6aaec S100 R1).
+/// clock) at or after the user's first barge-in input delta. Only the
+/// fixture's event count includes every pre-onset transcript fragment.
+/// The peer omits deltas from provider_event timeline entries.
 fn s100_barge_in_reply<'a>(
-    timeline: &[TimelineEntry],
+    barge_in_start: &TimelineEntry,
     events: &'a [Value],
-    barge_in_start_ms: u64,
-) -> Option<&'a str> {
-    let onset_index = timeline
-        .iter()
-        .filter(|e| e.kind == TimelineKind::ProviderEvent && e.t_ms <= barge_in_start_ms)
-        .filter_map(|e| e.detail_u64("event_index"))
-        .max()
-        .and_then(|index| usize::try_from(index).ok());
-    let first_after = onset_index.map_or(0, |index| index + 1);
-    let (heard_index, heard) = events
-        .iter()
-        .enumerate()
-        .skip(first_after)
-        .find(|(_, e)| is_user_input(e))?;
-    let heard_start = heard["start_ms"].as_f64()?;
-    events
-        .iter()
-        .skip(heard_index)
+) -> Result<Option<&'a str>, &'static str> {
+    let cursor = barge_in_start
+        .detail_u64("event_count_at_start")
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or("barge-in fixture_start missing a valid event_count_at_start")?;
+    let mut after_start = events
+        .get(cursor..)
+        .ok_or("barge-in fixture_start event count exceeds the peer event count")?
+        .iter();
+    let Some(heard_start) = after_start
+        .find(|e| is_user_input(e))
+        .and_then(|heard| heard["start_ms"].as_f64())
+    else {
+        return Ok(None);
+    };
+    Ok(after_start
         .filter(|e| {
             e["type"] == "session.output_transcript.delta"
                 && e["start_ms"]
@@ -8793,7 +8792,7 @@ fn s100_barge_in_reply<'a>(
                     .is_some_and(|start| start >= heard_start)
         })
         .filter_map(|e| e["delta"].as_str())
-        .find(|delta| normalize_words(delta).split(' ').any(|word| word == "done"))
+        .find(|delta| normalize_words(delta).split(' ').any(|word| word == "done")))
 }
 
 /// The text blocks of one `block_assistant` history row, joined.
@@ -16646,20 +16645,48 @@ mod config_tests {
     }
 
     #[test]
+    fn s100_barge_in_cannot_take_the_previous_requests_done() {
+        use super::support::{TimelineEntry, TimelineKind};
+        // A late input fragment and readout arrived between the commentary
+        // acknowledgement and fixture start. Neither delta appears as a
+        // provider_event on the timeline. The interruption got no answer.
+        let timeline = [
+            TimelineEntry {
+                t_ms: 300,
+                kind: TimelineKind::ProviderEvent,
+                detail: serde_json::json!({"type": "session.commentary.appended", "event_index": 0}),
+            },
+            TimelineEntry {
+                t_ms: 400,
+                kind: TimelineKind::FixtureStart,
+                detail: serde_json::json!({"id": 7, "event_count_at_start": 3}),
+            },
+        ];
+        let events = [
+            serde_json::json!({"type": "session.commentary.appended"}),
+            serde_json::json!({"type": "session.input_transcript.delta", "delta": " testing.", "start_ms": 37000}),
+            serde_json::json!({"type": "session.output_transcript.delta", "delta": " Done.", "start_ms": 39000}),
+            serde_json::json!({"type": "session.input_transcript.delta", "delta": " Just say done", "start_ms": 41000}),
+        ];
+        let start = super::fixture_start_entry(&timeline, 7).unwrap();
+        assert_eq!(super::s100_barge_in_reply(start, &events), Ok(None));
+        // A count at the end is valid. A truncated snapshot or missing
+        // boundary must never fall back to searching the whole session.
+        assert_eq!(super::s100_barge_in_reply(start, &events[..3]), Ok(None));
+        assert!(super::s100_barge_in_reply(start, &events[..2]).is_err());
+        let mut invalid = start.clone();
+        invalid.detail = serde_json::json!({"id": 7});
+        assert!(super::s100_barge_in_reply(&invalid, &events).is_err());
+    }
+
+    #[test]
     fn s100_barge_in_reply_is_judged_by_content_after_the_barge_in() {
         use super::support::{TimelineEntry, TimelineKind};
-        // The session's only first_input_delta is the earlier request's
-        // (soak 93b6aaec R1); the barge-in is located by the provider events
-        // the peer logged before its onset at 400.
-        let entry = |t_ms: u64, kind: TimelineKind, index: u64| TimelineEntry {
-            t_ms,
-            kind,
-            detail: serde_json::json!({"event_index": index}),
+        let start = TimelineEntry {
+            t_ms: 400,
+            kind: TimelineKind::FixtureStart,
+            detail: serde_json::json!({"id": 7, "event_count_at_start": 2}),
         };
-        let timeline = vec![
-            entry(100, TimelineKind::FirstInputDelta, 0),
-            entry(300, TimelineKind::ProviderEvent, 1),
-        ];
         let input = |text: &str, start: f64| serde_json::json!({"type": "session.input_transcript.delta", "delta": text, "start_ms": start});
         let output = |text: &str, start: f64| serde_json::json!({"type": "session.output_transcript.delta", "delta": text, "start_ms": start});
         let answered = vec![
@@ -16670,8 +16697,8 @@ mod config_tests {
             input(" just say done", 49400.0),
         ];
         assert_eq!(
-            super::s100_barge_in_reply(&timeline, &answered, 400),
-            Some(" Done.")
+            super::s100_barge_in_reply(&start, &answered),
+            Ok(Some(" Done."))
         );
         // The provider can split the input across the interruption. Its
         // last fragment may start well after the short reply has finished.
@@ -16685,21 +16712,22 @@ mod config_tests {
         ];
         assert!(super::answer_transcript_text(&split, 0).is_empty());
         assert_eq!(
-            super::s100_barge_in_reply(&timeline, &split, 400),
-            Some(" Done.")
+            super::s100_barge_in_reply(&start, &split),
+            Ok(Some(" Done."))
         );
         let mut stale = split;
         stale[3] = output(" Done.", 40799.0);
-        assert_eq!(super::s100_barge_in_reply(&timeline, &stale, 400), None);
+        assert_eq!(super::s100_barge_in_reply(&start, &stale), Ok(None));
         stale[3] = output(" Undone.", 42100.0);
-        assert_eq!(super::s100_barge_in_reply(&timeline, &stale, 400), None);
+        assert_eq!(super::s100_barge_in_reply(&start, &stale), Ok(None));
         let unanswered: Vec<_> = answered
             .iter()
             .filter(|e| e["delta"] != " Done.")
             .cloned()
             .collect();
-        assert!(
-            super::s100_barge_in_reply(&timeline, &unanswered, 400).is_none(),
+        assert_eq!(
+            super::s100_barge_in_reply(&start, &unanswered),
+            Ok(None),
             "the readout's \"Done!\" before the barge-in is not its reply"
         );
     }

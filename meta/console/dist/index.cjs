@@ -71259,6 +71259,7 @@ async function fetchWithConsoleTimeout(input, init, label2, timeoutMs = DEFAULT_
     try {
       return await consume(response);
     } catch (error48) {
+      signal?.throwIfAborted();
       throw timedOut() ?? error48;
     }
   } finally {
@@ -71359,7 +71360,7 @@ function everyMobParam(everyMob) {
   return everyMob ? { [CONSOLE_MOBS_SELECTOR_PARAM2]: CONSOLE_MOBS_SELECTOR_EVERY2 } : {};
 }
 async function rpc(baseUrl, method, params, timeoutMs = DEFAULT_CONSOLE_FETCH_TIMEOUT_MS2, signal) {
-  const response = await fetchWithConsoleTimeout(
+  const result = await fetchWithConsoleTimeout(
     "".concat(baseUrl).concat(CONSOLE_RPC_PATHS2.jsonRpc),
     {
       method: "POST",
@@ -71373,12 +71374,14 @@ async function rpc(baseUrl, method, params, timeoutMs = DEFAULT_CONSOLE_FETCH_TI
     },
     "console rpc",
     timeoutMs,
-    signal
+    signal,
+    async (response) => {
+      if (!response.ok) {
+        throw await consoleResponseFailure("".concat(method, " request failed"), response);
+      }
+      return consoleResponseJson(method, response);
+    }
   );
-  if (!response.ok) {
-    throw await consoleResponseFailure("".concat(method, " request failed"), response);
-  }
-  const result = await consoleResponseJson(method, response);
   if (result.error) {
     const typedError = normalizeConsoleInteractionRejectedError(result.error);
     if (typedError) {
@@ -96513,9 +96516,9 @@ function AgentChangeConfirm({
   const sender2 = useChangeSender(api, change, displayName);
   const request = import_react109.default.useRef(null);
   const [reading, setReading] = import_react109.default.useState(false);
-  const [schedules, setSchedules] = import_react109.default.useState(null);
+  const [schedules, setSchedules] = import_react109.default.useState();
+  const checking = !waiting && schedules === void 0;
   const [asked, setAsked] = import_react109.default.useState(0);
-  const opening = import_react109.default.useRef(null);
   const loadRecord = import_react109.default.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
   const plan = import_react109.default.useRef(api.plan);
@@ -96523,42 +96526,35 @@ function AgentChangeConfirm({
   const questionId = import_react109.default.useId();
   const consequenceId = import_react109.default.useId();
   import_react109.default.useEffect(() => {
-    setSchedules(null);
-    opening.current = null;
-    if (waiting) return void 0;
+    if (waiting) return;
     let active = true;
-    const read3 = loadRecord.current(name2).then(
-      (record15) => {
-        if (!active) return null;
-        request.current = agentRefRequest(record15);
-        return request.current;
-      },
-      // A read that fails here is not said: Confirm reads the record itself,
-      // and says so when it cannot.
-      () => null
-    );
-    opening.current = read3;
-    void read3.then(async (asks) => {
-      if (!asks) return;
-      let answer;
+    async function preview3() {
+      let words5 = null;
       try {
-        answer = await plan.current(change, asks);
+        const record15 = await loadRecord.current(name2);
+        if (!active) return;
+        const asks = agentRefRequest(record15);
+        request.current = asks;
+        const answer = await plan.current(change, asks);
+        if (answer.kind === "plan") words5 = plannedSchedulesWords(answer.plan.schedules);
       } catch {
-        return;
+      } finally {
+        if (active) setSchedules(words5);
       }
-      if (active && answer.kind === "plan") setSchedules(plannedSchedulesWords(answer.plan.schedules));
-    });
+    }
+    void preview3();
     return () => {
       active = false;
     };
   }, [name2, change, waiting, asked]);
   const confirm = async () => {
+    if (checking || reading || sender2.busy) return;
     if (!request.current) {
       setReading(true);
       try {
-        const opened = opening.current;
-        opening.current = null;
-        request.current = (opened ? await opened : null) ?? agentRefRequest(await api.loadRecord(name2));
+        const record15 = await api.loadRecord(name2);
+        if (!rootRef.current) return;
+        request.current = agentRefRequest(record15);
       } catch (error48) {
         const said = readFailure(error48);
         sender2.setResult({ kind: "note", message: said.sentence, detail: said.detail, alert: true });
@@ -96572,6 +96568,7 @@ function AgentChangeConfirm({
   const reload = () => {
     request.current = null;
     sender2.setResult(null);
+    setSchedules(void 0);
     setAsked((count6) => count6 + 1);
   };
   const busy = reading || sender2.busy;
@@ -96604,6 +96601,7 @@ function AgentChangeConfirm({
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("p", { className: "lifecycle-confirm__consequence", id: consequenceId, children: [
             words4.consequence,
+            checking && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { role: "status", children: " Checking schedule changes\u2026" }),
             schedules ? (
               // Part of what the dialog is described by, on a line of its own.
               /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
@@ -96626,7 +96624,7 @@ function AgentChangeConfirm({
           }
         ) : null,
         /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "cc-btn-row lifecycle-confirm__actions", children: [
-          open ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { variant: change === "remove" ? "danger" : "primary", disabled: busy, onClick: () => void confirm(), "data-testid": "identity-confirm-yes", children: words4.confirm }) : null,
+          open ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { variant: change === "remove" ? "danger" : "primary", disabled: busy || checking, onClick: () => void confirm(), "data-testid": "identity-confirm-yes", children: words4.confirm }) : null,
           open && change === "remove" && onArchiveInstead ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { disabled: busy, onClick: onArchiveInstead, "data-testid": "identity-confirm-archive-instead", children: "Archive instead" }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { ref: cancelRef, disabled: busy, variant: open ? "default" : "ghost", onClick: onClose, "data-testid": "identity-confirm-cancel", children: open ? "Cancel" : "Close" })
         ] })
@@ -96660,7 +96658,7 @@ function AgentChangePanel({
       onClose,
       onArchiveInstead: change === "remove" && controls2.archive ? () => onSwitch("archive") : void 0
     },
-    change
+    JSON.stringify([name2, change, !!waiting])
   );
 }
 function AgentChangeButtons({
@@ -125257,7 +125255,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "5d9e92ed5bdf".trim() : "";
+  const named = true ? "f0559aa4cbfa".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

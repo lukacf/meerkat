@@ -2069,6 +2069,45 @@ describe("long-term agents in the console", () => {
     view.unmount();
   }, 60_000);
 
+  it("waits for schedule consequences before accepting permanent removal", async () => {
+    const family = createScriptedIdentityFamily();
+    family.seed({ name: "scout", display_name: "Scout", profile: "worker" });
+    family.setSchedules("scout", [{ schedule_id: "sched-0001", name: "Morning report" }]);
+    seedDock(ROSTER);
+    const harness = transport(family);
+    const execute = harness.executeCommand!;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    harness.executeCommand = async (input) => {
+      const answer = await execute(input);
+      if (consoleCommandMethod(input.command) === "meta/identity/plan") await held;
+      return answer;
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    try {
+      await selectAgent(view, "scout");
+      fireEvent.click(view.getByTestId("roster-action:scout:remove"));
+      const dialog = within(await find(view, "identity-confirm:scout:remove"));
+      await waitFor(() => expect(calls(family, "meta/identity/plan")).toHaveLength(1));
+      const yes = dialog.getByTestId("identity-confirm-yes") as HTMLButtonElement;
+      expect((dialog.getByTestId("identity-confirm-cancel") as HTMLButtonElement).disabled).toBe(false);
+      await act(async () => { fireEvent.click(yes); });
+      expect(calls(family, "meta/identity/remove")).toHaveLength(0);
+      expect(yes.disabled).toBe(true);
+      await act(async () => { release(); });
+      expect((await dialog.findByTestId("identity-confirm-schedules")).textContent)
+        .toBe("Its schedule Morning report will be ended.");
+      expect(calls(family, "meta/identity/remove")).toHaveLength(0);
+      expect(yes.disabled).toBe(false);
+      fireEvent.click(yes);
+      await find(view, "identity-notice");
+      expect(calls(family, "meta/identity/remove")).toHaveLength(1);
+    } finally {
+      release();
+      view.unmount();
+    }
+  }, 60_000);
+
   it("the_question_of_an_archive_an_unarchive_and_a_removal_says_what_it_will_do_to_the_agents_schedules", async () => {
     const family = createScriptedIdentityFamily();
     family.seed({ name: "scout", display_name: "Scout", profile: "worker" });

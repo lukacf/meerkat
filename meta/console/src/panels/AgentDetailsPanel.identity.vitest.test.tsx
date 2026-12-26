@@ -3,12 +3,13 @@
  * belongs to the agent it was opened for. A pane that is shown another
  * agent in place carries no confirmation over to it.
  */
-import { fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { IdentityInspectViewState } from "@console-core";
 import type { IdentityChangesApi } from "../lib/use-identity-changes";
 import { AgentDetailsPanel } from "./AgentDetailsPanel";
+import { AgentChangePanel } from "./IdentityChangePanels";
 
 function inspect(identity: string, displayName: string): IdentityInspectViewState {
   return {
@@ -28,6 +29,34 @@ beforeEach(() => {
 });
 
 describe("an agent's details and the changes of its record", () => {
+  it("discards a record retry when a different confirmation replaces the dialog", async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const loadRecord = vi.fn(async (name: string) => {
+      await held;
+      return { name, specDigest: "first" };
+    }).mockRejectedValueOnce(new Error("read unavailable"));
+    const change = vi.fn();
+    const api = {
+      loadRecord, change, plan: vi.fn(), pending: [], ended: [], mintRequestId: () => "request-1",
+    } as unknown as IdentityChangesApi;
+    const dialog = (name: string, waiting: boolean) => (
+      <AgentChangePanel name={name} displayName={name} change="remove" api={api} waiting={waiting}
+        controls={{ archive: false }} onClose={() => {}} onSwitch={() => {}} />
+    );
+    const view = render(dialog("warden", false));
+    const yes = view.getByTestId("identity-confirm-yes") as HTMLButtonElement;
+    await waitFor(() => expect(yes.disabled).toBe(false));
+    fireEvent.click(yes);
+    expect(loadRecord.mock.calls).toEqual([["warden"], ["warden"]]);
+    view.rerender(dialog("porter", true));
+    await act(async () => { release(); });
+    expect(change).not.toHaveBeenCalled();
+    expect(api.plan).not.toHaveBeenCalled();
+    expect(view.getByTestId("identity-confirm:porter:remove").textContent).toContain("never started");
+    view.unmount();
+  });
+
   it("shows no confirmation of another agent's change when the pane is shown another agent in place", async () => {
     const loadRecord = vi.fn(async (name: string) => ({
       name, profile: "worker", specDigest: `sha256:${name}`, archived: false, readiness: "dormant", openOperations: [], instructions: [], labels: {}, peers: [],
@@ -68,7 +97,10 @@ describe("an agent's details and the changes of its record", () => {
     fireEvent.click(view.getByTestId("inspect-action:courier:remove"));
     const confirm = view.getByTestId("identity-confirm:courier:remove");
     expect(confirm.textContent).toContain("Remove The courier for good?");
-    fireEvent.click(within(confirm).getByTestId("identity-confirm-yes"));
+    const yes = within(confirm).getByTestId("identity-confirm-yes") as HTMLButtonElement;
+    expect(yes.disabled).toBe(true);
+    await waitFor(() => expect(yes.disabled).toBe(false));
+    fireEvent.click(yes);
     await waitFor(() => expect(change).toHaveBeenCalledTimes(1));
     expect(loadRecord.mock.calls).toEqual([["warden"], ["courier"]]);
     expect(change.mock.calls[0].slice(0, 2)).toEqual(["remove", { name: "courier", expected_spec_digest: "sha256:courier" }]);

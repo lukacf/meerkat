@@ -776,19 +776,16 @@ builds them for macOS 11.0, and the release refuses an Intel binary that
 declares a newer minimum (`scripts/check-macos-x86-release-binary`, run on
 Apple silicon under Rosetta). No such check covers the arm64 binaries.
 
-The GitHub-hosted lane ad-hoc codesigns the macOS binaries. On the BuildBuddy
-lane, which the project's releases use, the arm64 binaries carry the linker's
-ad-hoc signature and the Intel binaries carry none. That changes nothing a user
-runs into: x86_64 code needs no signature, on an Intel Mac or under Rosetta,
-and the documented install paths (`brew install lukacf/meerkat/rkat`, a
-`curl` download of the archive, the SDKs' `rkat-rpc` download) set no
-quarantine attribute, so Gatekeeper never assesses the binary. A binary
-downloaded with a browser is quarantined, and Gatekeeper then refuses an
-unsigned and an ad-hoc-signed binary alike (neither is Developer ID signed or
-notarized), with the same remedy: remove the attribute
-(`xattr -d com.apple.quarantine rkat`). What differs: `codesign -v` reports no
-signature on an Intel binary, and a policy that allows binaries by their code
-directory hash (CDHash) needs a signature to hash.
+For Core 0.9.33, the Apple silicon binaries carry an ad hoc signature and
+the Intel binaries are unsigned. Neither has an Apple Developer ID signature.
+A GitHub build attestation verifies build provenance, not Apple notarization.
+
+A browser download can carry a quarantine attribute. Gatekeeper may block
+the binary even when its checksum and attestation match. Verify the archive
+against the [release assets](#where-the-prebuilt-binaries-come-from) and
+follow local security policy. On a managed Mac, ask your administrator
+before proceeding. The [Connect and Forge package](/meta/forge/quickstart)
+is a separate download; check its own platform and signing notes.
 
 The Windows binary is x86_64 only.
 The packaging step checks that every binary embeds the release version, so
@@ -796,11 +793,11 @@ The packaging step checks that every binary embeds the release version, so
 
 ## Meta
 
-Meta's gateway binaries are built and released by the
-[meerkat-meta](https://github.com/lukacf/meerkat-meta) repository's own
-lane; the glibc floor and portability gate described on this page do not apply
-to them. Start from the [Meta quickstart](/meta/quickstart) for its install
-and build paths.
+For the Meta gateway, open [Meerkat releases](https://github.com/lukacf/meerkat/releases)
+and select the `meta-v` tag matching your Core version. The `v` tag alone
+lists Core binaries. Check the Meta release for its own supported targets
+and checksums. Follow the [Meta quickstart](/meta/quickstart) to choose
+between a prebuilt gateway and a source build.
 
 ## See Also
 

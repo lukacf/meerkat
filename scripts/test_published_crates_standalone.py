@@ -1603,6 +1603,11 @@ class CensusPhases(unittest.TestCase):
         def command(cmd, cwd, env, log, echo=False):
             where = {out / "ws": "the unpacked workspace", root: "the repository"}.get(cwd, str(cwd))
             self.assertEqual(cmd[0], "cargo")
+            debug = out / "target-standalone" / "debug"
+            self.debug_at_start = debug.exists()
+            if log.name == "demo.naive.log":
+                (debug / "deps").mkdir(parents=True)
+                (debug / "deps" / "demo").write_text("built")
             ran.append((cmd[1:], where, pathlib.Path(env["CARGO_TARGET_DIR"]).relative_to(out).as_posix(), log.name))
             echoed.append(echo)
             work.append(log.name)
@@ -1685,6 +1690,77 @@ class CensusPhases(unittest.TestCase):
         self.assertEqual(pcs.CENSUS_PACKAGING, "package")
         self.assertEqual(pcs.CENSUS_STEPS, ("package", "naive-build", "test", "list-standalone", "list-workspace"))
         self.assertEqual(set(pcs.CENSUS_PART_MEMBERS), set(pcs.ISOLATED_STEPS))
+
+    def test_only_the_opted_in_workspace_phase_discards_standalone_debug_before_cargo(self):
+        for flag, phased in ((None, True), ("0", True), ("1", False), ("1", True)):
+            runner = self.tmp / f"runner-{flag}-{phased}"
+            out = runner / "standalone-census"
+            debug = out / "target-standalone" / "debug"
+            with self.subTest(flag=flag, phased=phased), unittest.mock.patch.dict(os.environ, RUNNER_TEMP=str(runner)):
+                os.environ.pop("STANDALONE_CENSUS_DISCARD_DEBUG", None)
+                if flag is not None:
+                    os.environ["STANDALONE_CENSUS_DISCARD_DEBUG"] = flag
+                if phased:
+                    self.phases(out, phased_outputs(), upto=3)
+                    self.assertTrue(self.debug_at_start)
+                    self.assertTrue((debug / "deps" / "demo").is_file())
+                code, _ = self.census(out, phased_outputs(), "list-workspace" if phased else None)
+                keep = not phased or flag != "1"
+                self.assertEqual((code, self.debug_at_start, debug.exists()), (0, keep, keep))
+
+    def test_discard_keeps_the_inputs_and_the_verdict_even_after_a_failed_listing(self):
+        for name in ("every command passes", "the standalone listing fails", "the workspace listing fails"):
+            runner = self.tmp / name
+            out = runner / "standalone-census"
+            outputs, expected, _ = self.SCENARIOS[name]
+            with self.subTest(name), unittest.mock.patch.dict(os.environ, RUNNER_TEMP=str(runner),
+                                                             STANDALONE_CENSUS_DISCARD_DEBUG="1"):
+                self.census(runner / "whole", outputs)
+                self.phases(out, outputs, upto=3)
+                for path in ("target-standalone/package/demo.crate", "target-workspace/debug/deps/demo", "package.log"):
+                    (out / path).parent.mkdir(parents=True, exist_ok=True)
+                    (out / path).write_text("keep")
+                debug = out / "target-standalone" / "debug"
+                kept = {p: p.read_bytes() for p in out.rglob("*") if p.is_file() and debug not in p.parents}
+                self.assertEqual(self.census(out, outputs, "list-workspace")[0], expected)
+                self.assertEqual(self.ran, self.COMMANDS[-1:])
+                self.assertFalse(debug.exists())
+                self.assertEqual({p: p.read_bytes() for p in kept}, kept)
+                self.assertEqual((out / "census.json").read_bytes(), (runner / "whole/census.json").read_bytes())
+
+    def test_discard_needs_a_valid_continuation_under_runner_temp_without_symlinks(self):
+        for case in ("no root", "wrong root", "out", "target", "debug", "missing part", "duplicate",
+                     "missing manifest", "missing debug"):
+            runner = self.tmp / case
+            out = runner / "standalone-census"
+            target = out / "target-standalone"
+            debug = target / "debug"
+            with self.subTest(case), unittest.mock.patch.dict(os.environ, RUNNER_TEMP=str(runner),
+                                                             STANDALONE_CENSUS_DISCARD_DEBUG="1"):
+                self.phases(out, phased_outputs(), upto=3)
+                if case == "missing debug":
+                    shutil.rmtree(debug)
+                    self.assertEqual(self.census(out, phased_outputs(), "list-workspace")[0], 0)
+                    continue
+                if case == "no root":
+                    del os.environ["RUNNER_TEMP"]
+                elif case == "wrong root":
+                    os.environ["RUNNER_TEMP"] = str(self.tmp)
+                elif case == "missing part":
+                    pcs.census_part_path(out, "demo", "list-standalone").unlink()
+                elif case == "duplicate":
+                    pcs.write_census_part(out, "demo", "list-workspace", {"rc": 0, "listing": ""})
+                elif case == "missing manifest":
+                    (out / "ws/demo-0.9.12/Cargo.toml").unlink()
+                else:
+                    path = {"out": out, "target": target, "debug": debug}[case]
+                    moved = path.rename(runner / "elsewhere")
+                    path.symlink_to(moved, target_is_directory=True)
+                with self.assertRaises(FileNotFoundError if case == "missing manifest" else pcs.UsageError):
+                    self.census(out, phased_outputs(), "list-workspace")
+                self.assertEqual(self.ran, [])
+                self.assertEqual((debug / "deps" / "demo").read_text(), "built")
+                self.assertFalse((out / "census.json").exists())
 
     WORK = ["package", "demo.naive.log", "demo.test.log", "demo.list-standalone.log", "demo.list-workspace.log"]
 
@@ -2463,6 +2539,13 @@ class CensusWorkflow(unittest.TestCase):
         if phase == pcs.CENSUS_PACKAGING:
             return command
         return [*self.STOP_CACHE.split(), "bash", "scripts/run-memory-limited", f"census-{phase}", *command]
+
+    def test_only_the_workspace_listing_discards_the_standalone_build(self):
+        flag = 'STANDALONE_CENSUS_DISCARD_DEBUG: "1"'
+        text = "\n".join(self.lines())
+        self.assertEqual(text.count("STANDALONE_CENSUS_DISCARD_DEBUG"), 1)
+        step = text.split("      - name: " + self.LATER_PHASES[-1] + "\n")[1].split("      - name: ", 1)[0]
+        self.assertIn("        env:\n          " + flag + "\n", step)
 
     def test_only_the_isolated_build_serializes_compilers(self):
         jobs = [line.strip() for line in self.lines() if "CARGO_BUILD_JOBS" in line]

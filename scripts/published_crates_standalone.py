@@ -1502,6 +1502,26 @@ def read_census_part(out: pathlib.Path, crate: str, phase: str) -> dict:
     return part
 
 
+def discard_standalone_debug(out: pathlib.Path) -> None:
+    """Free only this job's compiled tests and dependencies, keeping packages and evidence."""
+    runner = pathlib.Path(os.environ.get("RUNNER_TEMP", ""))
+    if not runner.is_absolute() or out != runner / "standalone-census":
+        raise UsageError("standalone cleanup requires the runner's temporary census directory")
+    target = out / "target-standalone"
+    debug = target / "debug"
+    if any(path.is_symlink() for path in (out, target, debug)):
+        raise UsageError("refusing a symlink in the standalone build path")
+    try:
+        before = shutil.disk_usage(out).free
+        if debug.exists():
+            shutil.rmtree(debug)
+        after = shutil.disk_usage(out).free
+    except OSError as err:
+        raise UsageError(f"could not reclaim the standalone build: {err}") from err
+    print(f"  standalone cleanup: disk_free_mib_before={before // 2**20} "
+          f"disk_free_mib_after={after // 2**20}", flush=True)
+
+
 def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str, allow_dirty: bool,
            phase: str | None = None) -> int:
     manifest = load_manifest(root)
@@ -1578,6 +1598,10 @@ def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str,
             # never ends still shows how far its command came. The command,
             # its log and its part are the ones of a census that prints
             # nothing while it runs.
+            # All prior parts and the unpacked manifest are readable. Only
+            # the workspace build remains, with its own target directory.
+            if phase == "list-workspace" and os.environ.get("STANDALONE_CENSUS_DISCARD_DEBUG") == "1":
+                discard_standalone_debug(out)
             part = census_phase(phase, *shared, echo=True)
             write_census_part(out, crate, phase, part)
             print(f"  {crate:<36}{phase}: exit code {part['rc']}", flush=True)

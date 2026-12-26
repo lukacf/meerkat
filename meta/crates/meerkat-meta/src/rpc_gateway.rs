@@ -3029,6 +3029,70 @@ default_binding = "local"
         (builder, tmp, stdout_rx)
     }
 
+    fn self_hosted_inline_video_config(inline_video: bool) -> Config {
+        let mut config = Config::default();
+        config.self_hosted.servers.insert(
+            "local".to_string(),
+            meerkat_core::SelfHostedServerConfig {
+                transport: meerkat_core::SelfHostedTransport::OpenAiCompatible,
+                base_url: "http://127.0.0.1:11434".to_string(),
+                api_style: meerkat_core::SelfHostedApiStyle::Responses,
+            },
+        );
+        config.self_hosted.models.insert(
+            "video-alias".to_string(),
+            meerkat_core::SelfHostedModelConfig {
+                server: "local".to_string(),
+                remote_model: "video-model".to_string(),
+                display_name: "Video Alias".to_string(),
+                family: "video-family".to_string(),
+                tier: meerkat_core::model_profile::catalog::ModelTier::Supported,
+                context_window: None,
+                max_input_tokens: None,
+                max_output_tokens: None,
+                vision: true,
+                image_tool_results: true,
+                inline_video,
+                supports_temperature: true,
+                supports_thinking: false,
+                supports_reasoning: false,
+                supports_web_search: false,
+                call_timeout_secs: None,
+                stream_inactivity_timeout_secs: None,
+                reasoning_effort_levels: None,
+            },
+        );
+        config
+    }
+
+    // A configured model can be absent from the canonical catalog. Preserve
+    // both an explicit refusal and the distinct unknown-model answer.
+    #[tokio::test]
+    async fn the_gateway_callback_builder_forwards_configured_inline_video_support() {
+        for enabled in [true, false] {
+            let (builder, _tmp, _stdout_rx) =
+                gateway_builder_over(self_hosted_inline_video_config(enabled));
+            for (model, expected) in [("video-alias", Some(enabled)), ("unknown-alias", None)] {
+                let identity = meerkat_core::SessionLlmIdentity {
+                    model: model.to_string(),
+                    provider: meerkat_core::Provider::SelfHosted,
+                    self_hosted_server_id: Some("local".to_string()),
+                    provider_params: None,
+                    auth_binding: None,
+                };
+                let inner =
+                    SessionAgentBuilder::model_supports_inline_video(&builder.inner, &identity)
+                        .await;
+                assert_eq!(inner, expected, "factory capability for {model}");
+                assert_eq!(
+                    SessionAgentBuilder::model_supports_inline_video(&builder, &identity).await,
+                    inner,
+                    "gateway capability for {model} with inline_video={enabled}"
+                );
+            }
+        }
+    }
+
     fn named_binding(realm: &str, binding: &str) -> meerkat_core::AuthBindingRef {
         meerkat_core::AuthBindingRef {
             realm: meerkat_core::RealmId::parse(realm).expect("realm id"),
@@ -19943,6 +20007,20 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
         self.inner.session_comms_identity_root()
     }
 
+    // The factory consults the current configured registry. The trait
+    // default would miss models defined only in the host configuration.
+    fn model_supports_inline_video<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        identity: &'life1 meerkat_core::SessionLlmIdentity,
+    ) -> BoxedSend<'async_trait, Option<bool>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.model_supports_inline_video_boxed(identity)
+    }
+
     // Forwarded: the inner factory builder answers from the model registry
     // of the config a build reads. This wrapper adds SDK callbacks around
     // agent construction and knows no model. The trait's default answers
@@ -20083,6 +20161,13 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
 /// again for every method. A method added to that impl as an `async fn`
 /// does not compile: write it in the same two parts.
 impl StdioCallbackAgentBuilder {
+    fn model_supports_inline_video_boxed<'a>(
+        &'a self,
+        identity: &'a meerkat_core::SessionLlmIdentity,
+    ) -> BoxedSend<'a, Option<bool>> {
+        self.inner.model_supports_inline_video(identity)
+    }
+
     fn instruction_lowering_for_identity_boxed<'a>(
         &'a self,
         identity: &'a meerkat_core::SessionLlmIdentity,

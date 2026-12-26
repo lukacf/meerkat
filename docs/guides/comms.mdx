@@ -363,6 +363,26 @@ In mob terms: a host that wants to rebuild a mob whose predecessor is still aliv
 When `CommsRuntime` is created, it automatically registers itself in the active namespace. When dropped, it unregisters from that namespace (generation-exactly, so a superseded generation's drop is a no-op).
 </Accordion>
 
+### Local delegate helpers
+
+Use `inproc` for local `delegate` calls unless you need network comms.
+With TCP or Unix domain sockets, each local helper starts its own signed
+listener. The parent and helper need separate endpoints.
+
+- **TCP:** If the parent already listens on a fixed address and port, a
+  helper using that same address and port fails before its turn starts.
+  For temporary loopback listeners, use `127.0.0.1:0` so the OS assigns
+  each listener its own port.
+- **Unix domain sockets:** Use distinct socket paths. In the same process,
+  a helper using the same path as the parent can remove the parent's socket
+  file and bind its own listener there. Both can still advertise the same
+  path. That does not mean new connections reach the parent. Retiring the
+  helper does not guarantee that the parent regains the path.
+
+Separate endpoints do not establish trust. If the helper uses the parent's
+key, `delegate` reports `wired: false`. The helper can still return its task
+result without a direct peer connection.
+
 ## Message types
 
 <Accordion title="MessageKind and Status">

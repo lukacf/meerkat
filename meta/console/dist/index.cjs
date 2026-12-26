@@ -104526,6 +104526,30 @@ function stateTone(state) {
 function statePill(state) {
   return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(StatusPill, { tone: stateTone(state), children: humanizeEnum(state) });
 }
+function actorLabel(value) {
+  const prefix2 = "local@-:principal:principal:";
+  if (!value.startsWith(prefix2)) return value;
+  try {
+    const parts = JSON.parse(value.slice(prefix2.length));
+    if (!Array.isArray(parts) || parts.length !== 3 || !parts.every((part2) => typeof part2 === "string" && part2.trim())) return value;
+    const [kind, domain3, subject] = parts;
+    if (!["human", "personal_agent", "shared_agent", "runtime_host", "service_account"].includes(kind)) return value;
+    const issuer = domain3.replace(/^oidc-issuer:/, "");
+    if (!issuer.trim()) return value;
+    return joinMeta(subject, kind === "human" ? void 0 : humanizeEnum(kind), issuer);
+  } catch {
+    return value;
+  }
+}
+function actorDetails(value) {
+  if (!value) return void 0;
+  const label2 = actorLabel(value);
+  if (value === label2) return value;
+  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("details", { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("summary", { children: label2 }),
+    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("code", { children: value })
+  ] });
+}
 function citation(row3) {
   return JSON.stringify({ responsibility_id: row3.responsibility, ruling_id: row3.id });
 }
@@ -104755,7 +104779,7 @@ function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onRe
     {
       title: humanizeEnum(row3.verdict),
       status: statePill(row3.state),
-      subtitle: row3.decider,
+      subtitle: actorLabel(row3.decider),
       ariaLabel: "Decision details",
       onClose,
       testId: "decision-ledger-details",
@@ -104778,7 +104802,7 @@ function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onRe
           ] })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(DrawerSection, { label: "Lifecycle", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(KeyValueList, { items: [
-          { label: "Decided by", value: row3.decider },
+          { label: "Decided by", value: actorDetails(row3.decider) },
           { label: "Decided", value: formatAbsoluteTime(row3.ruled_at) },
           { label: "Duration", value: durationLabel(row3.duration) },
           { label: "Review date", value: formatAbsoluteTime(row3.review_at) },
@@ -104786,13 +104810,13 @@ function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onRe
           { label: "Replaces", value: row3.supersedes },
           { label: "Replaced by", value: row3.superseded_by },
           { label: "Spent", value: formatAbsoluteTime(row3.spent_at) },
-          { label: "Spent by", value: row3.spent_by },
+          { label: "Spent by", value: actorDetails(row3.spent_by) },
           { label: "Action ID", value: row3.spent_action_id },
           { label: "Revoked", value: formatAbsoluteTime(row3.revoked_at) },
-          { label: "Revoked by", value: row3.revoked_by },
+          { label: "Revoked by", value: actorDetails(row3.revoked_by) },
           { label: "Revocation reason", value: row3.revocation_reason },
           { label: "Deleted", value: formatAbsoluteTime(row3.deleted_at) },
-          { label: "Deleted by", value: row3.deleted_by },
+          { label: "Deleted by", value: actorDetails(row3.deleted_by) },
           { label: "Deletion reason", value: row3.deletion_reason }
         ] }) }),
         /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(DrawerSection, { label: "Sources", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(KeyValueList, { items: [
@@ -104957,7 +104981,7 @@ function DecisionLedgerPanel({
           ListRow,
           {
             title: row3.statement,
-            subtitle: joinMeta(humanizeEnum(row3.verdict), row3.decider, row3.scope.join(", ")),
+            subtitle: joinMeta(humanizeEnum(row3.verdict), actorLabel(row3.decider), row3.scope.join(", ")),
             meta: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
               statePill(row3.state),
               /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(RelativeTime, { value: row3.ruled_at })
@@ -126984,7 +127008,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "106fd1d363f6".trim() : "";
+  const named = true ? "1ff185adbf92".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page3) {

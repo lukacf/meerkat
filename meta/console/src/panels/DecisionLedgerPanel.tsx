@@ -28,6 +28,32 @@ function statePill(state: string) {
   return <StatusPill tone={stateTone(state)}>{humanizeEnum(state)}</StatusPill>;
 }
 
+// Only shorten recognized local principal keys. Keep the issuer intact since
+// different issuers may assign the same subject to different people.
+function actorLabel(value: string): string {
+  const prefix = "local@-:principal:principal:";
+  if (!value.startsWith(prefix)) return value;
+  try {
+    const parts: unknown = JSON.parse(value.slice(prefix.length));
+    if (!Array.isArray(parts) || parts.length !== 3 ||
+      !parts.every(part => typeof part === "string" && part.trim())) return value;
+    const [kind, domain, subject] = parts;
+    if (!["human", "personal_agent", "shared_agent", "runtime_host", "service_account"].includes(kind)) return value;
+    const issuer = domain.replace(/^oidc-issuer:/, "");
+    if (!issuer.trim()) return value;
+    return joinMeta(subject, kind === "human" ? undefined : humanizeEnum(kind), issuer);
+  } catch {
+    return value;
+  }
+}
+
+function actorDetails(value?: string) {
+  if (!value) return undefined;
+  const label = actorLabel(value);
+  if (value === label) return value;
+  return <details><summary>{label}</summary><code>{value}</code></details>;
+}
+
 // Use the same exact selector as workgraph_register_read. Neither a free-text
 // match nor a ruling ID alone identifies a decision across responsibilities.
 function citation(row: DecisionLedgerRow) {
@@ -262,7 +288,7 @@ function DecisionDetails({ row, canManage, canCreate, spend, blocked, onReview, 
   const copy = canCreate && canCopy(row);
   return (
     <DetailDrawer title={humanizeEnum(row.verdict)} status={statePill(row.state)}
-      subtitle={row.decider} ariaLabel="Decision details" onClose={onClose} testId="decision-ledger-details">
+      subtitle={actorLabel(row.decider)} ariaLabel="Decision details" onClose={onClose} testId="decision-ledger-details">
       <DrawerSection label="Decision">
         <p className="decision-ledger__text">{row.statement}</p>
         <KeyValueList className="decision-ledger__facts" items={[
@@ -284,7 +310,7 @@ function DecisionDetails({ row, canManage, canCreate, spend, blocked, onReview, 
       </DrawerSection>
       <DrawerSection label="Lifecycle">
         <KeyValueList items={[
-          { label: "Decided by", value: row.decider },
+          { label: "Decided by", value: actorDetails(row.decider) },
           { label: "Decided", value: formatAbsoluteTime(row.ruled_at) },
           { label: "Duration", value: durationLabel(row.duration) },
           { label: "Review date", value: formatAbsoluteTime(row.review_at) },
@@ -292,13 +318,13 @@ function DecisionDetails({ row, canManage, canCreate, spend, blocked, onReview, 
           { label: "Replaces", value: row.supersedes },
           { label: "Replaced by", value: row.superseded_by },
           { label: "Spent", value: formatAbsoluteTime(row.spent_at) },
-          { label: "Spent by", value: row.spent_by },
+          { label: "Spent by", value: actorDetails(row.spent_by) },
           { label: "Action ID", value: row.spent_action_id },
           { label: "Revoked", value: formatAbsoluteTime(row.revoked_at) },
-          { label: "Revoked by", value: row.revoked_by },
+          { label: "Revoked by", value: actorDetails(row.revoked_by) },
           { label: "Revocation reason", value: row.revocation_reason },
           { label: "Deleted", value: formatAbsoluteTime(row.deleted_at) },
-          { label: "Deleted by", value: row.deleted_by },
+          { label: "Deleted by", value: actorDetails(row.deleted_by) },
           { label: "Deletion reason", value: row.deletion_reason },
         ]} />
       </DrawerSection>
@@ -435,7 +461,7 @@ export function DecisionLedgerPanel({
           <RowList className="decision-ledger__list">
             {rows.map(row => (
               <ListRow key={citation(row)} title={row.statement}
-                subtitle={joinMeta(humanizeEnum(row.verdict), row.decider, row.scope.join(", "))}
+                subtitle={joinMeta(humanizeEnum(row.verdict), actorLabel(row.decider), row.scope.join(", "))}
                 meta={<>{statePill(row.state)}<RelativeTime value={row.ruled_at} /></>}
                 selected={detail === row} ariaExpanded={detail === row}
                 testId={`decision-ledger-row:${row.id}`} onActivate={() => setSelected(citation(row))} />

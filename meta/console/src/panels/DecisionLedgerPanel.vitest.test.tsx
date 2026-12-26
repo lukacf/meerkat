@@ -79,6 +79,40 @@ describe("Decision ledger", () => {
     expect(data.onFilter).toHaveBeenLastCalledWith("", "");
   });
 
+  it("shows the subject and full issuer and discloses each exact lifecycle identity", () => {
+    const actors = ["decide", "spend", "revoke", "delete"].map(path => {
+      const issuer = "http://127.0.0.1/ledger-test/" + path;
+      const key = "local@-:principal:principal:" + JSON.stringify(["human", "oidc-issuer:" + issuer, "local-alice"]);
+      return { key, label: "local-alice · " + issuer };
+    });
+    const [decider, spender, revoker, deleter] = actors;
+    render(<DecisionLedgerPanel {...props({ rows: [{
+      ...ruling, decider: decider.key, spent_by: spender.key, revoked_by: revoker.key, deleted_by: deleter.key,
+    }] })} />);
+    const row = screen.getByTestId("decision-ledger-row:ruling_beta");
+    expect(row).toHaveTextContent(decider.label);
+    expect(row).not.toHaveTextContent("local@-");
+    open();
+    for (const { key, label } of actors) {
+      const summary = within(details()).getByText(label, { selector: "summary" });
+      fireEvent.click(summary);
+      expect(summary.closest("details")).toHaveAttribute("open");
+      expect(summary.closest("details")?.querySelector("code")?.textContent).toBe(key);
+    }
+  });
+
+  it.each([
+    'local@-:principal:principal:["human","issuer",false]',
+    'local@-:principal:principal:["unknown","issuer","alice"]',
+    "local@-:principal:principal:[bad",
+    "other@-:principal:principal:[123]",
+  ])("leaves unrecognized actor %s intact", decider => {
+    render(<DecisionLedgerPanel {...props({ rows: [{ ...ruling, decider }] })} />);
+    expect(screen.getByTestId("decision-ledger-row:ruling_beta")).toHaveTextContent(decider);
+    open();
+    expect(details()).toHaveTextContent(decider);
+  });
+
   it("shows provenance, copies an exact selector and returns keyboard focus on Escape", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });

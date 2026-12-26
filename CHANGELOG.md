@@ -35,6 +35,22 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- Rust callers that match errors exhaustively must handle two new variants,
+  `SurfaceSessionRecoveryError::RestoreRejected` in `meerkat-core` and
+  `BuildAgentError::SessionRestore` in `meerkat`. Each carries a boxed
+  `SessionError`. Propagate that error to the caller. Do not substitute
+  default settings or retry the unchanged session.
+
+### Fixed
+
+- When stored settings cannot be restored, session reads and turn starts
+  now return a `session_restore_rejected` error through JSON-RPC, REST and
+  MCP. The error identifies the record category and sets `retryable` to
+  `false` without exposing the stored value. The session stays closed to
+  new turns until the restore problem is resolved.
+
 ## [0.9.33] - 2026-12-25
 
 ### Verification

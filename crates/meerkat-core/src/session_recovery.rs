@@ -158,24 +158,14 @@ impl SessionDefaults {
     fn restore(
         session: &Session,
     ) -> Result<(Self, Option<SessionDeferredTurnState>), SurfaceSessionRecoveryError> {
-        let metadata = session
-            .restored_metadata()
-            .map_err(rejected_record)?
-            .ok_or_else(|| {
-                SurfaceSessionRecoveryError::MissingSessionMetadata(session.id().to_string())
-            })?;
-        let build_state = session
-            .restored_build_state()
-            .map_err(rejected_record)?
-            .ok_or_else(|| {
-                SurfaceSessionRecoveryError::MissingSessionBuildState(session.id().to_string())
-            })?;
-        let deferred = session
-            .restored_deferred_turn_state()
-            .map_err(rejected_record)?;
-        session
-            .restored_lifecycle_terminal()
-            .map_err(rejected_record)?;
+        let settings = session.restore_settings()?;
+        let metadata = settings.metadata.ok_or_else(|| {
+            SurfaceSessionRecoveryError::MissingSessionMetadata(session.id().to_string())
+        })?;
+        let build_state = settings.build_state.ok_or_else(|| {
+            SurfaceSessionRecoveryError::MissingSessionBuildState(session.id().to_string())
+        })?;
+        let deferred = settings.deferred_turn;
         Ok((
             Self {
                 metadata,
@@ -297,17 +287,13 @@ impl From<EffectiveTurnConfig> for RecoveredSessionBuild {
 pub enum SurfaceSessionRecoveryError {
     /// The stored record is present but its restore authority rejected it.
     #[error(transparent)]
-    RestoreRejected(Box<crate::SessionError>),
+    RestoreRejected(#[from] crate::service::SessionRestoreRecord),
     #[error("persisted session {0} is missing session metadata")]
     MissingSessionMetadata(String),
     #[error("persisted session {0} is missing session build state")]
     MissingSessionBuildState(String),
     #[error("{0}")]
     InvalidOverride(String),
-}
-
-fn rejected_record(error: crate::SessionError) -> SurfaceSessionRecoveryError {
-    SurfaceSessionRecoveryError::RestoreRejected(Box::new(error))
 }
 
 pub fn has_build_only_turn_overrides(overrides: &SurfaceSessionRecoveryOverrides) -> bool {

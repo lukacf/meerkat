@@ -7714,6 +7714,9 @@ impl SessionRuntime {
                     data: None,
                 }
             }
+            RecoveryError::Recovery(SurfaceSessionRecoveryError::RestoreRejected(record)) => {
+                session_error_to_rpc(SessionError::restore_rejected(record))
+            }
             RecoveryError::Recovery(other) => RpcError {
                 code: error::INTERNAL_ERROR,
                 message: other.to_string(),
@@ -53541,6 +53544,10 @@ mod tests {
         use meerkat_core::service::SessionRestoreRecord;
 
         let rejection = SessionError::restore_rejected(SessionRestoreRecord::Metadata);
+        let from_recovery =
+            SessionRuntime::recovery_error_to_rpc(SessionRestoreRecord::Metadata.into());
+        assert_eq!(from_recovery.data, rejection.structured_data());
+        assert_eq!(from_recovery.code, error::INTERNAL_ERROR);
         let response = RpcResponse::from_error(
             Some(RpcId::Str("read-request".into())),
             session_error_to_rpc(rejection),

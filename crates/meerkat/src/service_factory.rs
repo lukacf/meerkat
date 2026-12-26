@@ -183,7 +183,7 @@ fn build_agent_error_to_session_error(
     auth_failure_detail: Option<meerkat_core::AuthFailureDetail>,
 ) -> SessionError {
     match error {
-        BuildAgentError::SessionRestore(error) => *error,
+        BuildAgentError::SessionRestore(record) => SessionError::restore_rejected(record),
         BuildAgentError::RuntimeProfile(refusal) => SessionError::CapabilityUnavailable(refusal),
         #[cfg(feature = "comms")]
         BuildAgentError::SessionIdentityInUse(session_id) => SessionError::Agent(
@@ -2773,7 +2773,7 @@ mod tests {
         let expected = refusal.structured_data();
         let message = refusal.to_string();
         let error = build_agent_error_to_session_error(
-            BuildAgentError::SessionRestore(Box::new(refusal)),
+            BuildAgentError::SessionRestore(meerkat_core::service::SessionRestoreRecord::Metadata),
             None,
             None,
             None,

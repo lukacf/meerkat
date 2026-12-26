@@ -39,9 +39,10 @@ them.
 
 - Rust callers that match errors exhaustively must handle two new variants,
   `SurfaceSessionRecoveryError::RestoreRejected` in `meerkat-core` and
-  `BuildAgentError::SessionRestore` in `meerkat`. Each carries a boxed
-  `SessionError`. Propagate that error to the caller. Do not substitute
-  default settings or retry the unchanged session.
+  `BuildAgentError::SessionRestore` in `meerkat`. Each carries a
+  `SessionRestoreRecord`. Use `SessionError::restore_rejected(record)`
+  to return the structured error. Do not substitute default settings or
+  retry the unchanged session.
 
 ### Fixed
 

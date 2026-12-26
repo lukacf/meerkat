@@ -223,7 +223,8 @@ pub enum SessionError {
 
 /// The durable record whose generated restore authority rejected the snapshot.
 /// This closed set is safe to return without revealing any stored value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("Stored session settings could not be restored.")]
 #[serde(rename_all = "snake_case")]
 pub enum SessionRestoreRecord {
     Metadata,
@@ -645,7 +646,7 @@ impl SessionError {
     /// Decoder diagnostics can include stored values and stay off the wire.
     pub fn restore_rejected(record: SessionRestoreRecord) -> Self {
         Self::FailedWithData {
-            message: "Stored session settings could not be restored.".to_owned(),
+            message: record.to_string(),
             data: serde_json::json!({
                 "kind": Self::RESTORE_REJECTED,
                 "record": record,

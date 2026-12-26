@@ -6626,6 +6626,9 @@ mod orchestrator {
     ) -> SessionError {
         use crate::session_runtime::errors::RecoveryError;
         match error {
+            RecoveryError::Recovery(
+                meerkat_core::SurfaceSessionRecoveryError::RestoreRejected(record),
+            ) => SessionError::restore_rejected(record),
             RecoveryError::Recovery(error) => SessionError::Agent(
                 meerkat_core::error::AgentError::InternalError(error.to_string()),
             ),

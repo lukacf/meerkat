@@ -1938,6 +1938,14 @@ fn persisted_session_decode_error(message: impl Into<String>) -> serde_json::Err
     ))
 }
 
+/// The settings decoded together from one snapshot before actor construction.
+/// A missing record is distinct from a rejected one.
+pub struct RestoredSessionSettings {
+    pub metadata: Option<SessionMetadata>,
+    pub deferred_turn: Option<SessionDeferredTurnState>,
+    pub build_state: Option<SessionBuildState>,
+}
+
 impl Session {
     /// Install one current compact transcript graph after out-of-line domain
     /// projections have been materialized.
@@ -8654,14 +8662,6 @@ impl Session {
             .map_err(|_| SessionError::restore_rejected(SessionRestoreRecord::Metadata))
     }
 
-    /// Read deferred turn state for a caller, preserving absence and redacting decoder details.
-    pub fn restored_deferred_turn_state(
-        &self,
-    ) -> Result<Option<SessionDeferredTurnState>, SessionError> {
-        self.try_deferred_turn_state()
-            .map_err(|_| SessionError::restore_rejected(SessionRestoreRecord::DeferredTurn))
-    }
-
     /// Read lifecycle terminal for a caller, preserving absence and redacting decoder details.
     pub fn restored_lifecycle_terminal(
         &self,
@@ -8680,11 +8680,30 @@ impl Session {
     /// it to code that relies on already restored machine facts. Independent
     /// observations such as history need only decode the records they use.
     pub fn validate_for_resume(&self) -> Result<(), SessionError> {
-        self.restored_metadata()?;
-        self.restored_deferred_turn_state()?;
-        self.restored_lifecycle_terminal()?;
-        self.restored_build_state()?;
-        Ok(())
+        self.restore_settings()
+            .map(drop)
+            .map_err(SessionError::restore_rejected)
+    }
+
+    /// Decode the selected snapshot once. The runtime store remains the
+    /// authority for archive status even when the document terminal decodes.
+    pub fn restore_settings(&self) -> Result<RestoredSessionSettings, SessionRestoreRecord> {
+        let metadata = self
+            .try_session_metadata()
+            .map_err(|_| SessionRestoreRecord::Metadata)?;
+        let deferred_turn = self
+            .try_deferred_turn_state()
+            .map_err(|_| SessionRestoreRecord::DeferredTurn)?;
+        self.try_lifecycle_terminal()
+            .map_err(|_| SessionRestoreRecord::LifecycleTerminal)?;
+        let build_state = self
+            .try_build_state()
+            .map_err(|_| SessionRestoreRecord::BuildState)?;
+        Ok(RestoredSessionSettings {
+            metadata,
+            deferred_turn,
+            build_state,
+        })
     }
 
     /// Store durable deferred-turn control state in the session metadata map.
@@ -11968,6 +11987,8 @@ mod tests {
 
     #[test]
     fn restore_rejected_preserves_record_kind_and_absence() {
+        fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_unwind_safe::<crate::SurfaceSessionRecoveryError>();
         let empty = Session::new();
         assert!(empty.restored_metadata().unwrap().is_none());
         empty.validate_for_resume().unwrap();
@@ -11980,6 +12001,12 @@ mod tests {
             let mut session = Session::new();
             let sentinel = serde_json::json!("private test value");
             session.set_metadata_unchecked(key, sentinel.clone());
+            let Err(crate::SurfaceSessionRecoveryError::RestoreRejected(category)) =
+                crate::session_recovery::SessionDefaults::from_session(&session)
+            else {
+                panic!("a rejected snapshot must not supply defaults");
+            };
+            assert_eq!(serde_json::to_value(category).unwrap(), record);
             let refusal = session.validate_for_resume().unwrap_err();
             assert!(refusal.is_restore_rejected());
             assert!(!refusal.to_string().contains("private test value"));

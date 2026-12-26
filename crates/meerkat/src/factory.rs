@@ -3337,7 +3337,7 @@ pub enum BuildAgentError {
 
     /// A durable record was rejected before the resumed agent could be built.
     #[error("{0}")]
-    SessionRestore(#[source] Box<meerkat_core::SessionError>),
+    SessionRestore(#[from] meerkat_core::service::SessionRestoreRecord),
 
     /// The build's declared tool restriction denies a tool the build neither
     /// composed nor finds in any tool vocabulary.
@@ -3375,12 +3375,6 @@ pub enum BuildAgentError {
     /// small.
     #[error("{0}")]
     ReasoningEffortRefused(Box<meerkat_core::ReasoningEffortRefusal>),
-}
-
-impl BuildAgentError {
-    fn session_restore(error: meerkat_core::SessionError) -> Self {
-        Self::SessionRestore(Box::new(error))
-    }
 }
 
 /// Authoritative, side-effect-free-with-respect-to-session-state LLM
@@ -7603,25 +7597,17 @@ impl AgentFactory {
             return Ok(None);
         };
         // Later assembly reads the same carrier's build state and mob authority.
-        session
-            .validate_for_resume()
-            .map_err(BuildAgentError::session_restore)?;
-        let Some(metadata) = session
-            .restored_metadata()
-            .map_err(BuildAgentError::session_restore)?
-        else {
+        let settings = session.restore_settings()?;
+        let Some(metadata) = settings.metadata else {
             let machine_precreated = matches!(
                 &build_config.runtime_build_mode,
                 meerkat_core::RuntimeBuildMode::SessionOwned(bindings)
                     if bindings.session_id() == session.id()
                         && meerkat_runtime::session_runtime_bindings_have_machine_authority(bindings)
             );
-            let generated_deferred_precreation = session
-                .restored_deferred_turn_state()
-                .map_err(BuildAgentError::session_restore)?
-                .is_some_and(|state| {
-                    state.first_turn_phase() == meerkat_core::DeferredFirstTurnPhase::Pending
-                });
+            let generated_deferred_precreation = settings.deferred_turn.is_some_and(|state| {
+                state.first_turn_phase() == meerkat_core::DeferredFirstTurnPhase::Pending
+            });
             if machine_precreated
                 && (session.messages().is_empty() || generated_deferred_precreation)
             {
@@ -13700,8 +13686,8 @@ impl AgentFactory {
         if let Some(session) = build_config.resume_session.as_ref()
             && (session.id() != session_id
                 || session
-                    .restored_metadata()
-                    .map_err(BuildAgentError::session_restore)?
+                    .try_session_metadata()
+                    .map_err(|_| meerkat_core::service::SessionRestoreRecord::Metadata)?
                     .is_some()
                 || !session.messages().is_empty())
         {

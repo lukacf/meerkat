@@ -237,7 +237,11 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      # The standalone listing is durable. Free its build products before
+      # Cargo builds the workspace tests in a separate target directory.
       - name: Standalone census, phase 4 of 4 (workspace test names, report)
+        env:
+          STANDALONE_CENSUS_DISCARD_DEBUG: "1"
         if: ${{ !cancelled() && matrix.shard == 'isolated' }}
         run: >-
           sccache --stop-server >/dev/null 2>&1 || true;

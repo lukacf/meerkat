@@ -242,8 +242,7 @@ You can stop here. The remaining sections are optional.
 
 - **Command not found:** Check `command -v rkat` in the terminal where you
   installed the CLI. Installing an SDK alone does not install the CLI.
-- **SDK cannot start the server:** Check for an older `rkat-rpc` on your
-  `PATH`. See the [Python](/sdks/python/overview) or
+- **SDK cannot start the server:** [Check the RPC version](#check-the-rpc-version). See the [Python](/sdks/python/overview) or
   [TypeScript](/sdks/typescript/overview) binary setup instructions.
 - **Authentication or model access error:** Check the [provider key](/guides/auth)
   in the shell that starts the program. `rkat models` lists catalog entries,
@@ -251,6 +250,31 @@ You can stop here. The remaining sections are optional.
 - **Still stuck?** See [how to report a bug](https://github.com/lukacf/meerkat#reporting-a-bug).
   Include the version, OS and minimal steps, not credentials, private prompts
   or session data.
+
+### Check the RPC version
+
+A Python or TypeScript client can connect to a different patch version.
+A successful handshake or a list of capabilities is not a version check.
+In the environment that starts your application, check these in order:
+
+1. `MEERKAT_BIN_PATH` overrides the client constructor. If it points to an
+   older binary, update it or remove the override (`unset MEERKAT_BIN_PATH`
+   in Bash).
+2. Check any explicit path passed to `MeerkatClient`.
+3. Otherwise, check `command -v rkat-rpc` in Bash. An older copy on `PATH`
+   takes precedence over the SDK download.
+
+Run the trusted executable you identified with `--version`, not just
+`rkat --version`. For example, for an absolute path in `MEERKAT_BIN_PATH`,
+run `"$MEERKAT_BIN_PATH" --version`. Compare it with the installed package version:
+`python -m pip show meerkat-sdk` in your active environment or `npm ls @rkat/sdk`
+in your project.
+To use a specific build, set `MEERKAT_BIN_PATH` to the absolute path of a
+verified matching `rkat-rpc` and restart your application.
+
+If none of those paths selects a binary, the published SDK tries to download
+its own version. See the [Python](/sdks/python/overview#the-rkat-rpc-binary)
+or [TypeScript](/sdks/typescript/overview#the-rkat-rpc-binary) download rules.
 
 ## Share State Across Surfaces
 

@@ -352,6 +352,23 @@ describe("MeerkatClient.connect()", () => {
     });
   }
 
+  it("forgets a temporary override when retrying the requested binary", { timeout: 15_000 }, async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "meerkat-ts-retry-"));
+    const override = mkdtempSync(path.join(os.tmpdir(), "meerkat-ts-override-"));
+    const client = new MeerkatClient(writeFixture(root, {}));
+    try {
+      process.env.MEERKAT_BIN_PATH = writeFixture(override, { refuseMethod: "initialize" });
+      await assert.rejects(client.connect(), { code: "-32603" });
+      delete process.env.MEERKAT_BIN_PATH;
+      assert.equal(await client.connect(), client);
+    } finally {
+      delete process.env.MEERKAT_BIN_PATH;
+      await client.close();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(override, { recursive: true, force: true });
+    }
+  });
+
   it("keeps a replacement alive when close interrupts initialize", { timeout: 15_000 }, async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "meerkat-ts-connect-"));
     const client = new MeerkatClient(writeFixture(root, {}));

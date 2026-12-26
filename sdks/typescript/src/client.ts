@@ -1288,7 +1288,7 @@ export class MeerkatClient {
   private _capabilities: Capability[] = [];
   private _methods = new Set<string>();
   private _serverContractVersion = "";
-  private rkatPath: string;
+  private readonly rkatPath: string;
   private pendingRequests = new Map<
     number,
     { resolve: (value: Record<string, unknown>) => void; reject: (reason: unknown) => void }
@@ -1458,7 +1458,8 @@ export class MeerkatClient {
     }
 
     const resolved = await MeerkatClient.resolveBinaryPath(this.rkatPath);
-    this.rkatPath = resolved.command;
+    // An override or downloaded path belongs to this attempt only.
+    const command = resolved.command;
 
     const hasAdvancedOptions = Boolean(
       options?.isolated
@@ -1479,7 +1480,7 @@ export class MeerkatClient {
     }
     const args = MeerkatClient.buildArgs(resolved.useLegacySubcommand, options);
 
-    this.process = spawn(this.rkatPath, args, {
+    this.process = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
     });
     // Fresh process, fresh stream: clear any recorded transport fault.
@@ -1512,7 +1513,7 @@ export class MeerkatClient {
         this.failTransport(
           new MeerkatError(
             "PROTOCOL_ERROR",
-            `${what} failed (${error.message}) while ${this.rkatPath} kept running: ` +
+            `${what} failed (${error.message}) while ${command} kept running: ` +
               "its stream can no longer be used",
           ),
         );
@@ -1527,7 +1528,7 @@ export class MeerkatClient {
       if (this.process === child) {
         this.process = null;
         this.rejectPendingRequests(
-          new MeerkatError("PROCESS_ERROR", `Failed to start ${this.rkatPath}: ${error.message}`),
+          new MeerkatError("PROCESS_ERROR", `Failed to start ${command}: ${error.message}`),
         );
         this.closeQueues();
       }
@@ -1549,7 +1550,7 @@ export class MeerkatClient {
       this.rejectPendingRequests(
         new MeerkatError(
           "PROCESS_EXITED",
-          `${this.rkatPath} exited before replying (code ${code ?? "null"}, signal ${signal ?? "null"})${suffix}`,
+          `${command} exited before replying (code ${code ?? "null"}, signal ${signal ?? "null"})${suffix}`,
         ),
       );
       this.closeQueues();

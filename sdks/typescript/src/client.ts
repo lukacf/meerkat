@@ -1567,6 +1567,17 @@ export class MeerkatClient {
     // The interface raises its input's error again as its own.
     this.rl.on("error", onStreamFailed("Reading the child's output"));
 
+    try {
+      return await this.finishConnect();
+    } catch (error) {
+      // A refused handshake can leave the child waiting for more input.
+      // A concurrent close and retry may already have replaced this child.
+      if (this.process === child) await this.close();
+      throw error;
+    }
+  }
+
+  private async finishConnect(): Promise<this> {
     // Handshake — `initialize` returns the generated `ServerCapabilities`
     // contract; fields are validated below.
     const initResult = (await this.request("initialize", {})) as Partial<ServerCapabilities> &

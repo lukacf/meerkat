@@ -1287,6 +1287,25 @@ class MeerkatClient:
             )
         )
 
+        # Failed context entry skips __aexit__. Release the new child here,
+        # including when the caller cancels a pending handshake.
+        child = self._process
+        try:
+            return await self._finish_connect()
+        except BaseException:
+            if self._process is child:
+                if self._dispatcher and self._dispatcher.transport_fault is not None:
+                    # Keep the terminal fault and stderr available to subsequent
+                    # requests until close(), even if only stdout went away.
+                    transport = self._child_transport
+                    await _terminate_child(child, self._child_exited)
+                    if transport is not None:
+                        transport.close()
+                else:
+                    await self.close()
+            raise
+
+    async def _finish_connect(self) -> MeerkatClient:
         # `initialize` returns the generated `ServerCapabilities` contract.
         result: ServerCapabilities | dict[str, Any] = await self._request(
             "initialize", {}
@@ -1366,22 +1385,22 @@ class MeerkatClient:
         caller's ``finally`` after the ``MeerkatError`` that explained the
         exit, so it must never raise ``ProcessLookupError`` over that error.
         """
-        if self._child_exit_watch is not None:
-            self._child_exit_watch.cancel()
+        # Detach this connection before the first await. A retry can install
+        # its own dispatcher and child while the old pipes are draining.
+        watch, self._child_exit_watch = self._child_exit_watch, None
+        dispatcher, self._dispatcher = self._dispatcher, None
+        process, self._process = self._process, None
+        transport, self._child_transport = self._child_transport, None
+        exited, self._child_exited = self._child_exited, None
+        stderr, self._stderr_tail = self._stderr_tail, None
+        if watch is not None:
+            watch.cancel()
             try:
-                await self._child_exit_watch
+                await watch
             except asyncio.CancelledError:
                 pass
-            self._child_exit_watch = None
-        if self._dispatcher:
-            await self._dispatcher.stop()
-            self._dispatcher = None
-        process = self._process
-        self._process = None
-        transport = self._child_transport
-        self._child_transport = None
-        exited = self._child_exited
-        self._child_exited = None
+        if dispatcher:
+            await dispatcher.stop()
         if process is not None:
             if process.stdin:
                 process.stdin.close()
@@ -1392,9 +1411,8 @@ class MeerkatClient:
             transport.close()
         # Stop the stderr drain after the child is gone so it reads the pipe
         # to EOF while the child is still shutting down.
-        if self._stderr_tail:
-            await self._stderr_tail.stop()
-            self._stderr_tail = None
+        if stderr:
+            await stderr.stop()
 
     @staticmethod
     async def _settle_child_exit(

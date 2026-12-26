@@ -4,16 +4,21 @@ description: "Choose the CLI, application components or SDK for your environment
 icon: "circle-info"
 ---
 
-For **one running agent**, [build Connect and try the Excel writer](/quickstart#give-one-agent-a-tool).
-For **a local team**, [start Forge from source](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md#start-a-colony-with-forge).
-Both paths use the Meerkat `v0.9.29` Git checkout on Linux or macOS. Building
-Forge also requires Python 3.11 or later with `venv` and `pip`, Node.js 20
-or later and npm. The Excel writer needs Node.js 22.2 or later.
+## Connect and Forge
 
-**Prebuilt Connect and Forge** is a separate download. Use it only when
-[Releases](https://github.com/lukacf/meerkat/releases) lists a matching
-`colony-v` archive for your platform. Running Forge from that archive needs
-CPython 3.12 of the same architecture. The native tools can run independently.
+[Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31)
+has downloads for Ubuntu 24.04 on x86-64 and macOS 15 on Apple silicon.
+The macOS download has no Apple Developer ID signature or notarization.
+
+- For **one agent**, [try the Excel writer](/quickstart#give-one-agent-a-tool)
+  with the native Connect executable and a trusted Node.js 22.2 or later.
+- For **a local team**, [verify the package and install the Forge shortcut](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack).
+  Forge requires CPython 3.12 for the same architecture.
+
+To [build from source](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#prepare-the-checkout)
+on Linux or macOS, use the `v0.9.31` Git checkout. Building Forge also
+requires Python 3.11 or later with `venv` and `pip`, Node.js 20 or later
+and npm.
 
 ## Standalone Connect releases
 

@@ -14,6 +14,9 @@ operate a team.
 
 ## Give a running agent a missing tool
 
+[Try the Excel writer](https://docs.rkat.ai/connect/quickstart#give-one-agent-a-tool)
+with the native agent from [Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31).
+
 On this development branch an agent can ask for a connector even when its
 session started with no MCP servers. The host can offer public research,
 review proposed software and add an approved operation to that same agent.
@@ -27,10 +30,8 @@ in another session with fresh access requests. An embedding host needs neither F
 
 ## Try a team on this branch
 
-The browser workflow targets 0.9.29. Follow the [source setup guide](../meta/installer/COLONY.md)
-or the [companion download guide](../meta/installer/release/colony/README.md)
-for a release with a matching `colony-v` download. Both guides point to the
-terminal walkthrough for 0.9.28.
+For a released build, [verify the 0.9.31 download and install the Forge shortcut](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack).
+To build this branch, follow the [source setup guide](../meta/installer/COLONY.md).
 
 Try asking Forge for a researcher and an editor. Paste a project update
 and its link into a manual workflow. Give only the researcher an optional

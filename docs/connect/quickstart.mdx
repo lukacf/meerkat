@@ -6,24 +6,50 @@ icon: "rocket"
 
 ## Give one agent a tool
 
-Use `meerkat-connect agent` from the Meerkat 0.9.29 source tree to add a
-tool and finish a task in the same conversation. You do not need Forge or a
-prebuilt download. The [standalone realm CLI](#standalone-cli) is a different
-installation.
+Try the Excel writer in one conversation with `meerkat-connect agent`.
+You can run the native agent without starting Forge or installing Python.
+The [standalone realm CLI](#standalone-cli) sets up tools for later sessions.
 
-1. On Linux or macOS, set `VERSION=0.9.29` and
-   [prepare a clean Git checkout](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md#prepare-the-checkout).
-   Skip the Forge setup and [build the standalone commands](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md#build-the-standalone-commands).
-   Stay in the shell where you set `CONNECT` to the built executable.
-   If you have a [verified companion download](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/release/colony/README.md#verify-and-unpack)
-   for your platform instead, set `CONNECT` to the absolute path of its
-   `bin/meerkat-connect`.
-2. Set `MODEL_CONFIG` to the absolute path of a standalone model configuration
-   without preconfigured MCP servers, governance or confinement. Keep governed
-   workloads on their native host. Set `MODEL` to a tool-capable model on that
-   route. Have a trusted Node.js 22.2 or later executable ready. The Excel
-   writer runs as your user. The model provider receives the figures and may
-   charge for the calls. This example leaves external search off.
+**Download.** On Ubuntu 24.04 x86-64 or macOS 15 Apple silicon, get the archive,
+index and checksum for your platform from [Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31).
+The macOS build has no Apple Developer ID signature or notarization.
+[Verify all three files and unpack the archive](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack).
+Stop before installing the Forge shortcut. Run these commands from the
+unpacked folder in a trusted local terminal.
+
+```sh
+CONNECT="$(pwd -P)/bin/meerkat-connect"
+"$CONNECT" agent --help
+```
+
+**Building from source?** On Linux or macOS, set `VERSION=0.9.31`,
+[prepare a clean checkout](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#prepare-the-checkout)
+and [build the standalone commands](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#build-the-standalone-commands).
+Stay in the shell where the build instructions set `CONNECT`.
+
+### Start a private session
+
+1. Use a standalone model configuration without preconfigured MCP servers,
+   governance or confinement. Keep governed workloads on their native host.
+   Set `MODEL_CONFIG` to the absolute path of the file and `MODEL` to a
+   tool-capable model on that route.
+
+   For a new personal setup using a provider key, you can start with an
+   empty TOML file outside the unpacked folder. For example, if your account
+   supports the model below, make `RKAT_OPENAI_API_KEY` available to this
+   shell through your secret manager. Keep keys out of the file and prompt.
+   See [provider settings](https://github.com/lukacf/meerkat/blob/v0.9.31/docs/guides/auth.mdx) for other routes.
+
+   ```sh
+   config_dir=$(mktemp -d "$HOME/connect.XXXXXXXX") &&
+     MODEL_CONFIG="$config_dir/model.toml" &&
+     touch "$MODEL_CONFIG" &&
+     MODEL=gpt-6.3-astra
+   ```
+
+2. Have a trusted Node.js 22.2 or later executable ready. The Excel writer
+   runs as your user. The model provider receives the figures and may charge
+   for calls. This example leaves external search off.
 
    ```sh
    reports=$(mktemp -d) &&
@@ -31,6 +57,16 @@ installation.
      printf 'Private output directory: %s\n' "$reports" &&
      "$CONNECT" agent --config "$MODEL_CONFIG" --model "$MODEL"
    ```
+
+   Look for `connect >`. The prompt alone does not verify provider access.
+   If startup fails, correct the problem and retry the command.
+
+   - **Missing file.** The 0.9.31 download reports `No such file or directory`.
+     Check that `"$CONNECT" agent --help` works. Run `test -f "$MODEL_CONFIG" &&
+     test -r "$MODEL_CONFIG" && echo "Config found"`. If nothing prints, set
+     `MODEL_CONFIG` to the full path of a readable TOML file.
+   - **Could not build the agent.** Check the model ID and provider settings
+     in the same shell. Keep credentials out of terminal transcripts.
 
 3. Ask for an Excel report with a total: North shipped 42 units, South 37
    and Central 81. Type `/workbook`. Enter the absolute path of your trusted
@@ -45,7 +81,7 @@ installation.
    printed directory. Check each region and the total of **160**. Use a new
    directory for each run. The writer refuses to replace an existing report.
 
-For a public service outside the catalog, try [discovery from a running agent](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md#give-one-agent-a-missing-tool)
+For a public service outside the catalog, try [discovery from a running agent](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#give-one-agent-a-missing-tool)
 in a separate session. Registry and web searches send queries outside your
 computer. Leave private details out. Check the publisher and endpoint before
 inspection, then review the operation and inputs before granting access.

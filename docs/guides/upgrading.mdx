@@ -27,17 +27,21 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 ### Steps
 
 1. Stop every process that shares the state root: the CLI, `rkat-rpc`,
-   `rkat-rest`, `rkat-mcp` and SDK applications.
-2. Back up the realm state root. Without a backup, a release that migrates
-   durable state cannot be rolled back.
+   `rkat-rest`, `rkat-mcp`, SDK applications and any gateway using that state.
+2. Record the versions and absolute paths in use. Back up the complete
+   realm state root and matching configuration with all writers stopped.
+   For Meta, include the [whole gateway state directory and external stores](/meta/guides/deployment#back-up-or-move-a-gateway-state-directory).
+   Keep the WorkGraph continuity witness outside the backup. Verify the
+   copy before opening the state with a new version.
 3. Run `rkat storage doctor` (read-only) and keep its report.
 4. Upgrade the binaries and SDKs (table below).
 5. Start the new version. It migrates durable state on first open. To
    migrate offline instead, run `rkat storage migrate` as a dry run, then
    with `--apply` (see [Storage Operations](/guides/storage-operations)).
 6. Run `rkat storage doctor` again and compare.
-7. Once the rollback window has passed, remove migration backups with
-   `rkat storage prune`.
+7. After verification and the rollback window, preview eligible maintenance
+   files with `rkat storage prune`. It lists files without deleting them.
+   Only use `--apply` after reviewing the list and the retention period.
 
 | Install path | Upgrade command |
 |---|---|
@@ -51,9 +55,30 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 ### Verify
 
 - `rkat --version` and `rkat-rpc --version` print the new version.
-- `rkat doctor` passes.
+- Run `rkat doctor` and review its findings. Check the provider and tools
+  you use; a warning for an unused provider does not mean the upgrade failed.
 - `rkat storage doctor` reports no new problems.
-- An SDK `connect()` succeeds.
+- Check [which RPC executable the SDK starts](/quickstart#check-the-rpc-version).
+  A successful `connect()` alone does not confirm the patch version.
+- Open a known session and check its history without resending a prompt.
+  For Meta, also check a known memory record if you use agent memory.
+
+### If you need to roll back
+
+Do not point an older executable at state the new version has opened.
+Stop all writers, set the changed state aside for review, and keep the
+verified pre-upgrade backup intact. Restore a copy of that backup and its
+matching configuration to the original paths. Do not mix individual
+files from the two versions. Follow the release-specific instructions
+below, including the [ledger recovery steps](#roll-back-a-core-realm-or-meta-gateway-with-a-ledger)
+if you use a WorkGraph continuity witness. Never replace the current
+witness with a backup.
+
+Before resuming work, compare activity since the backup with provider
+receipts and external changes. Restoring local state does not undo an
+email, payment or other action. Resolve uncertain outcomes before retrying.
+Use the matching older binaries and SDKs to check the restored session
+history before allowing new work.
 
 ## Upgrading to 0.9.33
 

@@ -26,6 +26,23 @@ python examples/002-hello-meerkat-py/main.py --check
 A successful check prints `Connected to rkat-rpc. Capabilities: 14. No model called.`
 The number can vary by build. This verifies the connection, not provider access.
 
+## Which runtime am I using?
+
+A successful handshake can work with an older runtime. The capability count
+is not a version number. In Bash, check for overrides in this order:
+
+```bash
+echo "MEERKAT_BIN_PATH: ${MEERKAT_BIN_PATH:-unset}"
+type -P rkat-rpc || echo "No rkat-rpc on PATH"
+```
+
+If `MEERKAT_BIN_PATH` names a binary, it takes priority over `PATH`.
+For a binary you trust, run `"$MEERKAT_BIN_PATH" --version` or, if only
+`PATH` supplies it, `rkat-rpc --version`. Compare the result with
+`python -m pip show meerkat-sdk`. If they differ, unset `MEERKAT_BIN_PATH`
+and remove the older directory from `PATH` in this shell, or point
+`MEERKAT_BIN_PATH` at a verified matching binary. Run `--check` again.
+
 ## Ask your first question
 
 This step sends a prompt to Claude Sonnet 5.6 and **can incur charges**.
@@ -49,9 +66,8 @@ just your question and the visible reply. They are not a bill.
 
 - **Python cannot find `meerkat`:** activate `.venv` again in this shell,
   then run `python -m pip show meerkat-sdk` to check the installation.
-- **The connection check fails:** check network access on first use. Run
-  `command -v rkat-rpc` and check whether `MEERKAT_BIN_PATH` points to an
-  older build. Use a clean shell without either override to let the released
+- **The connection check fails:** check network access on first use.
+  Use a clean shell without either override to let the released
   SDK fetch its runtime. Do not bypass a failed integrity check.
 - **The check passes but the live request fails:** confirm the key is set in
   this shell and the account has Sonnet 5.6 access and available credit.

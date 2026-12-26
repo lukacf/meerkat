@@ -32,7 +32,9 @@ without sending a prompt. See [setup troubleshooting](002-hello-meerkat-py/#if-i
 
 On first use the released SDK downloads and verifies its matching `rkat-rpc`.
 If `MEERKAT_BIN_PATH` is set or `rkat-rpc` is on `PATH`, the SDK trusts that
-binary instead. If the check fails, check your network and those overrides.
+binary instead. Even a successful check does not prove the runtime version.
+[Check for an older binary](002-hello-meerkat-py/#which-runtime-am-i-using)
+before making a paid call if you already have Meerkat installed.
 To reproduce a release, use its tag `vX.Y.Z` and install `meerkat-sdk==X.Y.Z`.
 
 ### Get a live answer

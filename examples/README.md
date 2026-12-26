@@ -5,6 +5,13 @@ from "Hello World" to production-shaped multi-agent systems.
 
 ## Quick Start
 
+For a single prompt, start with [Python](002-hello-meerkat-py/) below or
+[TypeScript](003-hello-meerkat-ts/). To keep an agent across restarts, use
+[Meta’s persistent agent example](../meta/examples/008-typescript-quickstart/).
+To set up a team in the browser instead, follow the separately packaged
+[Connect and Forge installation guide](../meta/docs/forge/quickstart.mdx#run-a-local-colony)
+for the supported Linux and macOS targets and verification steps.
+
 ### Check your installation without a provider key
 
 From the repository root, with Python 3.10+ and internet access:
@@ -21,7 +28,7 @@ python examples/002-hello-meerkat-py/main.py --check
 
 Look for `Connected to rkat-rpc.` followed by a capability count and
 `No model called.` This starts the local runtime and checks the connection
-without sending a prompt. Prefer Node.js? [003 has the same check in TypeScript](003-hello-meerkat-ts/).
+without sending a prompt. See [setup troubleshooting](002-hello-meerkat-py/#if-it-does-not-work) if it fails.
 
 On first use the released SDK downloads and verifies its matching `rkat-rpc`.
 If `MEERKAT_BIN_PATH` is set or `rkat-rpc` is on `PATH`, the SDK trusts that

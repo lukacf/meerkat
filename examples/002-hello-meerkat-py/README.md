@@ -11,9 +11,9 @@ The quickest way is the released SDK, with nothing else to install. When
 `MEERKAT_BIN_PATH` is not set and no `rkat-rpc` is on `PATH`, it downloads
 the `rkat-rpc` runtime of its own version on first use and checks it against
 a digest pinned in the package. A binary you name or have on `PATH` is used
-as it is, without that check:
+as it is, without that check.
 
-Use the example file from this checkout. Older copies may ignore `--check`
+Run these Bash commands from the repository root. Use the example file from this checkout. Older copies may ignore `--check`
 and send a paid prompt if credentials are available.
 
 ```bash
@@ -23,12 +23,42 @@ python -m pip install meerkat-sdk
 python examples/002-hello-meerkat-py/main.py --check
 ```
 
-Expect `Connected to rkat-rpc.` followed by a capability count and `No model called.`
-This checks the local runtime connection, not provider access. For a live answer,
-set `ANTHROPIC_API_KEY` through your shell or secret manager and run
-`python examples/002-hello-meerkat-py/main.py` without `--check`. This sends a prompt to Sonnet 5.6 and may
-incur charges. Use a matching SDK and runtime from 0.9.30 or later. To reproduce
-an exact release, install `meerkat-sdk==X.Y.Z` and use the example from tag `vX.Y.Z`.
+A successful check prints `Connected to rkat-rpc. Capabilities: 14. No model called.`
+The number can vary by build. This verifies the connection, not provider access.
+
+## Ask your first question
+
+This step sends a prompt to Claude Sonnet 5.6 and **can incur charges**.
+Use a matching SDK and runtime from 0.9.30 or later. If your secret manager
+already sets `ANTHROPIC_API_KEY`, run just the Python command. Otherwise,
+use a hidden prompt in Bash so the key stays out of shell history:
+
+```bash
+read -rs -p 'Anthropic API key: ' ANTHROPIC_API_KEY
+printf '\n'
+export ANTHROPIC_API_KEY
+python examples/002-hello-meerkat-py/main.py
+unset ANTHROPIC_API_KEY
+```
+
+Look for an answer about Rust ownership, then `--- Stats ---` with `Session:`,
+`Turns:` and `Tokens:`. The wording and counts vary. Tokens include more than
+just your question and the visible reply. They are not a bill.
+
+## If it does not work
+
+- **Python cannot find `meerkat`:** activate `.venv` again in this shell,
+  then run `python -m pip show meerkat-sdk` to check the installation.
+- **The connection check fails:** check network access on first use. Run
+  `command -v rkat-rpc` and check whether `MEERKAT_BIN_PATH` points to an
+  older build. Use a clean shell without either override to let the released
+  SDK fetch its runtime. Do not bypass a failed integrity check.
+- **The check passes but the live request fails:** confirm the key is set in
+  this shell and the account has Sonnet 5.6 access and available credit.
+  Do not paste keys into bug reports.
+
+For a specific release, install `meerkat-sdk==X.Y.Z` and use its `vX.Y.Z`
+example. Check that the file supports `--check` before running it.
 
 ## Build from source instead
 

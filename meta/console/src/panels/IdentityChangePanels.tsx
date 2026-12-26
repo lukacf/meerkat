@@ -1884,7 +1884,8 @@ export function EditAgentForm({
  * asks the gateway what the change would take with it (`meta/identity/plan`,
  * which changes nothing): where the plan lists schedules, the question says
  * what will become of them, by name. A read or a plan that fails is not
- * said, and the question then says nothing of schedules. Confirm sends the
+ * said, and the question then says nothing of schedules. Confirm stays
+ * disabled until the preview settles. Cancel stays available. Confirm sends the
  * change at the digest read when the dialog opened (it reads the record
  * itself where that read failed); trying again sends that request.
  */
@@ -1914,13 +1915,10 @@ export function AgentChangeConfirm({
   const sender = useChangeSender(api, change, displayName);
   const request = React.useRef<Record<string, unknown> | null>(null);
   const [reading, setReading] = React.useState(false);
-  // What the plan says the change will do to the agent's schedules, in words.
-  const [schedules, setSchedules] = React.useState<string | null>(null);
-  // Counts up at Read it again: the record and the plan are read again.
+  // Undefined while checking, null for a settled plan with nothing to show.
+  const [schedules, setSchedules] = React.useState<string | null>();
+  const checking = !waiting && schedules === undefined;
   const [asked, setAsked] = React.useState(0);
-  // The read of the record the dialog makes when it opens, while Confirm
-  // has not taken it: the request it read, or null where it read none.
-  const opening = React.useRef<Promise<Record<string, unknown> | null> | null>(null);
   const loadRecord = React.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
   const plan = React.useRef(api.plan);
@@ -1928,48 +1926,36 @@ export function AgentChangeConfirm({
   const questionId = React.useId();
   const consequenceId = React.useId();
   React.useEffect(() => {
-    setSchedules(null);
-    opening.current = null;
-    // An agent that waits for its host never started and no schedule
-    // targets it: nothing is read for it before Confirm.
-    if (waiting) return undefined;
+    // An agent waiting for its host has no schedule. Read it only on Confirm.
+    if (waiting) return;
     let active = true;
-    const read = loadRecord.current(name).then(
-      (record) => {
-        if (!active) return null;
-        request.current = agentRefRequest(record);
-        return request.current;
-      },
-      // A read that fails here is not said: Confirm reads the record itself,
-      // and says so when it cannot.
-      () => null,
-    );
-    opening.current = read;
-    void read.then(async (asks) => {
-      if (!asks) return;
-      // A plan that is not answered, is refused or says nothing of schedules
-      // leaves the question without a word of them: the gateway judges the
-      // change when it is sent.
-      let answer: IdentityPlanResult;
+    async function preview() {
+      let words: string | null = null;
       try {
-        answer = await plan.current(change, asks);
+        const record = await loadRecord.current(name);
+        if (!active) return;
+        const asks = agentRefRequest(record);
+        request.current = asks;
+        const answer = await plan.current(change, asks);
+        if (answer.kind === "plan") words = plannedSchedulesWords(answer.plan.schedules);
       } catch {
-        return;
+        // A failed preview is optional. Confirm retries a missing record.
+      } finally {
+        if (active) setSchedules(words);
       }
-      if (active && answer.kind === "plan") setSchedules(plannedSchedulesWords(answer.plan.schedules));
-    });
+    }
+    void preview();
     return () => { active = false; };
   }, [name, change, waiting, asked]);
   const confirm = async () => {
+    if (checking || reading || sender.busy) return;
     if (!request.current) {
       setReading(true);
       try {
-        // The read made when the dialog opened may not have ended: Confirm
-        // waits for it, so that the record is not read twice. Where it read
-        // nothing, or none was made, the record is read now.
-        const opened = opening.current;
-        opening.current = null;
-        request.current = (opened ? await opened : null) ?? agentRefRequest(await api.loadRecord(name));
+        const record = await api.loadRecord(name);
+        // The pane can switch agents while this read is in flight.
+        if (!rootRef.current) return;
+        request.current = agentRefRequest(record);
       } catch (error) {
         // The record could not be read, so no change was sent.
         const said = readFailure(error);
@@ -1987,6 +1973,7 @@ export function AgentChangeConfirm({
     sender.setResult(null);
     // The record is read again now, and the plan asked again: the question
     // says what the change will do to the agent as it is.
+    setSchedules(undefined);
     setAsked((count) => count + 1);
   };
   const busy = reading || sender.busy;
@@ -2025,6 +2012,7 @@ export function AgentChangeConfirm({
           </p>
           <p className="lifecycle-confirm__consequence" id={consequenceId}>
             {words.consequence}
+            {checking && <span role="status"> Checking schedule changes…</span>}
             {schedules ? (
               // Part of what the dialog is described by, on a line of its own.
               <>{" "}<span className="identity-confirm__schedules" data-testid="identity-confirm-schedules">{schedules}</span></>
@@ -2045,7 +2033,7 @@ export function AgentChangeConfirm({
       ) : null}
       <div className="cc-btn-row lifecycle-confirm__actions">
         {open ? (
-          <Button variant={change === "remove" ? "danger" : "primary"} disabled={busy} onClick={() => void confirm()} data-testid="identity-confirm-yes">
+          <Button variant={change === "remove" ? "danger" : "primary"} disabled={busy || checking} onClick={() => void confirm()} data-testid="identity-confirm-yes">
             {words.confirm}
           </Button>
         ) : null}
@@ -2092,8 +2080,8 @@ export function AgentChangePanel({
   if (change === "edit") return <EditAgentForm api={api} onSaved={onSaved} onDetails={onDetails} name={name} displayName={displayName} onClose={onClose} />;
   return (
     <AgentChangeConfirm
-      // A switch from Remove to Archive is another action: a new request.
-      key={change}
+      // Each target and action needs its own preview and request.
+      key={JSON.stringify([name, change, !!waiting])}
       api={api}
       change={change}
       name={name}

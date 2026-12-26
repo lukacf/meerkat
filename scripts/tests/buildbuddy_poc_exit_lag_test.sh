@@ -10,7 +10,8 @@
 #   2. fail, without a retry, when the run outlasts Bazel's reported build
 #      time by more than BUILDBUDDY_MAX_EXIT_LAG_SECS;
 #   3. pass that case when the guard is disabled (0);
-#   4. reject a malformed bound.
+#   4. reject a malformed bound;
+#   5. preserve the client exit status and keep the two output streams separate.
 # The client runs under the script's env allowlist, so the fake reads its
 # settings from $HOME/fake-bb.conf (HOME is on the allowlist).
 set -euo pipefail
@@ -38,10 +39,11 @@ if (( daemon_secs > 0 )); then
   ( exec 0</dev/null 1>/dev/null 2>/dev/null; sleep "${daemon_secs}" ) &
   echo "$!" >>"${HOME}/daemon.pids"
 fi
+echo "client stdout"
 echo "INFO: Elapsed time: 1.000s, Critical Path: 0.10s" >&2
 echo "INFO: Build completed successfully, 1 total action" >&2
 sleep "${tail_secs}"
-exit 0
+exit "${client_status}"
 EOF
 chmod +x "${work}/bb"
 
@@ -51,15 +53,17 @@ fail() {
   failures=$((failures + 1))
 }
 
-# run_case <daemon_secs> <tail_secs> <bound or ""> -> sets case_status,
+# run_case <daemon_secs> <tail_secs> <bound or ""> [client_status] -> sets case_status,
 # case_wall, case_log
 run_case() {
   local daemon_secs="$1" tail_secs="$2" bound="$3"
-  printf 'daemon_secs=%s\ntail_secs=%s\n' "${daemon_secs}" "${tail_secs}" >"${work}/fake-bb.conf"
+  printf 'daemon_secs=%s\ntail_secs=%s\nclient_status=%s\n' "${daemon_secs}" "${tail_secs}" "${4:-0}" >"${work}/fake-bb.conf"
   : >"${work}/invocations"
   case_log="${work}/run.log"
   local started
   started="$(date +%s)"
+  # The Live gate reads through a pipeline. Even after the wrapper exits,
+  # a stray writer keeps the reader waiting for EOF. A file alone hides it.
   set +e
   env -i PATH="${PATH}" HOME="${work}" TMPDIR="${work}" \
     BUILDBUDDY_BB="${work}/bb" \
@@ -67,8 +71,8 @@ run_case() {
     BUILDBUDDY_BAZEL_COMMAND=security-audit-rbe \
     BUILDBUDDY_OUTPUT_BASE="${work}/output-base" \
     ${bound:+BUILDBUDDY_MAX_EXIT_LAG_SECS="${bound}"} \
-    "${script}" >"${case_log}" 2>&1
-  case_status=$?
+    "${script}" 2>&1 >"${work}/stdout" | cat >"${case_log}"
+  case_status=${PIPESTATUS[0]}
   set -e
   case_wall=$(( $(date +%s) - started ))
 }
@@ -92,6 +96,17 @@ run_case 0 5 0
 run_case 0 0 soon
 [[ "${case_status}" -eq 2 ]] || fail "a malformed bound exited ${case_status}, not 2"
 [[ ! -s "${work}/invocations" ]] || fail "the client ran despite a malformed bound"
+
+# 5. Successful log readers must not mask a failed build.
+run_case 0 0 "" 37
+[[ "${case_status}" -eq 37 ]] || fail "client status 37 became ${case_status}"
+[[ "$(wc -l <"${work}/invocations")" -eq 1 ]] || fail "the client error was retried"
+
+grep -Fxq "client stdout" "${work}/stdout" || fail "client stdout was lost"
+grep -Fq "INFO: Elapsed time:" "${case_log}" || fail "client stderr was lost"
+if grep -Fq "client stdout" "${case_log}" || grep -Fq "INFO: Elapsed time:" "${work}/stdout"; then
+  fail "the client streams were mixed"
+fi
 
 if (( failures > 0 )); then
   exit 1

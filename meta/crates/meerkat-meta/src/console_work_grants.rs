@@ -6,7 +6,7 @@
 //! configuration. A restart replaces it. The request supplies none of it.
 //!
 //! Only the Console installs this adapter. Member tools keep their own
-//! facts. A caller's item audience, participation and live Console access
+//! facts. A caller's item audience, participation and current Console access
 //! remain independent checks.
 
 use std::collections::BTreeSet;
@@ -121,7 +121,7 @@ struct Grant {
 }
 
 impl Grant {
-    fn live(&self, now: DateTime<Utc>) -> bool {
+    fn within_term(&self, now: DateTime<Utc>) -> bool {
         self.grant
             .terms()
             .is_some_and(|terms| terms.deadline().is_none_or(|end| now < end))
@@ -175,7 +175,7 @@ impl PersonGrants {
         }
         self.rows
             .iter()
-            .find(|row| row.work == *work && row.scope.covers(scope) && row.live(now))
+            .find(|row| row.work == *work && row.scope.covers(scope) && row.within_term(now))
             .map(|row| &row.grant)
     }
 }
@@ -187,11 +187,11 @@ pub(crate) fn configured() -> bool {
 }
 
 /// Capability hint only. A particular decision still needs a grant for
-/// its exact work and all its topics, live inside the commit.
+/// its exact work and all its topics, still valid at commit time.
 pub(crate) fn has_grant(mob_id: &str, human: &AuthenticatedConsoleHuman) -> bool {
     let now = Utc::now();
     PersonGrants::for_human(mob_id, human)
-        .is_some_and(|grants| grants.rows.iter().any(|row| row.live(now)))
+        .is_some_and(|grants| grants.rows.iter().any(|row| row.within_term(now)))
 }
 
 /// Only a work item named in a current declaration may be claimed through
@@ -207,11 +207,11 @@ pub(crate) fn can_claim(
             grants
                 .rows
                 .iter()
-                .any(|row| &row.work == work && row.live(now))
+                .any(|row| &row.work == work && row.within_term(now))
         })
 }
 
-/// The route holds the live Console authorization while invoking its
+/// The route holds the current Console authorization while invoking its
 /// callback once. On a refusal the callback must not run.
 pub(crate) type DecisionFence = Arc<dyn Fn(&mut dyn FnMut()) -> WorkOrderHoldAnswer + Send + Sync>;
 
@@ -239,13 +239,13 @@ pub(crate) struct ConsoleFacts {
 impl ConsoleFacts {
     /// The same immutable, person- and mob-bound record used at commit.
     /// A grant alone never permits disclosure of a work item.
-    pub(crate) fn live_grants(
+    pub(crate) fn unexpired_grants(
         &self,
     ) -> impl Iterator<Item = (&WorkItemId, &WorkDecisionScope, &WorkDecisionGrant)> {
         self.grants
             .iter()
             .flat_map(|grants| &grants.rows)
-            .filter(|row| row.live(Utc::now()))
+            .filter(|row| row.within_term(Utc::now()))
             .map(|row| (&row.work, &row.scope, &row.grant))
     }
 

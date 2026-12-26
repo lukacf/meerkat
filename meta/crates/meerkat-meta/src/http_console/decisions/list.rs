@@ -140,7 +140,7 @@ impl Ledger {
         // work and person. Check the entire grant, even for a subset.
         let (_, covered, grant) = self
             .facts
-            .live_grants()
+            .unexpired_grants()
             .find(|(item, covered, _)| *item == work && covered.covers(scope))
             .ok_or_else(denied)?;
         if self.grant_revision(work, covered, grant)? != expected {
@@ -157,7 +157,7 @@ impl Ledger {
         if !self.can_manage {
             return Ok(grants);
         }
-        for (work, scope, grant) in self.facts.live_grants() {
+        for (work, scope, grant) in self.facts.unexpired_grants() {
             let Some(item) = self.visible_item(work).await? else {
                 continue;
             };

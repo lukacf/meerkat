@@ -176,7 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config,
         64,
         persistence,
-    );
+    )?;
 
     // A host now materializes actors through meerkat::surface helpers and
     // admits work through `machine`. Keep both values for the host lifetime.

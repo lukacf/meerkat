@@ -6,39 +6,54 @@ icon: "rocket"
 
 This guide starts with the Meta application runtime. If you only need to run an
 agent or a mob, [Core's quickstart](https://docs.rkat.ai/quickstart) is enough.
-[Component choice](https://docs.rkat.ai/ecosystem) explains the optional pieces.
+[Component choice](https://docs.rkat.ai/introduction#before-you-install) explains the optional pieces.
 
 ## Prepare a matching SDK and gateway
 
-<Note>
-Python and TypeScript clients need a compatible gateway executable. The source
-path below builds the gateway and SDK from the same checkout. For a packaged
-installation, use the instructions and checksums supplied with your release.
-</Note>
+For a first status check, choose Python, Node.js or Rust. You do not need
+a model key, a roster or a running server. The Python and TypeScript SDKs
+start `rpc_gateway` as a child process. The Rust example embeds Meta.
 
-From `meta/` in the repository, with Rust 1.97+ and Python 3.10+:
+### Use a release
+
+1. Find the [Meta release](https://github.com/lukacf/meerkat/releases) with
+   the `meta-v` tag matching your Core version. Download the
+   `meta-rpc-gateway` archive for your OS and CPU, not `meta-gateway` or
+   `rkat-rpc`. Verify it against the release checksums before unpacking.
+   Check `index.json` and `checksums.sha256` for Linux x86-64, Linux Arm64
+   and Apple silicon. For Intel Macs and Windows, check whether the release
+   also lists your target in `index-trailing.json` and `checksums-trailing.sha256`.
+2. In Bash, from the directory containing the extracted executable, run
+   `export META_GATEWAY="$PWD/rpc_gateway"`. On Windows use the absolute
+   path to `rpc_gateway.exe`. The examples below read this variable; the
+   SDKs do not bundle the executable.
+3. In the same terminal, switch to a fresh project directory. Install the
+   matching SDK, replacing `X.Y.Z` with the release number without `meta-v`:
+   `python -m pip install meerkat-meta==X.Y.Z` in an activated Python 3.10+
+   virtual environment, or `npm install @rkat/meta-sdk@X.Y.Z` with Node.js 18+.
+
+### Build from source instead
+
+For the Python example, start in `meta/` in the
+[Meerkat repository](https://github.com/lukacf/meerkat/tree/main/meta)
+with Rust 1.97+ and Python 3.10+:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -e ./sdk/python
+source .venv/bin/activate
+python -m pip install -e ./sdk/python
 ../scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway --locked
 ../scripts/repo-cargo --print-env
 ```
 
-The final command prints `CARGO_TARGET_DIR`. The built gateway is its
-`debug/rpc_gateway` executable. Pass that absolute path to `.gateway(...)` in
-the examples below. Run Python snippets in an async entry point; the
-[repository README](https://github.com/lukacf/meerkat-meta#start-a-local-runtime)
-has a complete `asyncio.run` example that reads status and shuts down cleanly.
+Append `/debug/rpc_gateway` to the absolute `CARGO_TARGET_DIR` printed by
+the last command. Set `META_GATEWAY` to that full executable path. See the
+[repository README](https://github.com/lukacf/meerkat/blob/main/meta/README.md#start-a-local-runtime)
+for the same status check.
 
-When native release archives are available, use `rpc_gateway` from the matching
-`meta-rpc-gateway-<version>-<target>` archive and install the matching
-`meerkat-meta` Python package or `@rkat/meta-sdk` TypeScript package. Follow that
-release's platform and checksum instructions. Linux x86_64 and aarch64 and macOS
-arm64 archives are published with the release, listed in `index.json` and
-`checksums.sha256`; macOS x86_64 and Windows archives may arrive later, listed in
-`index-trailing.json` and `checksums-trailing.sha256`. Rust hosts use the
-`meerkat-meta` crate directly:
+### Embed Meta in Rust
+
+Add the crate to `Cargo.toml` instead of installing a gateway:
 
 ```toml
 [dependencies]
@@ -50,10 +65,8 @@ The other Meta 0.9.18 gateway archives, including `rpc_gateway`, were not inspec
 
 ## Bootstrap a runtime
 
-The fastest way to get a running system is `start_meta_runtime`. It takes a
-module configuration, agent event stream, and a startup timeout. Host-supplied
-modules are optional, so this runnable baseline starts with an empty module and
-discovery list.
+These examples start an empty runtime, read its status and stop it. A
+successful check does not test a provider or grant access to the console.
 
 <Tabs>
   <Tab title="Rust">
@@ -64,49 +77,68 @@ discovery list.
     };
     use std::time::Duration;
 
-    let config = MetaConfig {
-        modules: vec![],
-        discovery: DiscoverySpec {
-            namespace: "my-app".to_string(),
+    fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let config = MetaConfig {
             modules: vec![],
-        },
-        pre_spawn: vec![],
-    };
+            discovery: DiscoverySpec {
+                namespace: "my-app".to_string(),
+                modules: vec![],
+            },
+            pre_spawn: vec![],
+        };
 
-    let agent_events: Vec<EventEnvelope<UnifiedEvent>> = vec![];
-    let timeout = Duration::from_secs(30);
+        let agent_events: Vec<EventEnvelope<UnifiedEvent>> = vec![];
+        let timeout = Duration::from_secs(30);
 
-    let mut runtime = start_meta_runtime(config, agent_events, timeout)?;
-    println!("Loaded modules: {:?}", runtime.loaded_modules());
+        let mut runtime = start_meta_runtime(config, agent_events, timeout)?;
+        println!("Loaded modules: {:?}", runtime.loaded_modules());
 
-    for event in &runtime.merged_events {
-        println!("{} [{}] {:?}", event.event_id, event.source, event.event);
+        for event in &runtime.merged_events {
+            println!("{} [{}] {:?}", event.event_id, event.source, event.event);
+        }
+        let _ = runtime.shutdown();
+        Ok(())
     }
     ```
   </Tab>
   <Tab title="TypeScript">
-    ```typescript
+    Save as `first_runtime.mjs` and run `node first_runtime.mjs`.
+    Look for `Runtime status: true`.
+
+    ```javascript
     import { Meta } from "@rkat/meta-sdk";
 
     const rt = await Meta.builder()
-      .persistentState(".meta/state")
-      .gateway("/path/to/rpc_gateway")
+      .gateway(process.env.META_GATEWAY)
       .build();
-
-    const status = await rt.mobHandle().status();
-    console.log("Runtime status:", status.running);
-    await rt.shutdown();
+    try {
+      const status = await rt.mobHandle().status();
+      console.log("Runtime status:", status.running);
+    } finally {
+      await rt.shutdown();
+    }
     ```
   </Tab>
   <Tab title="Python">
+    Save as `first_runtime.py` and run `python first_runtime.py`.
+    Look for `Running: True` and `Modules: []`.
+
     ```python
+    import asyncio
+    import os
     from meerkat_meta import Meta
 
-    async with await Meta.builder().gateway("/path/to/rpc_gateway").build() as rt:
-        handle = rt.mob_handle()
-        status = await handle.status()
-        print("Running:", status.running)
-        print("Modules:", status.loaded_modules)
+    async def main():
+        async with await (
+            Meta.builder()
+            .gateway(os.environ["META_GATEWAY"])
+            .build()
+        ) as runtime:
+            status = await runtime.mob_handle().status()
+            print("Running:", status.running)
+            print("Modules:", status.loaded_modules)
+
+    asyncio.run(main())
     ```
   </Tab>
 </Tabs>
@@ -154,6 +186,11 @@ The console shows the agent sidebar, conversation workspace, signals rail, topol
 
 ## Keep agents available across sessions
 
+Unlike the status check, the example below sends prompts. Configure
+[provider access](https://docs.rkat.ai/guides/auth) for the models in the
+profiles before sending. The `gpt-5.5` examples require access to that
+OpenAI model; change both profiles if you use a different model.
+
 For durable agent identities, use a roster and the identity-first API. The
 following sketch shows how a personal agent connects to a triage agent.
 `MOB_TOML` is the text of a mob definition that supplies their profiles (see
@@ -187,6 +224,7 @@ and the first send to a member of that profile fails with `profile
 [Mob profile tools](/reference/configuration#mob-profile-tools)).
 
 ```python
+import os
 from meerkat_meta import Meta
 from meerkat_meta.identity_first_models import DurableAgentSpec, ManagedPeerEdge
 
@@ -209,7 +247,7 @@ rt = await (
     .persistent_state("./state")
     .roster(MyRoster())
     .topology_provider(MyTopology())
-    .gateway("./rpc_gateway")
+    .gateway(os.environ["META_GATEWAY"])
     .build()
 )
 

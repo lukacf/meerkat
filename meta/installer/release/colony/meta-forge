@@ -9,6 +9,9 @@ fi
 if [ "$#" -eq 0 ]; then set -- serve --colony; fi
 python=${PYTHON_BIN:-$(command -v python3.12 || command -v python3 || true)}
 case "$python" in
-    /*) exec "$python" -I -B -S "$root/launch.py" "$@" ;;
-    *) echo "Set PYTHON_BIN to the absolute path of CPython 3.12." >&2; exit 1 ;;
+    /*) if [ -f "$python" ] && [ -x "$python" ]; then
+            exec "$python" -I -B -S "$root/launch.py" "$@"
+        fi ;;
 esac
+echo "Set PYTHON_BIN to the absolute path of an executable CPython 3.12 for this platform." >&2
+exit 1

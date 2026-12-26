@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import tarfile
 
 import pytest
 
@@ -19,6 +20,42 @@ EXECUTABLES = ("meta-forge", "bin/rpc_gateway", "bin/meerkat-colony", "bin/meerk
 DATA = ("launch.py", "launchkit/__init__.py", "python/meerkat_meta/__init__.py",
         "web/freeform-animation.mjs", "web/dist/index.html", "web/dist/app.js", "web/dist/app.css",
         "pyproject.toml")
+
+
+@pytest.mark.parametrize("fail_at", ["archive", "index", "checksums", "digest", "none"])
+def test_download_instructions_stop_before_unpacking_on_verification_failure(tmp_path, fail_at):
+    guide = (SOURCE / "README.md").read_text().split("## Verify and unpack", 1)[1]
+    commands = guide.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    # Exercise the actual shell block without a GitHub account or network.
+    base = "meerkat-connect-forge-1.2.3-linux-x86_64"
+    archive = tmp_path / f"{base}.tar.gz"
+    with tarfile.open(archive, "w:gz") as packed:
+        folder = tarfile.TarInfo(base)
+        folder.type = tarfile.DIRTYPE
+        folder.mode = 0o700
+        packed.addfile(folder)
+    index = tmp_path / f"{base}-index.json"
+    index.write_text("{}")
+    (tmp_path / f"{base}.tar.gz.sha256").write_text("".join(
+        f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n" for file in (archive, index)))
+    if fail_at == "digest":
+        index.write_text("changed")
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/bin/sh
+case "$3" in
+    *.tar.gz) test "$FAIL_AT" != archive ;;
+    *-index.json) test "$FAIL_AT" != index ;;
+    *.sha256) test "$FAIL_AT" != checksums ;;
+    *) exit 1 ;;
+esac
+""")
+    gh.chmod(0o700)
+    result = subprocess.run(
+        ["/bin/sh", "-c", commands], cwd=tmp_path, text=True, capture_output=True, timeout=10,
+        env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:{os.defpath}", "VERSION": "1.2.3",
+             "TARGET": "linux-x86_64", "SOURCE_SHA": "a" * 40, "FAIL_AT": fail_at})
+    assert (result.returncode == 0) == (fail_at == "none"), result.stderr
+    assert bool(list(tmp_path.glob("meerkat-forge.*"))) == (fail_at == "none")
 
 
 @pytest.fixture(scope="module")
@@ -365,6 +402,52 @@ def test_prebuilt_browser_launch_uses_verified_runtime_without_tty(launcher, bun
     launcher.run(launcher.arguments(["serve", "--colony", "--home", str(home), *options]))
     assert calls == {"start": ["open", "check", "serve"], "reopen": ["open"], "prepare": ["check"],
                      "install": ["check", "install"]}[action]
+
+
+@pytest.mark.parametrize("selection", ["missing", "directory", "not-executable", "relative"])
+def test_invalid_interpreter_stops_before_shortcut_installation(bundle, selection):
+    root, _ = bundle
+    python = root.parent / "private-python"
+    if selection == "directory":
+        python.mkdir()
+    elif selection == "not-executable":
+        python.write_text("unused")
+        python.chmod(0o600)
+    elif selection == "relative":
+        python = Path("private-python")
+    home = root.parent / "state"
+    result = subprocess.run(
+        [root / "meta-forge", "serve", "--colony", "--install-shortcut", "--home", home],
+        cwd=root.parent, capture_output=True, text=True, timeout=10,
+        env={"PYTHON_BIN": str(python), "PATH": os.defpath, "HOME": str(root.parent)})
+    assert result.returncode != 0 and not home.exists()
+    assert "PYTHON_BIN" in result.stderr and "CPython 3.12" in result.stderr
+    assert "private-python" not in result.stderr
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    (PermissionError("private-path"), "refused"),
+    (OSError("private-path"), "could not start"),
+    (subprocess.CalledProcessError(1, ["private-path"], stderr=b"private-output"), "status 1"),
+    (subprocess.CalledProcessError(-9, ["private-path"]), "signal 9"),
+    (subprocess.TimeoutExpired(["private-path"], 30), "timed out"),
+])
+def test_native_probe_failure_identifies_the_tool_and_stops(launcher, bundle, monkeypatch, failure, reason):
+    root, manifest = bundle
+    probes = []
+
+    def probe(command, **kwargs):
+        probes.append(command[0].name)
+        if len(probes) == 1:
+            return subprocess.CompletedProcess(command, 0, f"rpc_gateway {SELECTED_VERSION}".encode())
+        raise failure
+
+    monkeypatch.setattr(launcher.subprocess, "run", probe)
+    with pytest.raises(ValueError, match="meerkat-colony") as error:
+        launcher.check_programs(root, manifest)
+    assert probes == ["rpc_gateway", "meerkat-colony"]
+    assert reason in str(error.value)
+    assert "verified" in str(error.value) and "private-" not in str(error.value)
 
 
 def test_no_arguments_select_the_same_verified_colony_launcher(bundle):

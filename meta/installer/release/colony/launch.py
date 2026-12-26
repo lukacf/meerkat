@@ -168,9 +168,27 @@ def check_programs(root, manifest):
         key = f"bin/{name}"
         pin = ExactFile(root / key, manifest["files"][key]["sha256"])
         pin.verify(executable=True)
-        result = subprocess.run([pin.path, *options], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=30, check=True,
-                                env=child_environment(os.environ, inherit_provider=False))
+        try:
+            result = subprocess.run([pin.path, *options], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=30, check=True,
+                                    env=child_environment(os.environ, inherit_provider=False))
+        except (OSError, subprocess.SubprocessError) as error:
+            if isinstance(error, PermissionError):
+                reason = "The operating system refused to run it."
+            elif isinstance(error, subprocess.TimeoutExpired):
+                reason = "The check timed out after 30 seconds."
+            elif isinstance(error, subprocess.CalledProcessError) and error.returncode < 0:
+                reason = f"The program stopped on signal {-error.returncode}."
+            elif isinstance(error, subprocess.CalledProcessError):
+                reason = f"The program exited with status {error.returncode}."
+            else:
+                reason = "The program could not start."
+            raise ValueError(
+                f"Forge could not verify {name}. {reason} "
+                "Check the download matches your system and unpack the verified archive "
+                "into a new private folder. If your system blocks the program, stop and "
+                "check with your administrator."
+            ) from None
         if name == "rpc_gateway" and result.stdout.split()[:2] != [b"rpc_gateway", manifest["version"].encode()]:
             raise ValueError("The gateway version differs from the downloaded release.")
         programs[name] = pin

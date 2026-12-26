@@ -163,8 +163,20 @@ def smoke(archive, directory, prefix):
     home.mkdir(mode=0o700)
     bundle = directory / prefix
     env = {"PYTHON_BIN": sys.executable, "HOME": str(home), "PATH": "/usr/bin:/bin"}
-    subprocess.run([bundle / "meta-forge", "serve", "--colony", "--prepare-only"],
+    # Verify the binaries that survived packing. This accepts an ad hoc
+    # signature and says nothing about Gatekeeper on a browser download.
+    if sys.platform == "darwin":
+        for name in source_colony.TARGETS:
+            subprocess.run(["/usr/bin/codesign", "--verify", "--verbose=2", bundle / "bin" / name],
+                           env=env, check=True, timeout=60)
+    # Installing includes the full prepare-only check. Confirm the ordinary
+    # entry point exists in the disposable home before exercising the host.
+    subprocess.run([bundle / "meta-forge", "serve", "--colony", "--install-shortcut"],
                    cwd=directory, env=env, check=True, timeout=180)
+    shortcut = home / ("Applications/Meerkat Forge.app/Contents/MacOS/forge"
+                       if sys.platform == "darwin" else ".local/share/applications/ai.rkat.Forge.desktop")
+    if shortcut.is_symlink() or not shortcut.is_file() or not os.access(shortcut, os.X_OK):
+        raise ValueError("The packaged launcher did not install an executable Forge shortcut.")
     subprocess.run([sys.executable, "-I", "-S", "-B", FORGE / "tests/test_colony_native.py", bundle],
                    cwd=directory, env=env, check=True, timeout=240)
 

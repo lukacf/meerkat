@@ -341,6 +341,22 @@ match service.start_turn(&id, req).await {
 }
 ```
 
+### Migrating exhaustive matches on restore errors
+
+**Unreleased change after 0.9.33.** If you match either error enum
+exhaustively, add an arm for its new variant:
+
+- In `meerkat-core`, handle `SurfaceSessionRecoveryError::RestoreRejected(record)`
+  when recovering a stored session.
+- In `meerkat`, handle `BuildAgentError::SessionRestore(record)` when
+  building the agent.
+
+Both carry a `meerkat_core::service::SessionRestoreRecord`. When returning
+a session error, use `SessionError::restore_rejected(record)` to preserve
+the record category without exposing the stored value. Callers can check
+`is_restore_rejected()` on the session error. Do not substitute defaults
+or retry the unchanged session.
+
 ---
 
 ## Direct agent APIs

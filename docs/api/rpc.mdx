@@ -1453,6 +1453,26 @@ these fields comes from an older server and may still have been cut.
 
 Get session metadata.
 
+<Note>
+**Unreleased change after 0.9.33.** If the server cannot restore stored
+session settings, `session/read` returns `error.code: -32603` with
+`error.data.kind` set to `session_restore_rejected`. Check the kind, not
+just the code or message. The fields are directly on `error.data`:
+
+```json
+{
+  "kind": "session_restore_rejected",
+  "record": "metadata",
+  "retryable": false
+}
+```
+
+`record` names the rejected category (`metadata`, `deferred_turn`,
+`lifecycle_terminal` or `build_state`), not the stored value. Do not treat
+this as a missing session or retry unchanged. Resolve the restore problem
+before starting another turn.
+</Note>
+
 <CodeGroup>
 ```json Request
 {"jsonrpc":"2.0","id":4,"method":"session/read","params":{"session_id":"01936f8a-7b2c-7000-8000-000000000001"}}
@@ -1819,6 +1839,14 @@ Start a new turn on an existing session. Use the `session_id` returned
 by `session/create`. Omit `skill_refs` if you don’t need a skill, or
 replace the example’s `source_uuid` and `skill_name` with an active
 key from `skills/list` compatible with the session’s capabilities.
+
+<Note>
+**Unreleased change after 0.9.33.** A `turn/start` that cannot restore
+stored session settings fails with `-32603` and `error.data.kind` set to
+`session_restore_rejected`. The session cannot accept a new turn until
+the restore problem is resolved. Check `error.data.record` for the
+category. `error.data.retryable` is `false`; do not resubmit unchanged.
+</Note>
 
 <CodeGroup>
 ```json Request

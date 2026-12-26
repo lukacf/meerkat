@@ -6,23 +6,34 @@ binary built from this checkout.
 
 ## Prerequisites
 
+Use Node.js 22.12+ and npm. Start with `--check`: no provider key or paid model call is needed.
+
 The quickest way is the released SDK in a directory of its own, with nothing
 else to install. When `MEERKAT_BIN_PATH` is not set and no `rkat-rpc` is on
 `PATH`, it downloads the `rkat-rpc` runtime of its own version on first use
 and checks it against a digest pinned in the package. A binary you name or
 have on `PATH` is used as it is, without that check:
 
+Use the example file from this checkout. Older copies may ignore `--check`
+and send a paid prompt if credentials are available.
+
 ```bash
-mkdir hello-meerkat && cd hello-meerkat
+REPO="$PWD"  # start at the repository root
+cd "$(mktemp -d)"
 npm init -y
 npm install @rkat/sdk tsx
-cp /path/to/meerkat/examples/003-hello-meerkat-ts/main.ts .
-ANTHROPIC_API_KEY=sk-... npx tsx main.ts
+cp "$REPO/examples/003-hello-meerkat-ts/main.ts" .
+npx tsx main.ts --check
 ```
 
-This example follows the main branch. If it uses something newer than the SDK
-you installed, copy `main.ts` from the release tag that matches your SDK's
-version instead.
+Expect `Connected to rkat-rpc.` followed by a capability count and `No model called.`
+This checks the local runtime connection, not provider access. For a live answer,
+set `ANTHROPIC_API_KEY` through your shell or secret manager and run
+`npx tsx main.ts` without `--check`. This sends a prompt to Sonnet 5.6 and may
+incur charges. Use a matching SDK and runtime from 0.9.30 or later. To reproduce
+an exact release, install `@rkat/sdk@X.Y.Z` and use the example from tag `vX.Y.Z`.
+
+## Build from source instead
 
 To run against this checkout, build the SDK and the runtime from the
 repository root. The SDK built from source pins no runtime digest and refuses
@@ -43,12 +54,12 @@ export MEERKAT_BIN_PATH="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_T
 - `createSession(prompt, options)` — execute a prompt
 - `Session` — typed session handle with `.text`, `.usage`, `.id`
 
-## Run
+## Check the source build
 
 From the repository root of the checkout, after the build above:
 
 ```bash
-ANTHROPIC_API_KEY=sk-... npx tsx examples/003-hello-meerkat-ts/main.ts
+(cd examples && npx tsx 003-hello-meerkat-ts/main.ts --check)
 ```
 
 The cleanup scope includes the connection handshake, so failed initialization

@@ -64,15 +64,15 @@ async function execute(command, args, extraEnv, timeout = RUN_TIMEOUT_MS) {
   }
 }
 
-async function runExample(example, mode = "success", extraEnv = {}, timeout = RUN_TIMEOUT_MS) {
+async function runExample(example, mode = "success", extraEnv = {}, timeout = RUN_TIMEOUT_MS, args = []) {
   const log = join(work, `${example}-${mode}-${randomUUID()}.jsonl`);
   const ts = example.endsWith("-ts");
   const result = await execute(
     ts ? process.execPath : "python3",
     ts
       ? ["--import", join(examples, "node_modules/tsx/dist/loader.mjs"),
-          join(examples, example, "main.ts")]
-      : [join(examples, example, "main.py")],
+          join(examples, example, "main.ts"), ...args]
+      : [join(examples, example, "main.py"), ...args],
     {
       ...extraEnv,
       EXAMPLE_TEST_LOG: log,
@@ -106,6 +106,22 @@ function successful(result) {
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stderr, "");
   assert.equal(result.timeout, RUN_TIMEOUT_MS, "a run gets the hang detector's timeout unless told otherwise");
+}
+
+for (const example of ["002-hello-meerkat-py", "003-hello-meerkat-ts"]) {
+  it(`${example}: --check connects without starting a session`, async () => {
+    const result = await runExample(example, "success", {}, RUN_TIMEOUT_MS, ["--check"]);
+    successful(result);
+    assert.deepEqual(result.requests.map(r => r.method), ["initialize", "capabilities/get"]);
+    assert.match(result.stdout, /Connected to rkat-rpc\. Capabilities: 1\. No model called\./);
+  });
+  it(`${example}: --check reports a broken binary override`, async () => {
+    const result = await runExample(example, "missing", {}, RUN_TIMEOUT_MS, ["--check"]);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /MEERKAT_BIN_PATH/);
+    assert.doesNotMatch(result.stderr, /ANTHROPIC_API_KEY/);
+    assert.deepEqual(result.requests, []);
+  });
 }
 
 describe("TypeScript SDK entrypoint lifecycle", { concurrency: 4 }, () => {

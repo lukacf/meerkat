@@ -5,32 +5,49 @@ from "Hello World" to production-shaped multi-agent systems.
 
 ## Quick Start
 
-The Claude examples below select Sonnet 5.6 or Opus 5.6 explicitly. Use a
-runtime with the 0.9.30 catalog or later. The Anthropic provider default in
-0.9.30 is still Opus 5.5. Before using Opus 5.6, check the
-[Claude API retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention).
+### Check your installation without a provider key
 
-The quickest first run needs no build: the released Python SDK downloads the
-`rkat-rpc` runtime of its own version on first use and checks it against a
-digest pinned in the package (unless `MEERKAT_BIN_PATH` is set or an
-`rkat-rpc` is on `PATH`; such a binary is used as it is). From the repository
-root:
+From the repository root, with Python 3.10+ and internet access:
+
+Use the example file from this checkout. Older copies may ignore `--check`
+and send a paid prompt if credentials are available.
 
 ```bash
-# The quick-start examples (002, 003, 010) select an Anthropic model and need
-# only the Anthropic key.
-export ANTHROPIC_API_KEY=sk-...
-
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install meerkat-sdk
+python examples/002-hello-meerkat-py/main.py --check
+```
+
+Look for `Connected to rkat-rpc.` followed by a capability count and
+`No model called.` This starts the local runtime and checks the connection
+without sending a prompt. Prefer Node.js? [003 has the same check in TypeScript](003-hello-meerkat-ts/).
+
+On first use the released SDK downloads and verifies its matching `rkat-rpc`.
+If `MEERKAT_BIN_PATH` is set or `rkat-rpc` is on `PATH`, the SDK trusts that
+binary instead. If the check fails, check your network and those overrides.
+To reproduce a release, use its tag `vX.Y.Z` and install `meerkat-sdk==X.Y.Z`.
+
+### Get a live answer
+
+Set `ANTHROPIC_API_KEY` in your environment using a secret manager or a
+hidden shell prompt. In the same virtual environment run:
+
+```bash
 python examples/002-hello-meerkat-py/main.py
 ```
 
-The TypeScript equivalent, with the released `@rkat/sdk` in a directory of
-its own, is in [003](003-hello-meerkat-ts/). The examples follow the main
-branch; if one uses something newer than the SDK you installed, run the copy
-at the release tag that matches your SDK's version.
+This sends a prompt to Claude Sonnet 5.6. **Provider charges may apply.**
+Expect a short answer about Rust ownership followed by session and token
+statistics. The input includes runtime instructions and tool descriptions,
+so even a short question can use thousands of tokens. These counts are not a
+price quote. If the check passed but the live run fails, verify your key,
+model access and billing. Claude 5.6 examples require a 0.9.30 or newer
+runtime. They select the model explicitly; the Anthropic default in 0.9.30
+is Opus 5.5. Before using Opus 5.6, check the
+[Claude API retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention).
+
+### Build from source instead
 
 To run the examples against this checkout, which the shell and Rust examples
 need and which is the way to work on the repository itself, build the
@@ -39,7 +56,7 @@ no runtime digest and refuses to download one, so point it at the runtime you
 build:
 
 ```bash
-export ANTHROPIC_API_KEY=sk-...
+# Set ANTHROPIC_API_KEY in your environment for the live runs below.
 
 # Build the repo-local CLI/RPC binaries used by shell and SDK examples
 ./scripts/repo-cargo build -p rkat --bin rkat
@@ -326,7 +343,7 @@ export MEERKAT_BIN_PATH="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_T
 
 ### API Keys
 ```bash
-export ANTHROPIC_API_KEY=sk-...     # Required for most examples
+# Set ANTHROPIC_API_KEY in your environment for the live runs below.     # Required for most examples
 export OPENAI_API_KEY=sk-...        # Required for 036 and 037; optional for 021, 034, 035 live suite
 export GEMINI_API_KEY=...           # Optional (examples 021, 034, 035 live suite)
 ```

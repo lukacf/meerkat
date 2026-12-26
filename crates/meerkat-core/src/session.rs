@@ -1724,6 +1724,11 @@ impl SessionMetadataDocument {
     pub fn try_into_view(self) -> Result<PersistedSessionMetadataView, serde_json::Error> {
         PersistedSessionMetadataView::try_from_metadata_map(self.session_id, &self.metadata)
     }
+
+    /// Project the committed document for a caller without returning decoder details.
+    pub fn restore_into_view(self) -> Result<PersistedSessionMetadataView, SessionError> {
+        PersistedSessionMetadataView::restore_from_metadata_map(self.session_id, &self.metadata)
+    }
 }
 
 /// Partially decode a persisted session envelope into its metadata-only
@@ -11958,19 +11963,38 @@ impl PersistedSessionMetadataView {
         session_id: SessionId,
         metadata: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            session_id,
-            session_metadata: try_session_metadata_from_map(metadata)?,
-            lifecycle_terminal: try_lifecycle_terminal_from_map(metadata)?,
-        })
+        Self::decode(session_id, metadata).map_err(|(_, error)| error)
     }
 
     /// Project the view from a fully materialized session document.
     pub fn try_from_session(session: &Session) -> Result<Self, serde_json::Error> {
+        Self::try_from_metadata_map(session.id().clone(), session.metadata())
+    }
+
+    /// Preserve the failed record for callers without disclosing its contents.
+    pub fn restore_from_metadata_map(
+        session_id: SessionId,
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, SessionError> {
+        Self::decode(session_id, metadata)
+            .map_err(|(record, _)| SessionError::restore_rejected(record))
+    }
+
+    /// Apply the same caller projection when a store supplies a full snapshot.
+    pub fn restore_from_session(session: &Session) -> Result<Self, SessionError> {
+        Self::restore_from_metadata_map(session.id().clone(), session.metadata())
+    }
+
+    fn decode(
+        session_id: SessionId,
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, (SessionRestoreRecord, serde_json::Error)> {
         Ok(Self {
-            session_id: session.id().clone(),
-            session_metadata: session.try_session_metadata()?,
-            lifecycle_terminal: session.try_lifecycle_terminal()?,
+            session_id,
+            session_metadata: try_session_metadata_from_map(metadata)
+                .map_err(|error| (SessionRestoreRecord::Metadata, error))?,
+            lifecycle_terminal: try_lifecycle_terminal_from_map(metadata)
+                .map_err(|error| (SessionRestoreRecord::LifecycleTerminal, error))?,
         })
     }
 

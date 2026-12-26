@@ -697,18 +697,16 @@ impl CommittedSessionMetadata {
         })
     }
 
-    fn try_into_view(
-        self,
-    ) -> Result<meerkat_core::PersistedSessionMetadataView, serde_json::Error> {
+    fn try_into_view(self) -> Result<meerkat_core::PersistedSessionMetadataView, SessionError> {
         match self {
-            Self::Document(document) => document.try_into_view(),
+            Self::Document(document) => document.restore_into_view(),
             Self::Snapshot(snapshot) => {
-                meerkat_core::PersistedSessionMetadataView::try_from_session(snapshot.session())
+                meerkat_core::PersistedSessionMetadataView::restore_from_session(snapshot.session())
             }
             Self::Head {
                 session_id,
                 metadata,
-            } => meerkat_core::PersistedSessionMetadataView::try_from_metadata_map(
+            } => meerkat_core::PersistedSessionMetadataView::restore_from_metadata_map(
                 session_id, &metadata,
             ),
         }
@@ -25737,9 +25735,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let Some(committed) = self.load_committed_session_metadata(id).await? else {
             return Ok(None);
         };
-        committed.try_into_view().map(Some).map_err(|_| {
-            SessionError::restore_rejected(meerkat_core::service::SessionRestoreRecord::Metadata)
-        })
+        committed.try_into_view().map(Some)
     }
 
     /// Load the build state the session's committed document records
@@ -26046,6 +26042,38 @@ mod tests {
         ) -> Result<Session, SessionError> {
             let view = self.save_view(session.id());
             self.save_normalized_session(session, &view).await
+        }
+    }
+
+    #[test]
+    fn restore_rejected_metadata_only_view_identifies_the_failed_record() {
+        use meerkat_core::session::{SESSION_LIFECYCLE_TERMINAL_KEY, SESSION_METADATA_KEY};
+        let mut valid = Session::new();
+        valid.set_session_metadata(fork_source_metadata()).unwrap();
+        for (key, expected) in [
+            (SESSION_LIFECYCLE_TERMINAL_KEY, "lifecycle_terminal"),
+            (SESSION_METADATA_KEY, "metadata"),
+        ] {
+            let mut encoded = serde_json::to_value(&valid).unwrap();
+            encoded["metadata"][key] = serde_json::json!(42);
+            let bytes = serde_json::to_vec(&encoded).unwrap();
+            let session: Session = serde_json::from_slice(&bytes).unwrap();
+            let document = meerkat_core::session_metadata_document_from_slice(&bytes).unwrap();
+            let head = CommittedSessionMetadata::Head {
+                session_id: session.id().clone(),
+                metadata: session.metadata().clone(),
+            };
+            let full = session.validate_for_resume().unwrap_err().structured_data();
+            assert_eq!(full.as_ref().unwrap()["record"], expected);
+            for result in [
+                head.try_into_view(),
+                CommittedSessionMetadata::Document(document).try_into_view(),
+                meerkat_core::PersistedSessionMetadataView::restore_from_session(&session),
+            ] {
+                let error = result.unwrap_err();
+                assert!(error.is_restore_rejected());
+                assert_eq!(error.structured_data(), full);
+            }
         }
     }
 

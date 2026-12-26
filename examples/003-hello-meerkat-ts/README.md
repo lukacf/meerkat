@@ -27,7 +27,11 @@ npx tsx main.ts --check
 ```
 
 Expect `Connected to rkat-rpc.` followed by a capability count and `No model called.`
-This checks the local runtime connection, not provider access. For a live answer,
+This checks the connection, not provider access or the runtime version. An
+older binary can also connect. [Check for overrides](../002-hello-meerkat-py/#which-runtime-am-i-using)
+and compare the version from `--version` with `npm ls @rkat/sdk`.
+
+For a live answer,
 set `ANTHROPIC_API_KEY` through your shell or secret manager and run
 `npx tsx main.ts` without `--check`. This sends a prompt to Sonnet 5.6 and may
 incur charges. Use a matching SDK and runtime from 0.9.30 or later. To reproduce

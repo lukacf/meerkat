@@ -283,6 +283,17 @@ impl Keypair {
     /// (mode `0600`), as [`Self::save`] writes it.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn load_or_generate(dir: &Path) -> Result<Self, IdentityError> {
+        Self::load_or_generate_with_installation(dir)
+            .await
+            .map(|(keypair, _)| keypair)
+    }
+
+    /// The second result is true only when this call installed the identity.
+    /// Generating a candidate can still lose the race to another writer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn load_or_generate_with_installation(
+        dir: &Path,
+    ) -> Result<(Self, bool), IdentityError> {
         let key_path = dir.join("identity.key");
         if tokio::fs::try_exists(&key_path).await? {
             return Self::load_stored(dir).await;
@@ -298,7 +309,7 @@ impl Keypair {
         match stored {
             KeyFileCreation::Created => {
                 tokio::fs::write(dir.join("identity.pub"), keypair.public_key().0).await?;
-                Ok(keypair)
+                Ok((keypair, true))
             }
             // Another call stored its key first: that key is the identity.
             KeyFileCreation::AlreadyStored => Self::load_stored(dir).await,
@@ -311,7 +322,7 @@ impl Keypair {
     /// [`store_new_key`]); a hard-linked key file is whole as soon as it
     /// exists.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn load_stored(dir: &Path) -> Result<Self, IdentityError> {
+    async fn load_stored(dir: &Path) -> Result<(Self, bool), IdentityError> {
         const PARTIAL_KEY_RETRIES: u32 = 50;
         const PARTIAL_KEY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
         let mut retries = 0;
@@ -323,7 +334,7 @@ impl Keypair {
                     retries += 1;
                     tokio::time::sleep(PARTIAL_KEY_RETRY_DELAY).await;
                 }
-                loaded => return loaded,
+                loaded => return loaded.map(|keypair| (keypair, false)),
             }
         }
     }

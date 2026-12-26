@@ -17974,6 +17974,8 @@ async fn resume_session_with_llm_override(
             .await
             .map_err(|refusal| refusal.into_command_error(&session_id))?;
         let CliResumedSessionParts {
+            #[cfg(feature = "comms")]
+            had_plain_comms,
             service,
             resume_adapter,
             mcp_adapter,
@@ -18064,6 +18066,22 @@ async fn resume_session_with_llm_override(
                 parsed_labels,
             )
             .await?;
+
+            // Resume has succeeded. Report before prompt admission can fail:
+            // another resume will reuse the newly installed identity.
+            #[cfg(feature = "comms")]
+            {
+                let installed = had_plain_comms
+                    && service
+                        .comms_runtime(&create_result.session_id)
+                        .await
+                        .is_some_and(|runtime| runtime.installed_session_identity());
+                report_resumed_comms_identity(
+                    &mut std::io::stderr().lock(),
+                    had_plain_comms,
+                    installed,
+                );
+            }
 
             let additional_instructions = if instructions.is_empty() {
                 None
@@ -18376,11 +18394,30 @@ struct CliResumeOverrides {
     llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
 }
 
+/// Report once on the interactive resume path. A newly enabled comms
+/// runtime has no prior identity to warn about. As with the other CLI
+/// diagnostics, a closed stderr must not change the session outcome.
+#[cfg(all(feature = "session-store", feature = "comms"))]
+fn report_resumed_comms_identity(
+    stderr: &mut impl std::io::Write,
+    had_plain_comms: bool,
+    installed: bool,
+) {
+    if had_plain_comms && installed {
+        let _ = writeln!(
+            stderr,
+            "Warning: This session resumed with a new comms identity. Peers that trusted its previous identity may need to trust it again."
+        );
+    }
+}
+
 /// A stored session composed for a resume, up to its create: the session
 /// service and runtime it will live in, what must stay alive beside it,
 /// and the request its create takes.
 #[cfg(feature = "session-store")]
 struct CliResumedSessionParts {
+    #[cfg(feature = "comms")]
+    had_plain_comms: bool,
     service: Arc<CliPersistentService>,
     resume_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     mcp_adapter: Option<Arc<McpRouterAdapter>>,
@@ -18456,6 +18493,10 @@ async fn compose_cli_resumed_session(
     let stored_metadata = session
         .session_metadata()
         .ok_or_else(|| anyhow::anyhow!("persisted session {session_id} is missing metadata"))?;
+    // Use the stored facts before the command can enable comms for the first time.
+    #[cfg(feature = "comms")]
+    let had_plain_comms =
+        stored_metadata.comms_name.is_some() && stored_metadata.mob_member_binding.is_none();
     let build_state = session.build_state().unwrap_or_default();
     let mut tooling = stored_metadata.tooling.clone();
     let explicit_tooling = if yolo || tools.is_some() {
@@ -18782,6 +18823,8 @@ async fn compose_cli_resumed_session(
     );
 
     Ok(CliResumedSessionParts {
+        #[cfg(feature = "comms")]
+        had_plain_comms,
         service,
         resume_adapter,
         mcp_adapter,
@@ -19981,6 +20024,8 @@ async fn resume_stored_cli_session(
     CommsOverrides::default().apply_to(&mut config);
 
     let CliResumedSessionParts {
+        #[cfg(feature = "comms")]
+            had_plain_comms: _,
         service,
         resume_adapter,
         mcp_adapter,
@@ -33285,6 +33330,27 @@ default_model = "gemma"
             Err(meerkat_llm_core::LlmError::InvalidRequest {
                 message: "fake image generation executor should not be called".to_string(),
             })
+        }
+    }
+
+    #[cfg(all(feature = "session-store", feature = "comms"))]
+    #[test]
+    fn resumed_comms_identity_warns_once_for_a_replacement() {
+        let mut stderr = Vec::new();
+        report_resumed_comms_identity(&mut stderr, true, true);
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "Warning: This session resumed with a new comms identity. Peers that trusted its previous identity may need to trust it again.\n"
+        );
+    }
+
+    #[cfg(all(feature = "session-store", feature = "comms"))]
+    #[test]
+    fn resumed_comms_identity_is_quiet_on_reuse_or_first_enablement() {
+        for (prior, installed) in [(true, false), (false, true), (false, false)] {
+            let mut stderr = Vec::new();
+            report_resumed_comms_identity(&mut stderr, prior, installed);
+            assert!(stderr.is_empty());
         }
     }
 

@@ -842,6 +842,11 @@ impl CoreCommsRuntime for CommsRuntime {
         CommsRuntime::retire_inproc_route(self)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn installed_session_identity(&self) -> bool {
+        self.installed_session_identity
+    }
+
     fn peer_id(&self) -> Option<PeerId> {
         Some(self.peer_id)
     }
@@ -2095,6 +2100,8 @@ pub struct CommsRuntime {
     listener_accept_released: tokio::sync::watch::Sender<bool>,
     #[cfg(not(target_arch = "wasm32"))]
     _session_identity_claim: Option<SessionClaim>,
+    #[cfg(not(target_arch = "wasm32"))]
+    installed_session_identity: bool,
     keypair: Arc<Keypair>,
     bridge_bootstrap_token: String,
     require_peer_auth: bool,
@@ -2343,6 +2350,7 @@ impl CommsRuntime {
             listeners_started: false,
             listener_accept_released: tokio::sync::watch::Sender::new(true),
             _session_identity_claim: None,
+            installed_session_identity: false,
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
             require_peer_auth: config.require_peer_auth,
@@ -2530,6 +2538,8 @@ impl CommsRuntime {
             listener_accept_released: tokio::sync::watch::Sender::new(true),
             #[cfg(not(target_arch = "wasm32"))]
             _session_identity_claim: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            installed_session_identity: false,
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
             require_peer_auth: true,
@@ -2608,9 +2618,10 @@ impl CommsRuntime {
             .try_acquire(session_id)
             .map_err(CommsRuntimeError::from)?;
         let identity_dir = identity_root.join(session_id.to_string());
-        let keypair = Keypair::load_or_generate(&identity_dir)
-            .await
-            .map_err(|e| CommsRuntimeError::IdentityError(e.to_string()))?;
+        let (keypair, installed_session_identity) =
+            Keypair::load_or_generate_with_installation(&identity_dir)
+                .await
+                .map_err(|e| CommsRuntimeError::IdentityError(e.to_string()))?;
         let public_key = keypair.public_key();
         let trusted_peers = Arc::new(parking_lot::RwLock::new(TrustStore::new()));
 
@@ -2667,6 +2678,7 @@ impl CommsRuntime {
             listeners_started: false,
             listener_accept_released: tokio::sync::watch::Sender::new(true),
             _session_identity_claim: Some(claim),
+            installed_session_identity,
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
             require_peer_auth: true,

@@ -675,11 +675,18 @@ SDK package from exactly the
 dispatched commit, stamps each archive with that commit, attests and uploads
 everything, and publishes nothing. Its `Release prebuild gate` job passes
 once the critical binaries and the Web SDK package succeeded; the trailing
-Intel macOS and Windows lanes keep running in the same run. The command then
-dispatches Meta's two candidate tiers of the same commit
-(`make -C meta release-candidate`, core then trailing; a dry run prints
-them): they build before Core's tag exists, and Meta's promotion refuses a
-candidate whose `crates/` tree differs from the tree of that tag. A promotion
+Intel macOS and Windows lanes keep running in the same run.
+
+The same command queues both Meta tiers (`make -C meta release-candidate`,
+core then trailing) and the native Connect and Forge downloads
+(`connect-forge-downloads.yml`) at the same commit, without waiting for Core.
+Set `RELEASE_WORKFLOW_DRY_RUN=1` to preview all four dispatches. If one
+fails, check which runs already exist for the commit and retry only missing
+dispatches. Follow the [Connect and Forge release guide](../../meta/installer/release/COLONY-RELEASE.md)
+to verify the Linux and macOS candidates and promote the tested files.
+
+Meta's promotion refuses a candidate whose `crates/` tree differs from
+the tree of Core's tag. A promotion
 may be dispatched while Core still publishes: its published-floor check waits,
 for at most 60 minutes, until the Core crates Meta's own crates depend on are
 in the crates.io index (the crates cargo's dependency tree of the release

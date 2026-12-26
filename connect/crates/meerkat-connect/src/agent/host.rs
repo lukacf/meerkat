@@ -44,8 +44,10 @@ use terminal::Terminal;
 #[derive(Args)]
 #[command(about = "Give a single local Meerkat agent new MCP tools between turns")]
 pub(crate) struct Options {
-    /// Trusted, standalone model configuration. Do not use a governed realm.
-    #[arg(long)]
+    /// Path to a trusted standalone TOML file. A new personal session with
+    /// provider credentials in the environment can use an empty file.
+    /// Keep governed workloads on their native host.
+    #[arg(long, value_name = "FILE")]
     config: PathBuf,
     /// Model identifier resolved by the normal Meerkat factory.
     #[arg(long)]
@@ -108,10 +110,18 @@ pub(crate) struct Options {
 }
 
 fn config(path: &Path) -> Result<Config> {
+    // Keep local paths and configuration contents out of terminal diagnostics.
+    let source = fs::read_to_string(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => {
+            "The --config file was not found. Check the path to your standalone TOML file and retry."
+        }
+        io::ErrorKind::InvalidData => "Save the --config file as UTF-8 TOML and retry.",
+        _ => "Could not read --config. Check that the path points to a readable TOML file.",
+    })?;
     let mut config = Config::default();
     let warnings = config
-        .merge_toml_str_with_warnings(&fs::read_to_string(path)?)
-        .map_err(|_| "Invalid host configuration")?;
+        .merge_toml_str_with_warnings(&source)
+        .map_err(|_| "Invalid --config file. Check the TOML syntax and setting types.")?;
     if !warnings.is_empty() {
         return Err("Resolve the Meerkat configuration warnings first".into());
     }
@@ -1109,6 +1119,57 @@ fn turn_failure(error: &meerkat_core::AgentError) -> String {
 mod tests {
     use super::turn_failure;
     use meerkat_core::{AgentError, error::LlmFailureReason};
+
+    #[test]
+    fn missing_config_requires_an_explicit_file_before_retry() -> super::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("private-name.toml");
+        let message = super::config(&path).unwrap_err().to_string();
+        assert!(message.contains("--config file was not found"));
+        assert!(!message.contains("private-name"));
+        assert!(!path.exists());
+
+        std::fs::write(&path, "")?;
+        let config = super::config(&path)?;
+        assert!(config.tools.mcp_servers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_config_still_refuses_preconfigured_servers() -> super::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("model.toml");
+        std::fs::write(
+            &path,
+            r#"[[tools.mcp_servers]]
+name = "private-name"
+command = "unused"
+"#,
+        )?;
+        let message = super::config(&path).unwrap_err().to_string();
+        assert!(message.contains("native realm host"));
+        assert!(!message.contains("private-name"));
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_or_malformed_config_has_safe_recovery_guidance() -> super::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("private-name.toml");
+        let error = super::config(home.path()).unwrap_err().to_string();
+        assert!(error.contains("readable TOML file"));
+        for (contents, hint) in [
+            (&b"private-value\xff"[..], "UTF-8"),
+            (&b"[private-value"[..], "TOML syntax"),
+        ] {
+            std::fs::write(&path, contents)?;
+            let message = super::config(&path).unwrap_err().to_string();
+            assert!(message.contains("--config") && message.contains(hint));
+            assert!(!message.contains("private-value"));
+            assert!(!message.contains("private-name"));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn registry_recommendations_require_search_and_a_bound_run() -> super::Result<()> {

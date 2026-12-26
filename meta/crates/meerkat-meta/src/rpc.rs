@@ -2611,7 +2611,7 @@ pub(crate) fn candidate_launch_refusal(
 /// A candidate launch's typed refusal of `method`: `-32047` with
 /// `data.kind = "candidate_launch"`. The refusal of a session revocation
 /// names where to revoke instead.
-fn candidate_launch_refused(method: &str, response_id: Value) -> JsonRpcResponse {
+pub(crate) fn candidate_launch_refused(method: &str, response_id: Value) -> JsonRpcResponse {
     let message = if method == CONSOLE_REVOKE_SESSIONS_METHOD {
         format!(
             "{method} is refused: this gateway is a candidate launch, which writes no session \

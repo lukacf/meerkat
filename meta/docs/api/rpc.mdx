@@ -756,6 +756,7 @@ holds none, the refusal is the `-32602` with
 
 | Code | Meaning | `data` shape |
 |------|---------|--------------|
+| `-32004` | [Private instruction origins over stdio](#private-instruction-origins-over-stdio) | `{kind}` with `instruction_origin_unavailable` or `instruction_origin_sections_unsupported` |
 | `-32010` | `mob_events/{query,subscribe}` `after_seq` past `latest_cursor` (stale cursor) | `{after_cursor, latest_cursor, error: "event_query_stale"}` |
 | `-32010` | HTTP console mutation refused by read-only policy | `{kind: "read_only"}` |
 | `-32012` | `memory/index` backend persistence failed | none |
@@ -767,7 +768,7 @@ holds none, the refusal is the `-32602` with
 | `-32053` | A host adopted the identity (Core holds an identity intent row for it), so Meta's lifecycle verbs leave it alone. A send or dispatch to it answers `-32053` only when its intent declares no live member, when Core reports its convergence blocked (`repair_blocked`, `quarantined`, `tombstoned`, `drain_blocked`), or when Meta cannot read one of them; otherwise it answers `-32052`. `IdentityHostAdoptedError` in both SDKs. | `{kind: "identity_host_adopted", identity, retryable: false}` |
 | `-32055` | `meta/fork_member` (Console) refused a side chat. `kind: "fork_source_unavailable"` when the agent cannot be forked now, and nothing was forked: `cause` is `running` (it is working or owes queued work; fork again when it is idle), `no_session` (it has no conversation: it is a seat that was never woken, and it is not woken for the fork), `remote_read_unavailable` or `authority_unavailable` (its alias could not be pinned to a current identity; `detail` carries the identity authority's refusal). `kind: "fork_source_changed"` when the agent moved to another session between the fork's checks and the fork (it was reset or respawned in between), and `kind: "unwired_seat_unavailable"` (`wiring.rule` `seated_with_peers` with `peers`) when a seated side chat had peer edges after all: either side chat is retired again, and `retired` says whether that succeeded. | `{kind, source_member_id?, cause?, detail?, wiring?, agent_identity?, retired?}` |
 | `-32056` | A console change refused for its caller (`POST /console/rpc` and `/console/rpc/multipart`, and the Flow Editor RPC `POST /flow-editor/rpc`). `caller_changed`: the request's `expected_caller_scope` names another caller than its token is (read `meta/console/whoami` again). `caller_not_current`: the caller's login ended (its token expired, its sessions were revoked or its login signed out) before the change was made (the console checks right before it hands the change to its owner, the Flow Editor right before it writes the draft store or runs `rkat`), and nothing was changed; a console decision whose person's login ends while the decision waits is `-32057` instead. `POST /console/send` and `/console/send/recover` answer HTTP `409` `caller_changed` and `401` `caller_not_current`; `/console/mcp-apps/call-tool` answers `409` `caller_changed`, and a call whose caller's login ended while it ran gets the route's `403` `mcp_app_unavailable`. | `{kind}` |
-| `-32058` | From 0.9.15. A refusal of a change or a read of the mob's long-term agents (`meta/identity/*`; see [Agent changes](#agent-changes)): every refusal of the family is this one code, and the SDKs raise one error type for it. | `{kind, field?, retryable, detail}` and the kind's own members; `kind` is one of a closed list (see [Refusals](#refusals)) |
+| `-32058` | From 0.9.15. A refusal of a change or a read of the mob's long-term agents (see the methods in [Agent changes](#agent-changes)). The SDKs raise one error type for refusals of that family. | `{kind, field?, retryable, detail}` and the kind's own members; `kind` is one of a closed list (see [Refusals](#refusals)) |
 | `-32057` | A console decision on `POST /console/rpc` refused because its caller is not a verified, current person (`approver_unauthenticated`): a gating decision (`meta/gating/decide`), a memory quarantine review (`meta/memory/quarantine/decide`) or a WorkGraph goal confirmation (`meta/workgraph/goal/confirm`) made with no token on an open console, a service token, a token that names no human, a shared-account token, or by a person whose login ended (its token expired, its sessions were revoked or its login signed out) while the decision waited (a login that ended before the console took the request up is `-32056` `caller_not_current`). Nothing was decided; sign in as a person, or decide on the host's own route. A WorkGraph claim or release on an open console without a token is refused with the same code and kind `person_authentication_required`: a claim needs an owner, and such a caller owns nothing. | `{kind: "approver_unauthenticated"}` or `{kind: "person_authentication_required"}` |
 | `-32015` | `meta/bound_member_transcript` target session is live/running (transcript surgery only supports reject-while-active); quiesce the member first (retire or park it), then retry. Also `meta/prune_member_system_rows` while the member runs a turn or holds an active runtime admission; retry when it is idle. Also `meta/member_activate_instruction` refused at its safe boundary (runtime work still queued at the turn boundary, open live channel, no materialized session, fenced-store backoff); retry at your own next boundary | `meta/member_activate_instruction`: `{class: "admission", instruction_activation_code}` |
 | `-32016` | operator verb exists but its gateway wiring is absent (no compaction-floor registry / no concrete transcript-edit service threaded into the RPC context) | none |
@@ -3078,6 +3079,9 @@ it, `meta/identity/*`, on the stdio gateway and on `POST /console/rpc`
 (the methods of the table below; `meta/identity/warm`,
 `meta/identity/launch_preview`, `meta/identity/resolved_tools` and
 `meta/identity/routing_status` share the prefix and are not of the family).
+The [stdio host's instruction origins](#private-instruction-origins-over-stdio)
+and [Console originals](/concepts/roster#keep-an-original-message-with-a-console-instruction)
+also share the prefix and have separate permissions, errors and retry rules.
 Every launch whose mob has long-term agents serves the family and lists it
 in `meta/capabilities`. Each mob the host created has the family of its own
 long-term agents: a request names the mob with `mob_id`, on the stdio
@@ -3345,6 +3349,155 @@ requester its host could govern, so a create that gives `first_message`
 there is refused `unsupported` (`feature: "first_message_in_governed_realm"`)
 at `agents[i].first_message` and nothing is written. Create the agent
 without one and send it its first input through the host's governed ingress.
+
+### Private instruction origins over stdio
+
+From Meta 0.9.34, an authoritative `rpc_gateway --persistent` launch
+supports three host requests for its own mob. Omit `mob_id` or give that
+mob's ID. Use JSON-RPC 2.0 requests with distinct IDs, either unsigned
+64-bit integers or 1–256 ASCII letters, digits and characters from
+`-_:./`. Notifications cannot start these operations. See the
+[host requirements](/concepts/roster#verify-an-instruction-from-a-stdio-host)
+and the [Python](/sdks/python#verify-an-instruction-from-chat) and
+[TypeScript](/sdks/typescript#verify-an-instruction-from-chat) examples.
+
+| Method | Required params | Success |
+| --- | --- | --- |
+| `meta/identity/instruction_origin/reserve` | `{name, request_id, expected_spec_digest, source, words, include_forks: true}` | `{change, pending}` where `change` is the native identity update result and `pending` is a link or `null` |
+| `meta/identity/instruction_origin/complete` | `{pending}` with the intact pending link | `{link}` after application and archive completion |
+| `meta/identity/instruction_origin/verify` | `{reader, link}` with an authenticated human and the archived completed link | `{"verified":true}` for this read alone |
+
+**Reserve submits the update.** Read the current `spec_digest` with
+`meta/identity/get`. Supply a fresh, opaque `request_id` for the operation.
+The JSON-RPC envelope has its own ID. Get explicit consent for the member
+and its forks. The gateway checks the host's ordinary identity policy and
+submits `set.instructions = [words]` only after a successful reservation.
+Do not also issue `meta/identity/update`.
+
+#### Source and reader
+
+This `source` describes `"Check café labels.\nKeep the draft private."`
+with a single newline and no trailing newline. Record it at authenticated
+ingress. Retain the host-qualified channel, immutable revision and
+author's send time. Keep receipt time separate. Use UTC in the gateway's
+canonical form. The SDKs compare the returned source exactly. Count and
+hash the unmodified UTF-8 bytes, including whitespace. Prefix the lowercase
+SHA-256 hex digest with `sha256:`.
+
+```json
+{
+  "speaker": {
+    "kind": "human",
+    "id": "mira",
+    "qualification": {"kind": "qualified", "trust_domain_id": "writers.example"}
+  },
+  "channel": "private/review",
+  "message_id": "note-417",
+  "message_revision": "v2",
+  "authored_at": "2026-09-11T13:28:05Z",
+  "body_bytes": 43,
+  "content_sha256": "sha256:58459cc3001c2d3ed8dc0c42d767e40bd40c4535babec8fe261f2dee48f2c63b"
+}
+```
+
+`reader` has the same shape as `speaker`. Derive it from the current
+authenticated reader. The same ID in another trust domain is a different
+person. The gateway relies on the host to establish these identities.
+
+#### Archive callback
+
+While a request is open the gateway sends `meta/instruction_origin/archive`
+on the same pipe. Bind the callback to its outstanding request by the
+`cb-origin-<counter>-<request id>` envelope ID. The SDKs do this for you.
+Reserve the `cb-origin-` prefix for archive replies. A request that reuses
+this prefix can be consumed as a malformed reply.
+Reopen the independent original on **each** callback. Match the source
+and its bytes, target and consent, and recheck current authorization.
+Keep the original, reservation, commit and completion as distinct durable
+records. Each write must be atomic and succeed at most once per operation.
+
+| Request | Callback params in order | What the archive must do before accepting |
+| --- | --- | --- |
+| Reserve | `{action:"reserve", edit}` | Check the intended member, mob, prior spec, operation and audience against the authorized selection. Reserve the exact predicted edit. |
+| Reserve, after a fresh commit | `{action:"committed", link}` | Match `link.edit` to the reservation and store the exact commit link. |
+| Complete | `{action:"complete", link}` | Require the matching reservation and independent commit record. Mark the link complete. |
+| Verify | `{action:"disclose", reader, link}` | Match all records, including completion, and authorize this exact reader and revision now. Deny on withdrawal, expiry or uncertainty. |
+
+An `edit` contains `source`, `operation_id`, `request_digest`, `requester`,
+`previous_spec_revision`, `previous_spec_digest`, `mob_id`, `incarnation`,
+`member` (`identity`, `generation`), `life`, `session_id`, `spec_revision`,
+`spec_digest`, `target_generation` and `applied`. The latter contains
+`namespace`, `key`, `revision`, `content_sha256` and `body_bytes` for the
+rendered slot, including Meta's preamble. Those bytes differ from the
+original. A link is `{edit, receipt_digest}`. Pending and completed links
+have the same shape. A caller-supplied link cannot establish completion
+or recover the independent prior spec from the receipt.
+
+Reply within **three seconds per callback**, echoing its exact ID.
+For example, a callback on request `read-7` with counter `12` accepts
+the following reply.
+
+```json
+{"jsonrpc":"2.0","id":"cb-origin-12-read-7","result":{"accepted":true}}
+```
+
+The SDK callback returns only the inner `{"accepted":true}` or
+`{"accepted":false}`. Only a literal Boolean true in the exact reply
+counts. An error, duplicate or extra field, missing answer, malformed
+reply or timeout cannot authorize disclosure. Never send the original
+in a callback. The reserve request carries it once as the normal edit.
+
+#### Application and recovery
+
+1. Inspect `change` independently. A committed change can have
+   `pending: null` if the commit callback timed out or the edit landed
+   at a later revision than reserved. Even if intervening edits restored
+   the previous digest, only the reserved revision can carry the link.
+   A timeout, transport failure or cancellation cannot undo a native
+   commit or stop an archive write that already started. Check
+   `meta/identity/operation` with the original `request_id`, the member's
+   current record and the host archive. Never replay the edit for
+   attribution or reconstruct missing records from a receipt.
+2. With an acknowledged pending link, use
+   [instruction status](#meta%2Finstruction_status) for the member and
+   `edit.applied` namespace and key. Delivery `current` at the reserved
+   `target_generation` means the member has the record. Wait for a
+   normal run to apply it. Complete with the same link. If the slot
+   was still pending and the archive has not completed the write,
+   try completion again after application.
+3. Keep the completed link intact across restarts with the same persistent
+   state. Complete and verify check the durable receipt, mob incarnation,
+   member life and seat, session, spec revision, generation and effective
+   slot before and after the callback. A replacement or even an unrelated
+   generation advance can invalidate the link. If the callback wrote but
+   the final check failed, treat the result as unverified. Only a fresh,
+   successful verify permits a private read under the host's current policy.
+
+| Code | `error.data.kind` | How to respond |
+| --- | --- | --- |
+| `-32004` | `instruction_origin_sections_unsupported` | The saved instructions have several sections. Preserve them. This applies to all three requests. |
+| `-32004` | `instruction_origin_unavailable` | No positive result. Covers invalid input, missing authority, a refused edit, mismatched evidence, a pending slot or denied archive access. Check state separately. |
+| `-32047` | `candidate_launch` | A candidate refuses reserve and complete. Verify returns `instruction_origin_unavailable`. None invokes the archive. |
+
+These methods have no HTTP, Console or agent-tool entry point.
+
+### Private instruction originals on the Console
+
+From Meta 0.9.34, the embedded Console's optional archive has a separate
+API on `POST /console/rpc`. It accepts a new message from its authenticated
+author only. Use the [archive flags](/reference/configuration#private-instruction-originals-on-the-sdk-gateway)
+and [personal account and member permissions](/concepts/roster#keep-an-original-message-with-a-console-instruction).
+
+| Method | Required params | Success |
+| --- | --- | --- |
+| `meta/identity/instruction_original/save` | `{name, request_id, expected_spec_digest, words, include_forks: true}` | `{change, original}`. Keep `original.message_id` when `original.retained` is true. Inspect the change even if retention failed. |
+| `meta/identity/instruction_original/read` | `{name, message_id}` | `{source, words}` for the author when the exact instruction is in effect and disclosure is still allowed |
+| `meta/identity/instruction_original/withdraw` | `{name, message_id}` | `{"withdrawn":true}`. The standing instruction remains. |
+
+The gateway assigns the author, message ID and timestamp. A private
+lookup can fail with `-32004` and `kind: "instruction_original_unavailable"`.
+Normal Console authentication, visibility and identity change errors can
+also apply. These calls never open an SDK host's private archive.
 
 ### `meta/identity/update`
 

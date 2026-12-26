@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::IdentityRuntime;
 use super::instruction_origin::{GatewayInstructionWriter, InstructionMessageRef};
-use crate::identity_creation::{IdentityFamily, PeerVisibility};
+use crate::identity_creation::{IdentityFamily, InstructionEditor, PeerVisibility};
 use crate::identity_first::AgentIdentity;
 
 /// How long the profile and labels read from an agent's record are decided
@@ -220,8 +220,33 @@ impl IdentityRuntime {
         if !std::ptr::eq(self, runtime.installed_identity_runtime()?.as_ref()) {
             return None;
         }
-        self.identity_family
-            .for_instruction_edit(seen, runtime, source, writer)
+        self.identity_family.for_instruction_edit(
+            InstructionEditor::ConsoleAuthor,
+            seen,
+            runtime,
+            source,
+            writer,
+        )
+    }
+
+    /// Bind the host archive to one operator-authored save in the launch mob.
+    /// This never installs the archive on the shared identity family.
+    pub(crate) fn identity_family_for_stdio_instruction_edit(
+        &self,
+        runtime: crate::MobRuntime,
+        source: InstructionMessageRef,
+        writer: Arc<dyn GatewayInstructionWriter>,
+    ) -> Option<crate::identity_creation::ServedFamily> {
+        if !std::ptr::eq(self, runtime.installed_identity_runtime()?.as_ref()) {
+            return None;
+        }
+        self.identity_family.for_instruction_edit(
+            InstructionEditor::StdioOperator,
+            None,
+            runtime,
+            source,
+            writer,
+        )
     }
 
     /// The mob this runtime serves, as the handle its composition gave

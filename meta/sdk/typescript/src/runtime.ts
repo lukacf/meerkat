@@ -13,6 +13,7 @@
  * ```
  */
 
+import { AsyncResource } from "node:async_hooks";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { readFileSync } from "node:fs";
@@ -21,6 +22,11 @@ import { randomUUID } from "node:crypto";
 import { GatingDecision, GatingMethod } from "./approval-operations.js";
 import type { MetaBuilderConfig } from "./builder.js";
 import { FilesClient } from "./files.js";
+import {
+  confirmOrigin, originResult, reserveOrigin,
+  type InstructionOriginArchive, type InstructionOriginLink, type InstructionOriginReader,
+  type InstructionOriginReservation, type ReserveInstructionOriginOptions,
+} from "./instruction-origin.js";
 import { RETENTION_KEYS as EVENT_LOG_RETENTION_KEYS } from "./config/event-log.js";
 import {
   CallbackDispatcher,
@@ -537,6 +543,11 @@ import {
   type MobRevokeHostResult,
   type MobStanding,
 } from "./types.js";
+
+interface RpcOptions {
+  transportTimeoutMs?: number;
+  origin?: (request: unknown) => Promise<boolean>;
+}
 
 // -- Request ID counter ---------------------------------------------------
 
@@ -1064,6 +1075,50 @@ export class IdentitiesHandle {
       );
     }
     return outcome;
+  }
+
+  private async _instructionOrigin(
+    method: string, params: Record<string, unknown>, origin: (request: unknown) => Promise<boolean>,
+  ): Promise<unknown> {
+    try {
+      refuseInsideToolCallback();
+    } catch {
+      throw new ContractMismatchError("Instruction origins require a host call");
+    }
+    // The stdio reader is shared. Each archive decision needs the async
+    // context of its own caller, including any host authentication context.
+    return this.runtime._rpc(method, params, { origin: AsyncResource.bind(origin, "InstructionOriginArchive") });
+  }
+
+  /**
+   * Reserve and submit one whole-message update, explicitly including forks.
+   * Supply a native UTC source as emitted by the gateway. A committed change can
+   * have no pending link. Reconcile uncertain results before considering a retry.
+   */
+  instructionOriginReserve(
+    options: ReserveInstructionOriginOptions, archive: InstructionOriginArchive,
+  ): Promise<InstructionOriginReservation> {
+    const mobId = MOB_VIEWS.get(this.runtime)?.mobId;
+    return reserveOrigin(this._instructionOrigin.bind(this), options, archive, mobId);
+  }
+
+  /** Complete an independently archived commit after the instruction has taken effect. */
+  async instructionOriginComplete(
+    pending: InstructionOriginLink, archive: InstructionOriginArchive,
+  ): Promise<{ link: InstructionOriginLink }> {
+    const mobId = MOB_VIEWS.get(this.runtime)?.mobId;
+    const link = await confirmOrigin(this._instructionOrigin.bind(this), pending, archive, null, mobId);
+    return { link };
+  }
+
+  /** Recheck a qualified reader's access on every call. The host alone supplies the original. */
+  async instructionOriginVerify(
+    reader: InstructionOriginReader, link: InstructionOriginLink, archive: InstructionOriginArchive,
+  ): Promise<{ verified: true }> {
+    if (reader == null) throw new ContractMismatchError("Instruction origins require a reader");
+    const mobId = MOB_VIEWS.get(this.runtime)?.mobId;
+    await confirmOrigin(this._instructionOrigin.bind(this), link, archive, reader, mobId);
+    return { verified: true };
   }
 
   /**
@@ -2605,7 +2660,7 @@ export class MetaRuntime {
   async _rpc(
     method: string,
     params?: Record<string, unknown>,
-    options: { transportTimeoutMs?: number } = {},
+    options: RpcOptions = {},
   ): Promise<unknown> {
     if (!this._running) {
       throw new NotConnectedError(
@@ -2631,7 +2686,7 @@ export class MetaRuntime {
   private async _rpcUnchecked(
     method: string,
     params?: Record<string, unknown>,
-    options: { transportTimeoutMs?: number } = {},
+    options: RpcOptions = {},
   ): Promise<unknown> {
     if (this._transport === null) {
       throw new NotConnectedError(
@@ -2640,6 +2695,15 @@ export class MetaRuntime {
     }
     const rid = nextRequestId(method);
     const request = buildJsonRpcRequest(rid, method, params ?? {});
+    if (options.origin) {
+      let reply: unknown;
+      try {
+        reply = await this._transport.sendAsync({ ...request }, { origin: options.origin });
+      } catch {
+        throw new TransportError("Instruction origin outcome unknown. Reconcile before retrying.");
+      }
+      return originResult(reply, rid, method);
+    }
     const response = (await this._transport.sendAsync(
       request as unknown as Record<string, unknown>,
       { timeoutMs: options.transportTimeoutMs },
@@ -4508,7 +4572,7 @@ function mobView(runtime: MetaRuntime, mobId: string): MetaRuntime {
       value: async (
         method: string,
         params?: Record<string, unknown>,
-        options: { transportTimeoutMs?: number } = {},
+        options: RpcOptions = {},
       ): Promise<unknown> =>
         runtime._rpc(method, await addressedParams(runtime, mobId, method, params), options),
     },

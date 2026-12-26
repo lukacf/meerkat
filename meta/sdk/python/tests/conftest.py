@@ -113,6 +113,10 @@ _GATEWAY_CASES = {
         "test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key[session_builder]",
         "test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key[agent_customizer]",
     ),
+    "test_instruction_origin_gateway.py": (
+        "test_instruction_origin_requires_applied_edit_and_fresh_disclosure",
+        "test_intervening_updates_can_commit_without_an_origin",
+    ),
     "test_identity_family_real_gateway.py": (
         "test_list_names_every_agent_the_same_way",
         "test_an_agent_without_a_display_name_has_none",

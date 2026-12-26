@@ -72,6 +72,7 @@ from meerkat_meta.runtime import (
 from meerkat_meta.types import EventQuery
 from meerkat_meta.work_orders import WorkOrderOffer
 
+from . import test_instruction_origin as origin
 from .test_identity_first_turn_tickets import _make_runtime
 
 # Every wire method ``MobHandle`` sends. A method that sends a new one adds it
@@ -459,6 +460,11 @@ AGENT_BY_METHOD: dict[str, dict[str, Any]] = {
     },
 }
 IDENTITIES_BY_METHOD: dict[str, dict[str, Any]] = {
+    "instruction_origin_reserve": {**origin.SAVE, "archive": lambda _: origin.NO},
+    "instruction_origin_complete": {"pending": origin.LINK, "archive": lambda _: origin.NO},
+    "instruction_origin_verify": {
+        "reader": origin.PERSON, "link": origin.LINK, "archive": lambda _: origin.NO,
+    },
     "withdraw": {"request_id": "request-1"},
     "operation": {"request_id": "request-1"},
     "plan": {"change": "archive"},
@@ -1149,6 +1155,23 @@ async def test_the_long_term_agents_of_a_handle_name_its_mob_on_every_call(
     sent = _addressed(named)
     assert [method for method, _ in sent] == [method for method, _ in by_default.transport]
     assert all(params.get("mob_id") == "mob-b" for _, params in sent), sent
+
+
+@pytest.mark.asyncio
+async def test_a_named_handle_refuses_another_mobs_instruction_link_locally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, transport = _runtime_over(monkeypatch, _Run(), features=(MOB_ADDRESSING,))
+    identities = runtime.mob("mob-c").identities
+    with pytest.raises(ValueError, match="another mob"):
+        await identities.instruction_origin_complete(
+            pending=origin.LINK, archive=lambda _: origin.YES
+        )
+    with pytest.raises(ValueError, match="another mob"):
+        await identities.instruction_origin_verify(
+            reader=origin.PERSON, link=origin.LINK, archive=lambda _: origin.YES
+        )
+    assert transport.sent() == [CAPABILITY_READ]
 
 
 @pytest.mark.asyncio

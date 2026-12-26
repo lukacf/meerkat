@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- With a matching 0.9.34 stdio gateway, `runtime.identities` offers
+  `instructionOriginReserve`, `instructionOriginComplete` and
+  `instructionOriginVerify`. The writing host supplies a private
+  archive callback for each call. Existing edits stay unattributed.
+- Reserve submits the change. If `pending` is `null`, check the operation
+  and archive before considering another save. Complete only after the
+  instruction takes effect. Verify checks access for one named reader
+  and returns no message text.
+
 ## 0.9.33
 
 ### Upgrade

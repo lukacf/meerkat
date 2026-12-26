@@ -21,6 +21,7 @@ from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote as url_quote
 
+from . import _instruction_origin
 from ._approval_operations import GatingDecision, GatingMethod
 
 if TYPE_CHECKING:
@@ -1121,6 +1122,11 @@ class IdentitiesHandle:
     family is reached, with the gateway-wide
     :class:`~meerkat_meta.errors.AnnouncementRefusedError`
     (``kind`` ``candidate_launch``). A read never wakes an agent.
+
+    The private stdio ``instruction_origin_*`` calls have a separate contract.
+    They return wire dictionaries, reject malformed inputs with ``ValueError`
+    and report gateway refusals as redacted ``RpcError`` instances. Reconcile
+    the operation and host archive after a lost answer before retrying.
     """
 
     def __init__(self, runtime: MetaRuntime) -> None:
@@ -1139,6 +1145,78 @@ class IdentitiesHandle:
                 data=raw,
             )
         return outcome
+
+    async def instruction_origin_reserve(
+        self,
+        *,
+        name: str,
+        request_id: str,
+        expected_spec_digest: str,
+        source: dict[str, Any],
+        words: str,
+        include_forks: bool,
+        archive: _instruction_origin.Archive,
+    ) -> dict[str, Any]:
+        """Save one selected whole message as the agent's sole instruction.
+
+        A host operator must explicitly include forks. Supply the authenticated
+        source in native wire form, with a UTC timestamp as emitted by the
+        gateway. The private archive must check the exact source, bytes, agent
+        and audience and durably record each reserve and committed callback
+        before returning exactly ``{"accepted": True}``. It receives no words.
+
+        A committed ``change`` can have ``pending=None`` if another edit advanced
+        the revision or recording the link failed. A synchronous host write
+        may finish after a timeout or cancellation. Reconcile both the archive
+        and native operation before considering another edit.
+        """
+        _refuse_inside_tool_callback()
+        call = _instruction_origin.Call(
+            _instruction_origin.RESERVE,
+            {
+                "name": name,
+                "request_id": request_id,
+                "expected_spec_digest": expected_spec_digest,
+                "source": source,
+                "words": words,
+                "include_forks": include_forks,
+            },
+            archive,
+        )
+        return await self._runtime._rpc(call.method, call.params, origin_call=call)
+
+    async def instruction_origin_complete(
+        self, *, pending: dict[str, Any], archive: _instruction_origin.Archive,
+    ) -> dict[str, Any]:
+        """After application, durably complete the independently retained pending link.
+
+        The archive must match the original, reservation and fresh commit,
+        check permission and accept the complete callback only once.
+        """
+        _refuse_inside_tool_callback()
+        call = _instruction_origin.Call(
+            _instruction_origin.COMPLETE, {"pending": pending}, archive
+        )
+        return await self._runtime._rpc(call.method, call.params, origin_call=call)
+
+    async def instruction_origin_verify(
+        self,
+        *,
+        reader: dict[str, Any],
+        link: dict[str, Any],
+        archive: _instruction_origin.Archive,
+    ) -> dict[str, Any]:
+        """Check one private read by an authenticated qualified human.
+
+        On every disclose callback the host must reopen its own completed
+        record and check the reader and current permission. A verified reply
+        contains no original and grants no later permission.
+        """
+        _refuse_inside_tool_callback()
+        call = _instruction_origin.Call(
+            _instruction_origin.VERIFY, {"reader": reader, "link": link}, archive
+        )
+        return await self._runtime._rpc(call.method, call.params, origin_call=call)
 
     async def create(
         self,
@@ -2246,11 +2324,16 @@ class MetaRuntime:
         params: dict[str, Any] | None = None,
         *,
         transport_timeout: float | None = None,
+        origin_call: _instruction_origin.Call | None = None,
     ) -> Any:
         if self._rpc_admission_closed():
             raise NotConnectedError("runtime not started — no transport available")
         rid = _next_request_id(method)
         request = _rpc_request(rid, method, params)
+        if origin_call is not None:
+            return await origin_call.send(
+                self._transport, self._dispatcher._instruction_origins, request
+            )
         if transport_timeout is None:
             response = await self._transport.send_async(request)
         else:
@@ -4768,11 +4851,13 @@ class _MobView(MetaRuntime):
         params: dict[str, Any] | None = None,
         *,
         transport_timeout: float | None = None,
+        origin_call: _instruction_origin.Call | None = None,
     ) -> Any:
         return await self._viewed._rpc(
             method,
             await self._addressed(method, params),
             transport_timeout=transport_timeout,
+            origin_call=origin_call,
         )
 
     def _rpc_sync(self, method: str, params: dict[str, Any] | None = None) -> Any:

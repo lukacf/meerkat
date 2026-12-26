@@ -45,6 +45,7 @@ import {
 import { IdentitiesHandle, MetaRuntime, MobHandle, SseBridge } from "../src/runtime.js";
 import { workOrderTransfer } from "../src/work-orders.js";
 import { runtimeConfig } from "./runtime-config.js";
+import * as origin from "./fixtures/instruction-origin.js";
 
 // Every wire method `MobHandle` sends. A method that sends a new one adds it
 // here; the last test fails while this list and the handle differ.
@@ -1097,6 +1098,9 @@ function publicFunctions(owner: { prototype: object }): string[] {
 
 // Arguments for the calls of the long-term agents a text does not serve.
 const IDENTITIES_ARGS: Readonly<Record<string, unknown[]>> = {
+  instructionOriginReserve: [origin.options, () => ({ accepted: false })],
+  instructionOriginComplete: [origin.link, () => ({ accepted: false })],
+  instructionOriginVerify: [origin.reader, origin.link, () => ({ accepted: false })],
   create: [[{ name: "worker-1", profile: "worker" }], { requestId: "request-1" }],
   update: ["worker-1", { expectedSpecDigest: "digest-1", requestId: "request-1", set: {} }],
   archive: ["worker-1", { expectedSpecDigest: "digest-1", requestId: "request-1" }],

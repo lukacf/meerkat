@@ -172,7 +172,7 @@ pub(crate) fn durable_source_store(service: &dyn meerkat_mob::MobSessionService)
 }
 
 impl InstructionOriginLink {
-    async fn verify(&self, runtime: &MobRuntime) -> Option<String> {
+    pub(crate) async fn verify(&self, runtime: &MobRuntime) -> Option<String> {
         let link = &self.edit;
         let mob = runtime.handle();
         let member = &link.member.identity;

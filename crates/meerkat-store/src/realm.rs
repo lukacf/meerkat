@@ -257,10 +257,267 @@ pub struct RealmLeaseGuard {
     lease_path: PathBuf,
     stop_tx: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<()>>,
+    end: Arc<LeaseEnd>,
+    /// How long this guard's end waits for a publish step that is running:
+    /// [`LEASE_END_PUBLISH_WAIT`]. A field so that a row which holds a
+    /// publish step open can take the bound out of its way.
+    end_wait: Duration,
+}
+
+/// How long a lease guard's end waits for a publish step of its heartbeat
+/// that is running, see [`LeaseEnd::end`].
+const LEASE_END_PUBLISH_WAIT: Duration = Duration::from_secs(2);
+
+/// The order between a lease guard's end and the publish steps of its
+/// heartbeat. The guard and its heartbeat task share one.
+///
+/// A guard that ends removes its lease record. A publish step (the rename
+/// of a full record onto it, or the mark that empties it) that landed after
+/// that removal would leave a record nothing removes again: the runtime of
+/// a server at an ordinary end is dropped right after the guard and never
+/// polls the heartbeat task again, while a blocking step that has started
+/// still runs to its end. So a publish step runs only between
+/// [`LeaseEnd::publish`], which refuses once the guard has ended, and the
+/// drop of what that returns. If a running publisher outlives the wait,
+/// it must check for an ended guard inside the same critical section as
+/// the rename or mark and clean up the record it owns.
+#[derive(Default)]
+struct LeaseEnd {
+    // Keep the actual file open. Reusing a name or even identical record
+    // bytes cannot transfer ownership to a superseded writer.
+    holder: std::sync::Mutex<Option<same_file::Handle>>,
+    state: std::sync::Mutex<LeaseEndState>,
+    /// Signalled when a publish step finishes.
+    published: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct LeaseEndState {
+    /// The guard has ended: no publish step starts any more.
+    ended: bool,
+    /// A publish step is running. A lease has one heartbeat task, so at
+    /// most one is.
+    publishing: bool,
+}
+
+/// A publish step that is running. It finishes when this is dropped.
+struct LeasePublish<'a>(&'a LeaseEnd);
+
+impl LeaseEnd {
+    fn holding(file: same_file::Handle) -> Self {
+        Self {
+            holder: std::sync::Mutex::new(Some(file)),
+            ..Self::default()
+        }
+    }
+
+    // Requires the directory mutation lock. A heartbeat that renamed a
+    // temporary file also moves the witness before releasing that lock.
+    fn owns(&self, path: &Path) -> bool {
+        let Ok(current) = same_file::Handle::from_path(path) else {
+            return false;
+        };
+        self.holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            == Some(&current)
+    }
+
+    fn remove_owned(&self, path: &Path) -> std::io::Result<()> {
+        let ours = self.owns(path);
+        // Do not keep a deleted Windows pathname pending in a delayed task.
+        self.holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if ours {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LeaseEndState> {
+        // Two flags, each written in one statement: whatever a thread that
+        // panicked left is a state to go on from.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Start a publish step, unless the guard has ended.
+    fn publish(&self) -> Option<LeasePublish<'_>> {
+        let mut state = self.state();
+        if state.ended {
+            return None;
+        }
+        state.publishing = true;
+        Some(LeasePublish(self))
+    }
+
+    /// End: no publish step starts after this, and one that is running is
+    /// waited for, for `wait` at most. Returns whether none is running any
+    /// more; after `true` nothing publishes the record again.
+    ///
+    /// The wait has a bound because a guard ends in its destructor. What it
+    /// waits for is one rename (and, when that fails, one unlink and one
+    /// open that truncates) in the lease directory, the kind of call the
+    /// guard's own removal makes there. `false` means that step was still
+    /// running at the bound. The publisher also checks for an ended
+    /// guard before releasing the mutation lock.
+    fn end(&self, wait: Duration) -> bool {
+        let mut state = self.state();
+        state.ended = true;
+        let (state, _) = self
+            .published
+            .wait_timeout_while(state, wait, |state| state.publishing)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.publishing
+    }
+}
+
+impl Drop for LeasePublish<'_> {
+    fn drop(&mut self) {
+        self.0.state().publishing = false;
+        self.0.published.notify_all();
+    }
+}
+
+/// Serialize ownership checks and mutations across cooperating processes.
+/// Never lock the removable record itself. A replacement has another inode.
+/// No async suspension is permitted inside the critical section.
+fn realm_mutation_lock(directory: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(".realm-mutations"))
+    }
+}
+
+fn with_realm_mutation<T>(
+    directory: &Path,
+    op: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let _guard = acquire_realm_mutation(directory)?;
+    op()
+}
+
+// Contention alone must never strand a destructor or bypass the outer
+// acquisition deadline. A failed attempt leaves the record in place.
+fn acquire_realm_mutation(directory: &Path) -> std::io::Result<std::fs::File> {
+    let lock = realm_mutation_lock(directory)?;
+    let until = std::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 struct ManifestLockGuard {
+    _marker: OwnedMarker,
+}
+
+/// The bytes include a fresh generation even for two acquisitions by the
+/// same process in one second. Keep no open handle that could delay a
+/// stale takeover on Windows.
+struct OwnedMarker {
     path: PathBuf,
+    payload: Vec<u8>,
+}
+
+impl OwnedMarker {
+    async fn create(path: &Path, payload: Vec<u8>) -> std::io::Result<Self> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+
+            // No stale taker can replace the new file before failed-write
+            // cleanup. Cancellation drops the returned guard even if the
+            // caller stopped polling during the write.
+            with_realm_mutation(path.parent().unwrap_or(Path::new(".")), || {
+                let mut file = std::fs::File::create_new(&path)?;
+                let result = file.write_all(&payload).and_then(|()| file.sync_all());
+                drop(file);
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                result
+            })?;
+            Ok(Self { path, payload })
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Check the *current* file and remove it in the same critical section.
+    /// This also handles old markers that carry no generation.
+    async fn remove_stale(
+        path: &Path,
+        windows: bool,
+        stale: fn(&Path) -> std::io::Result<bool>,
+    ) -> Result<bool, StoreError> {
+        let path = path.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            with_realm_mutation(path.parent().unwrap_or(Path::new(".")), || {
+                if !stale(&path)? {
+                    return Ok(false);
+                }
+                std::fs::remove_file(&path)?;
+                Ok(true)
+            })
+        })
+        .await?;
+        match result {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) if classify_lock_file_error(err.kind(), windows) == LockFileError::Held => {
+                Ok(false)
+            }
+            result => result.map_err(StoreError::Io),
+        }
+    }
+}
+
+impl Drop for OwnedMarker {
+    fn drop(&mut self) {
+        // Release synchronously even when the caller immediately ends its
+        // runtime. Never unlink a successor after a stale takeover.
+        let directory = self.path.parent().unwrap_or(Path::new("."));
+        let _ = with_realm_mutation(directory, || {
+            use std::io::Read;
+            let mut observed = Vec::new();
+            std::fs::File::open(&self.path)?
+                .take(self.payload.len() as u64 + 1)
+                .read_to_end(&mut observed)?;
+            if observed == self.payload {
+                std::fs::remove_file(&self.path)?;
+            }
+            Ok(())
+        });
+    }
+}
+
+fn stale_marker_mtime(path: &Path) -> std::io::Result<bool> {
+    let modified = std::fs::metadata(path)?.modified()?;
+    let age = SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    Ok(age > MANIFEST_LOCK_STALE_AFTER)
 }
 
 /// What an error on a lock file's own name means to a caller that wants the
@@ -285,22 +542,21 @@ enum LockFileError {
 /// other platform a refused permission is a real one.
 fn classify_lock_file_error(kind: std::io::ErrorKind, windows: bool) -> LockFileError {
     match kind {
-        std::io::ErrorKind::AlreadyExists => LockFileError::Held,
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock => LockFileError::Held,
         std::io::ErrorKind::PermissionDenied if windows => LockFileError::Held,
         _ => LockFileError::Fatal,
     }
 }
 
 impl ManifestLockGuard {
+    async fn create(path: &Path) -> std::io::Result<Self> {
+        let payload = format!("realm-manifest-lock {}", Uuid::now_v7()).into_bytes();
+        let marker = OwnedMarker::create(path, payload).await?;
+        Ok(Self { _marker: marker })
+    }
+
     async fn acquire(path: &Path, realm_id: &str) -> Result<Self, StoreError> {
-        Self::acquire_with(path, realm_id, cfg!(windows), || async move {
-            tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .await
-        })
-        .await
+        Self::acquire_with(path, realm_id, cfg!(windows), || Self::create(path)).await
     }
 
     /// [`Self::acquire`] with the step that creates the lock file, and the
@@ -313,7 +569,7 @@ impl ManifestLockGuard {
     ) -> Result<Self, StoreError>
     where
         F: FnMut() -> Fut,
-        Fut: Future<Output = std::io::Result<tokio::fs::File>>,
+        Fut: Future<Output = std::io::Result<Self>>,
     {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -330,60 +586,16 @@ impl ManifestLockGuard {
             }
 
             match create().await {
-                Ok(file) => {
-                    // A lock file whose write failed is removed again: left
-                    // behind, it would hold the lock for nobody until it
-                    // went stale.
-                    write_created_file(file, path, b"realm-manifest-lock")
-                        .await
-                        .map_err(StoreError::Io)?;
-                    return Ok(Self {
-                        path: path.to_path_buf(),
-                    });
-                }
+                Ok(guard) => return Ok(guard),
                 Err(err) => match classify_lock_file_error(err.kind(), windows) {
                     LockFileError::Held => {
-                        if Self::is_stale(path, windows).await? {
-                            let _ = tokio::fs::remove_file(path).await;
-                        }
+                        OwnedMarker::remove_stale(path, windows, stale_marker_mtime).await?;
                         tokio::time::sleep(MANIFEST_LOCK_RETRY_DELAY).await;
                     }
                     LockFileError::Fatal => return Err(StoreError::Io(err)),
                 },
             }
         }
-    }
-
-    async fn is_stale(path: &Path, windows: bool) -> Result<bool, StoreError> {
-        match tokio::fs::metadata(path).await {
-            Ok(metadata) => {
-                let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                let age = SystemTime::now()
-                    .duration_since(modified)
-                    .unwrap_or_default();
-                Ok(age > MANIFEST_LOCK_STALE_AFTER)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            // A probe refused because somebody else has the lock found no
-            // stale lock.
-            Err(err) if classify_lock_file_error(err.kind(), windows) == LockFileError::Held => {
-                Ok(false)
-            }
-            Err(err) => Err(StoreError::Io(err)),
-        }
-    }
-}
-
-impl Drop for ManifestLockGuard {
-    /// Release the lock before the holder returns: remove the file here,
-    /// synchronously. A removal handed to a spawned task is lost when the
-    /// runtime is dropped before it polls the task, which is what happens
-    /// when a command ends right after the holder returned; the file would
-    /// then refuse every taker until it reached the takeover age. One
-    /// unlink on the dropping thread is the price. A killed process still
-    /// leaves the file; [`MANIFEST_LOCK_STALE_AFTER`] covers that.
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -400,8 +612,35 @@ impl RealmLeaseGuard {
         if let Some(stop) = self.stop_tx.take() {
             let _ = stop.send(());
         }
-        if let Some(join) = self.join.take() {
+        // The task's handle stays in the guard while this waits for it: a
+        // caller that stops waiting drops the guard with the handle still
+        // in it, and the guard's drop then ends the lease.
+        if let Some(join) = self.join.as_mut() {
             let _ = join.await;
+        }
+        self.join = None;
+    }
+
+    /// End the lease on disk, synchronously: stop its heartbeat from
+    /// publishing (see [`LeaseEnd`]) and remove its record.
+    fn end_record(&self) {
+        let finished = self.end.end(self.end_wait);
+        let path = &self.lease_path;
+        let directory = path.parent().expect("lease directory");
+        let result = if finished {
+            with_realm_mutation(directory, || self.end.remove_owned(path))
+        } else {
+            // A blocked publisher may itself hold the directory lock.
+            // Never wait for that same operation again after the deadline.
+            // It also tests ended before leaving its critical section.
+            realm_mutation_lock(directory).and_then(|lock| match lock.try_lock() {
+                Ok(()) => self.end.remove_owned(path),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+                Err(std::fs::TryLockError::Error(e)) => Err(e),
+            })
+        };
+        if let Err(error) = result {
+            tracing::warn!(lease = %path.display(), %error, "could not release realm lease");
         }
     }
 }
@@ -419,13 +658,13 @@ impl Drop for RealmLeaseGuard {
                 // never does, and the record would read as a live lease
                 // until it went stale. So the record is removed here too,
                 // synchronously; the task's own removal then finds nothing.
-                let _ = std::fs::remove_file(&self.lease_path);
+                self.end_record();
                 std::mem::drop(handle.spawn(async move {
                     let _ = join.await;
                 }));
             } else {
                 join.abort();
-                let _ = std::fs::remove_file(&self.lease_path);
+                self.end_record();
             }
         }
     }
@@ -527,27 +766,60 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-async fn write_lease_record(path: &Path, record: &RealmLeaseRecord) -> Result<(), StoreError> {
+/// Write `record` to a fresh temporary file beside the lease record at
+/// `path` and return that file's path. Nothing is published: the record at
+/// `path` changes only when the temporary file is renamed onto it.
+fn write_lease_temporary(path: &Path, record: &RealmLeaseRecord) -> Result<PathBuf, StoreError> {
+    use std::io::Write;
     let payload = serde_json::to_vec_pretty(record).map_err(StoreError::Serialization)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(StoreError::Io)?;
-    let tmp_path = parent.join(format!(".lease.tmp.{}", Uuid::now_v7()));
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .await
-        .map_err(StoreError::Io)?;
-    write_created_file(file, &tmp_path, &payload)
-        .await
-        .map_err(StoreError::Io)?;
-    if let Err(err) = tokio::fs::rename(&tmp_path, path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(StoreError::Io(err));
+    let tmp = parent.join(format!(".lease.tmp.{}", Uuid::now_v7()));
+    let mut file = std::fs::File::create_new(&tmp).map_err(StoreError::Io)?;
+    if let Err(error) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(StoreError::Io(error));
     }
-    Ok(())
+    Ok(tmp)
+}
+
+/// The record itself is the liveness witness. A stalled heartbeat does
+/// not authorize a sweep while its holder still has the file open and
+/// locked. Crashed processes release this lock automatically.
+fn live_lease_handle(path: &Path) -> std::io::Result<same_file::Handle> {
+    let file = std::fs::File::open(path)?;
+    file.try_lock_shared().map_err(std::io::Error::from)?;
+    same_file::Handle::from_file(file)
+}
+
+struct PreparedLease(PathBuf);
+
+impl Drop for PreparedLease {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn write_lease_record(
+    path: &Path,
+    record: &RealmLeaseRecord,
+) -> Result<same_file::Handle, StoreError> {
+    tokio::fs::create_dir_all(path.parent().expect("lease directory"))
+        .await
+        .map_err(StoreError::Io)?;
+    let target = path.to_owned();
+    let initial = record.clone();
+    // No await between publishing and handing the witness to the caller.
+    // If preparation is cancelled, its result owns the temporary file.
+    let (tmp, holder, _guard) = tokio::task::spawn_blocking(move || {
+        let tmp = PreparedLease(write_lease_temporary(&target, &initial)?);
+        let holder = live_lease_handle(&tmp.0)?;
+        let lock = acquire_realm_mutation(target.parent().expect("lease directory"))?;
+        Ok::<_, StoreError>((tmp, holder, lock))
+    })
+    .await??;
+    std::fs::rename(&tmp.0, path).map_err(StoreError::Io)?;
+    Ok(holder)
 }
 
 /// One heartbeat of a lease holder: replace the record at `path` with one
@@ -560,10 +832,103 @@ async fn write_lease_record(path: &Path, record: &RealmLeaseRecord) -> Result<()
 /// delete` and `rkat realm prune`, the commands an operator reaches for on a
 /// full disk, would then remove the realm under the holder. So the holder
 /// marks its own record instead, see [`mark_lease_record_not_current`].
-async fn heartbeat_lease_record(path: &Path, record: &mut RealmLeaseRecord) {
+///
+/// The heartbeat has two parts: the write of a temporary file, which
+/// changes nothing a reader sees, and the publish step
+/// ([`publish_lease_heartbeat`]), which is the only part that changes the
+/// record and asks `end` first whether the lease's guard has ended. The
+/// publish step runs as one blocking step. `at` runs on that step's thread
+/// at each [`LeaseHeartbeatPoint`]: the product passes a step that does
+/// nothing, and the rows on a guard's end pass one that holds the heartbeat
+/// at one of the points.
+async fn heartbeat_lease_record(
+    path: &Path,
+    record: &mut RealmLeaseRecord,
+    end: &Arc<LeaseEnd>,
+    at: impl Fn(LeaseHeartbeatPoint) + Send + 'static,
+) {
     record.heartbeat_at = now_unix_secs();
-    if write_lease_record(path, record).await.is_err() {
-        mark_lease_record_not_current(path).await;
+    let record = record.clone();
+    let path = path.to_path_buf();
+    let end = Arc::clone(end);
+    let _ = tokio::task::spawn_blocking(move || {
+        // Preparation and publication belong to the same blocking job.
+        // Cancelling the async waiter cannot strand a prepared file.
+        let temporary = write_lease_temporary(&path, &record).ok();
+        at(LeaseHeartbeatPoint::BeforePublish);
+        publish_lease_heartbeat(temporary.as_deref(), &path, &end, || {
+            at(LeaseHeartbeatPoint::Publishing);
+        });
+    })
+    .await;
+}
+
+/// A point of a heartbeat at which it runs the step passed to it, see
+/// [`heartbeat_lease_record`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseHeartbeatPoint {
+    /// The temporary file is written, and the publish step has not asked
+    /// yet whether the guard has ended.
+    BeforePublish,
+    /// The publish step has started, so a guard that ends now waits for
+    /// it, and has not changed the record yet.
+    Publishing,
+}
+
+/// The publish step of a heartbeat: rename the temporary file onto the
+/// record at `path`, or, when there is none (its write was refused) or the
+/// rename fails, mark the record.
+///
+/// A step that finds the guard ended or the file replaced discards its
+/// temporary file. If the guard ends during the mutation, the publisher
+/// also cleans up inside the lock before any successor can take over.
+///
+/// `publishing` runs once the step has started and before it changes the
+/// record ([`LeaseHeartbeatPoint::Publishing`]).
+fn publish_lease_heartbeat(
+    temporary: Option<&Path>,
+    path: &Path,
+    end: &LeaseEnd,
+    publishing: impl FnOnce(),
+) {
+    let Some(permit) = end.publish() else {
+        if let Some(temporary) = temporary {
+            let _ = std::fs::remove_file(temporary);
+        }
+        return;
+    };
+    let mut consumed = false;
+    let result = with_realm_mutation(path.parent().expect("lease directory"), || {
+        if !end.state().ended && end.owns(path) {
+            // The actual mutation is now admitted. Tests can hold it even
+            // beyond the destructor budget to exercise publisher cleanup.
+            publishing();
+            if let Some(tmp) = temporary
+                && let Ok(next) = live_lease_handle(tmp)
+                && std::fs::rename(tmp, path).is_ok()
+            {
+                *end.holder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+                consumed = true;
+            } else {
+                mark_lease_record_not_current(path);
+            }
+        }
+        // A timeout during rename or truncate hands cleanup to this
+        // publisher. Finish the permit before the final check so a later
+        // guard end always takes the normal, serialized cleanup path.
+        drop(permit);
+        if end.state().ended {
+            end.remove_owned(path)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        tracing::warn!(lease = %path.display(), %error, "could not publish realm heartbeat");
+    }
+    if !consumed && let Some(tmp) = temporary {
+        let _ = std::fs::remove_file(tmp);
     }
 }
 
@@ -580,13 +945,11 @@ async fn heartbeat_lease_record(path: &Path, record: &mut RealmLeaseRecord) {
 ///
 /// Best effort: when even this fails (an I/O error, a read-only
 /// filesystem) the last good record stays and goes stale, as before.
-async fn mark_lease_record_not_current(path: &Path) {
-    let _ = tokio::fs::OpenOptions::new()
+fn mark_lease_record_not_current(path: &Path) {
+    let _ = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
         .truncate(true)
-        .open(path)
-        .await;
+        .open(path);
 }
 
 #[deprecated(
@@ -620,7 +983,7 @@ pub async fn start_realm_lease_in(
     let lease_path = lease_dir.join(lease_name);
 
     let now = now_unix_secs();
-    let mut record = RealmLeaseRecord {
+    let record = RealmLeaseRecord {
         realm_id: realm_id.to_string(),
         instance_id: resolved_instance.clone(),
         surface: surface.to_string(),
@@ -628,10 +991,32 @@ pub async fn start_realm_lease_in(
         started_at: now,
         heartbeat_at: now,
     };
-    write_lease_record(&lease_path, &record).await?;
+    let owner = write_lease_record(&lease_path, &record).await?;
 
+    Ok(hold_realm_lease(
+        resolved_instance,
+        lease_path,
+        owner,
+        record,
+        |_| {},
+    ))
+}
+
+/// The guard of a lease whose first record is written at `lease_path`:
+/// start the heartbeat task that keeps `record` current there.
+///
+/// `at` is passed to every heartbeat, see [`heartbeat_lease_record`].
+fn hold_realm_lease(
+    instance_id: String,
+    lease_path: PathBuf,
+    owner: same_file::Handle,
+    mut record: RealmLeaseRecord,
+    at: impl Fn(LeaseHeartbeatPoint) + Clone + Send + 'static,
+) -> RealmLeaseGuard {
     let (stop_tx, mut stop_rx) = oneshot::channel();
     let heartbeat_path = lease_path.clone();
+    let end = Arc::new(LeaseEnd::holding(owner));
+    let heartbeat_end = Arc::clone(&end);
     let join = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(REALM_LEASE_HEARTBEAT_SECS));
         loop {
@@ -640,19 +1025,32 @@ pub async fn start_realm_lease_in(
                     break;
                 }
                 _ = interval.tick() => {
-                    heartbeat_lease_record(&heartbeat_path, &mut record).await;
+                    heartbeat_lease_record(
+                        &heartbeat_path,
+                        &mut record,
+                        &heartbeat_end,
+                        at.clone(),
+                    )
+                    .await;
                 }
             }
         }
-        let _ = tokio::fs::remove_file(&heartbeat_path).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            with_realm_mutation(heartbeat_path.parent().expect("lease directory"), || {
+                heartbeat_end.remove_owned(&heartbeat_path)
+            })
+        })
+        .await;
     });
 
-    Ok(RealmLeaseGuard {
-        instance_id: resolved_instance,
+    RealmLeaseGuard {
+        instance_id,
         lease_path,
         stop_tx: Some(stop_tx),
         join: Some(join),
-    })
+        end,
+        end_wait: LEASE_END_PUBLISH_WAIT,
+    }
 }
 
 #[deprecated(
@@ -664,6 +1062,12 @@ pub async fn inspect_realm_leases(
     cleanup_stale: bool,
 ) -> Result<RealmLeaseStatus, StoreError> {
     inspect_realm_leases_in(&default_realms_root(), realm_id, cleanup_stale).await
+}
+
+enum LeaseObservation {
+    Active(RealmLeaseRecord),
+    Stale(RealmLeaseRecord),
+    Unparseable(PathBuf),
 }
 
 pub async fn inspect_realm_leases_in(
@@ -690,27 +1094,38 @@ pub async fn inspect_realm_leases_in(
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => match serde_json::from_slice::<RealmLeaseRecord>(&bytes) {
-                Ok(record) => {
-                    if now.saturating_sub(record.heartbeat_at) <= REALM_LEASE_STALE_TTL_SECS {
-                        status.active.push(record);
-                    } else {
-                        status.stale.push(record);
+        let dir = lease_dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            with_realm_mutation(&dir, || {
+                let bytes = std::fs::read(&path)?;
+                let Ok(record) = serde_json::from_slice::<RealmLeaseRecord>(&bytes) else {
+                    // An empty record can be a live failed writer.
+                    return Ok(LeaseObservation::Unparseable(path));
+                };
+                if now.saturating_sub(record.heartbeat_at) <= REALM_LEASE_STALE_TTL_SECS {
+                    return Ok(LeaseObservation::Active(record));
+                }
+                // Check and reap under the same lock as creation, renewal
+                // and cleanup. A live, delayed writer takes precedence over age.
+                let file = std::fs::File::open(&path)?;
+                match file.try_lock() {
+                    Ok(()) => {
+                        drop(file);
                         if cleanup_stale {
-                            let _ = tokio::fs::remove_file(&path).await;
+                            std::fs::remove_file(&path)?;
                         }
+                        Ok(LeaseObservation::Stale(record))
                     }
+                    Err(std::fs::TryLockError::WouldBlock) => Ok(LeaseObservation::Active(record)),
+                    Err(std::fs::TryLockError::Error(error)) => Err(error),
                 }
-                // A lease that fails serde parse is malformed/unknown-state, not
-                // proof of absence. It may be a still-live instance's heartbeat
-                // caught mid-write. Record it as unparseable and NEVER delete it,
-                // even under cleanup_stale -- a corrupt lease must block
-                // destructive prune, not silently vanish.
-                Err(_) => {
-                    status.unparseable.push(path.clone());
-                }
-            },
+            })
+        })
+        .await?;
+        match result {
+            Ok(LeaseObservation::Active(r)) => status.active.push(r),
+            Ok(LeaseObservation::Stale(r)) => status.stale.push(r),
+            Ok(LeaseObservation::Unparseable(p)) => status.unparseable.push(p),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(StoreError::Io(err)),
         }
@@ -950,6 +1365,8 @@ pub enum RealmFirstStartError {
 /// write), so a crashed first start ages out deterministically.
 #[derive(Debug, Serialize, Deserialize)]
 struct FirstStartMarker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<Uuid>,
     realm_id: String,
     pid: u32,
     created_at_unix: u64,
@@ -962,53 +1379,25 @@ fn first_start_marker_path(candidate_root: &Path, realm_id: &str) -> PathBuf {
     ))
 }
 
-async fn create_first_start_marker(path: &Path, realm_id: &str) -> Result<(), std::io::Error> {
+async fn create_first_start_marker(path: &Path, realm_id: &str) -> std::io::Result<OwnedMarker> {
     let payload = serde_json::to_vec(&FirstStartMarker {
+        generation: Some(Uuid::now_v7()),
         realm_id: realm_id.to_string(),
         pid: std::process::id(),
         created_at_unix: now_unix_secs(),
     })
     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await?;
-    // A marker whose write failed is removed again: left behind, it would
-    // reserve the first start for nobody until it went stale.
-    write_created_file(file, path, &payload).await
+    OwnedMarker::create(path, payload).await
 }
 
-/// Age-based takeover check so a crashed first start cannot brick the
-/// realm: payload timestamp first, mtime as the fallback for a torn write.
-async fn first_start_marker_is_stale(path: &Path, windows: bool) -> Result<bool, StoreError> {
-    // A read or a probe refused because somebody else has the marker (see
-    // `classify_lock_file_error`) found no stale marker.
-    let held =
-        |err: &std::io::Error| classify_lock_file_error(err.kind(), windows) == LockFileError::Held;
-    match tokio::fs::read(path).await {
-        Ok(bytes) => {
-            if let Ok(marker) = serde_json::from_slice::<FirstStartMarker>(&bytes) {
-                let age = now_unix_secs().saturating_sub(marker.created_at_unix);
-                return Ok(age > MANIFEST_LOCK_STALE_AFTER.as_secs());
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) if held(&err) => return Ok(false),
-        Err(err) => return Err(StoreError::Io(err)),
+/// Age-based takeover uses the payload timestamp first and mtime for a torn write.
+fn first_start_marker_is_stale(path: &Path) -> std::io::Result<bool> {
+    let bytes = std::fs::read(path)?;
+    if let Ok(marker) = serde_json::from_slice::<FirstStartMarker>(&bytes) {
+        let age = now_unix_secs().saturating_sub(marker.created_at_unix);
+        return Ok(age > MANIFEST_LOCK_STALE_AFTER.as_secs());
     }
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) => {
-            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let age = SystemTime::now()
-                .duration_since(modified)
-                .unwrap_or_default();
-            Ok(age > MANIFEST_LOCK_STALE_AFTER)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) if held(&err) => Ok(false),
-        Err(err) => Err(StoreError::Io(err)),
-    }
+    stale_marker_mtime(path)
 }
 
 /// Cross-candidate first-start reservation: `create_new` markers in every
@@ -1016,7 +1405,7 @@ async fn first_start_marker_is_stale(path: &Path, windows: bool) -> Result<bool,
 /// roots, so two surfaces with different default roots cannot each
 /// manufacture a manifest for the same realm.
 struct FirstStartReservation {
-    markers: Vec<PathBuf>,
+    markers: Vec<OwnedMarker>,
 }
 
 impl FirstStartReservation {
@@ -1045,7 +1434,7 @@ impl FirstStartReservation {
     ) -> Result<Option<Self>, StoreError>
     where
         F: FnMut(PathBuf) -> Fut,
-        Fut: Future<Output = std::io::Result<()>>,
+        Fut: Future<Output = std::io::Result<OwnedMarker>>,
     {
         let mut acquired = Self {
             markers: Vec::new(),
@@ -1060,17 +1449,21 @@ impl FirstStartReservation {
             let mut takeover_attempted = false;
             loop {
                 match create(marker_path.clone()).await {
-                    Ok(()) => {
-                        acquired.markers.push(marker_path);
+                    Ok(marker) => {
+                        acquired.markers.push(marker);
                         break;
                     }
                     Err(err) => match classify_lock_file_error(err.kind(), windows) {
                         LockFileError::Held => {
                             if !takeover_attempted
-                                && first_start_marker_is_stale(&marker_path, windows).await?
+                                && OwnedMarker::remove_stale(
+                                    &marker_path,
+                                    windows,
+                                    first_start_marker_is_stale,
+                                )
+                                .await?
                             {
                                 takeover_attempted = true;
-                                let _ = tokio::fs::remove_file(&marker_path).await;
                                 continue;
                             }
                             acquired.release().await;
@@ -1088,23 +1481,10 @@ impl FirstStartReservation {
     }
 
     async fn release(&mut self) {
-        for path in self.markers.drain(..) {
-            let _ = tokio::fs::remove_file(path).await;
-        }
-    }
-}
-
-impl Drop for FirstStartReservation {
-    fn drop(&mut self) {
-        // The net for the early returns (an error or a cancellation while
-        // markers are held); the normal paths release explicitly and leave
-        // nothing here. The markers are removed synchronously, like the
-        // manifest lock's file: a removal handed to a spawned task is lost
-        // when the runtime is dropped before it polls the task. Markers
-        // left by a hard kill age out via staleness.
-        for path in std::mem::take(&mut self.markers) {
-            let _ = std::fs::remove_file(path);
-        }
+        // Explicit release runs off the async worker. On error or
+        // cancellation the reservation itself drops its remaining guards.
+        let markers = std::mem::take(&mut self.markers);
+        let _ = tokio::task::spawn_blocking(move || drop(markers)).await;
     }
 }
 
@@ -1785,6 +2165,61 @@ pub use meerkat_core::{derive_workspace_realm_id, fnv1a64_hex, generate_realm_id
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn manifest_drop_preserves_successor_after_stale_takeover() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".realm_manifest.lock");
+        let old = ManifestLockGuard::acquire(&path, "team").await.unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let new = ManifestLockGuard::acquire(&path, "team").await.unwrap();
+        let expected = std::fs::read(&path).unwrap();
+        drop(old);
+        assert_eq!(std::fs::read(&path).expect("successor lock"), expected);
+        drop(new);
+        assert!(!path.exists());
+    }
+
+    async fn check_first_start_takeover(explicit: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let candidates = [root.path().to_path_buf()];
+        let path = first_start_marker_path(root.path(), "team");
+        let mut old = FirstStartReservation::try_acquire(&candidates, "team")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut marker: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        marker["created_at_unix"] = serde_json::json!(1);
+        std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        let new = FirstStartReservation::try_acquire(&candidates, "team")
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = std::fs::read(&path).unwrap();
+        if explicit {
+            old.release().await;
+        }
+        drop(old);
+        assert_eq!(std::fs::read(&path).expect("successor marker"), expected);
+        drop(new);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn first_start_drop_preserves_successor_after_stale_takeover() {
+        check_first_start_takeover(false).await;
+    }
+
+    #[tokio::test]
+    async fn first_start_release_preserves_successor_after_stale_takeover() {
+        check_first_start_takeover(true).await;
+    }
+
     #[test]
     fn manifest_v1_shape_is_preserved_on_write() {
         let manifest = RealmManifest {
@@ -1987,14 +2422,6 @@ mod tests {
             std::io::Error::from(ErrorKind::PermissionDenied)
         }
 
-        async fn create_lock_file(path: &Path) -> std::io::Result<tokio::fs::File> {
-            tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .await
-        }
-
         // Paused clock in the three rows below: the waits between two takes
         // elapse virtually.
 
@@ -2012,7 +2439,7 @@ mod tests {
                     if refuse {
                         Err(refused())
                     } else {
-                        create_lock_file(lock_path).await
+                        ManifestLockGuard::create(lock_path).await
                     }
                 }
             })
@@ -2889,6 +3316,635 @@ mod tests {
         }
     }
 
+    /// A lease guard's end against a heartbeat of the same lease that is
+    /// under way.
+    ///
+    /// A heartbeat writes a temporary file and then publishes it in one
+    /// blocking step: the rename onto the record or, after a refused write,
+    /// the mark that empties the record. A guard that ends removes the
+    /// record. The rows hold a heartbeat between its temporary file and its
+    /// publish step (with the step every heartbeat runs there, see
+    /// `heartbeat_lease_record`), end the guard, and then let the heartbeat
+    /// go on. The order is injected: no row waits for a race.
+    ///
+    /// RED before, for the rows that say so: the publish step asked nothing
+    /// about the guard. A runtime that is dropped waits for a blocking step
+    /// that has started and never polls the heartbeat task again, so the
+    /// task's own removal at its end did not run: a rename that landed
+    /// after the guard's removal left the record back, and a mark left an
+    /// empty record that nothing removes.
+    mod lease_heartbeat_at_a_guards_end {
+        use super::manifest_lock::runtime;
+        use super::*;
+
+        const REALM: &str = "lab";
+
+        /// The row's side of a heartbeat that is held at one of its points.
+        struct HeldHeartbeat {
+            reached: tokio::sync::mpsc::UnboundedReceiver<()>,
+            release: std::sync::mpsc::Sender<()>,
+        }
+
+        impl HeldHeartbeat {
+            /// Wait until a heartbeat is past the write of its temporary
+            /// file and held at the point.
+            async fn reached(&mut self) {
+                self.reached
+                    .recv()
+                    .await
+                    .expect("a heartbeat reached the point it is held at");
+            }
+
+            /// Let the held heartbeat go on.
+            fn release(self) {
+                let _ = self.release.send(());
+            }
+        }
+
+        /// The step to pass as a lease's `at`, and the row's side of it.
+        /// The step holds a heartbeat at `point` until the row releases it;
+        /// a row that fails first drops its side, which releases it too, so
+        /// no blocking step is left waiting.
+        fn held_heartbeat_at(
+            point: LeaseHeartbeatPoint,
+        ) -> (
+            impl Fn(LeaseHeartbeatPoint) + Clone + Send + 'static,
+            HeldHeartbeat,
+        ) {
+            let (reached_tx, reached) = tokio::sync::mpsc::unbounded_channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let released = Arc::new(std::sync::Mutex::new(released));
+            let step = move |at: LeaseHeartbeatPoint| {
+                if at != point {
+                    return;
+                }
+                let _ = reached_tx.send(());
+                if let Ok(released) = released.lock() {
+                    let _ = released.recv();
+                }
+            };
+            (step, HeldHeartbeat { reached, release })
+        }
+
+        /// [`held_heartbeat_at`] the point between the temporary file and
+        /// the publish step.
+        fn held_heartbeat() -> (
+            impl Fn(LeaseHeartbeatPoint) + Clone + Send + 'static,
+            HeldHeartbeat,
+        ) {
+            held_heartbeat_at(LeaseHeartbeatPoint::BeforePublish)
+        }
+
+        fn lease_path(realms_root: &Path) -> PathBuf {
+            realm_lease_dir(&realm_paths_in(realms_root, REALM)).join("server.json")
+        }
+
+        fn record() -> RealmLeaseRecord {
+            let now = now_unix_secs();
+            RealmLeaseRecord {
+                realm_id: REALM.to_string(),
+                instance_id: "server".to_string(),
+                surface: "rest".to_string(),
+                pid: std::process::id(),
+                started_at: now,
+                heartbeat_at: now,
+            }
+        }
+
+        /// A held lease as `start_realm_lease_in` makes one (its first
+        /// record written, its heartbeat task started), with `at` as the
+        /// step of its heartbeats.
+        async fn lease(
+            realms_root: &Path,
+            at: impl Fn(LeaseHeartbeatPoint) + Clone + Send + 'static,
+        ) -> RealmLeaseGuard {
+            let path = lease_path(realms_root);
+            let record = record();
+            let owner = write_lease_record(&path, &record)
+                .await
+                .expect("the first lease record");
+            hold_realm_lease("server".to_string(), path, owner, record, at)
+        }
+
+        #[test]
+        fn lease_publish_preserves_successor_after_stale_takeover() {
+            let temp = tempfile::tempdir().unwrap();
+            let server = runtime();
+            let old = server.block_on(async { lease(temp.path(), |_| {}).await });
+            let path = old.lease_path();
+            let mut other = record();
+            other.surface = "other".to_string();
+            let tmp = write_lease_temporary(path, &other).unwrap();
+            let new = server.block_on(async { lease(temp.path(), |_| {}).await });
+            let expected = std::fs::read(path).unwrap();
+            publish_lease_heartbeat(Some(&tmp), path, &old.end, || {});
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                expected,
+                "old rename replaced successor"
+            );
+            assert!(!tmp.exists());
+            publish_lease_heartbeat(None, path, &old.end, || {});
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                expected,
+                "old mark emptied successor"
+            );
+            drop(old);
+            drop(new);
+        }
+
+        #[test]
+        fn paused_live_holder_survives_stale_sweep_then_renews() {
+            let temp = tempfile::tempdir().unwrap();
+            let server = runtime();
+            let path = lease_path(temp.path());
+            let mut old = record();
+            old.heartbeat_at = 1;
+            let file = server.block_on(write_lease_record(&path, &old)).unwrap();
+            let held = LeaseEnd::holding(file);
+            let status = server
+                .block_on(inspect_realm_leases_in(temp.path(), REALM, true))
+                .unwrap();
+            assert!(status.blocks_destructive_prune());
+            assert!(path.exists());
+            let tmp = write_lease_temporary(&path, &record()).unwrap();
+            publish_lease_heartbeat(Some(&tmp), &path, &held, || {});
+            let current: RealmLeaseRecord =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_ne!(current.heartbeat_at, 1);
+        }
+
+        #[test]
+        fn mutation_contention_returns_before_guard_budget() {
+            let temp = tempfile::tempdir().unwrap();
+            let held = realm_mutation_lock(temp.path()).unwrap();
+            held.lock().unwrap();
+            let dir = temp.path().to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                tx.send(with_realm_mutation(&dir, || Ok(()))).unwrap();
+            });
+            let result = rx.recv_timeout(LEASE_END_PUBLISH_WAIT);
+            drop(held);
+            worker.join().unwrap();
+            assert_eq!(
+                result.unwrap().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            with_realm_mutation(temp.path(), || Ok(())).unwrap();
+        }
+
+        fn after_wait_expired(refused: bool) {
+            let temp = tempfile::tempdir().unwrap();
+            let server = runtime();
+            let path = lease_path(temp.path());
+            let guard = server.block_on(async { lease(temp.path(), |_| {}).await });
+            let end = Arc::clone(&guard.end);
+            let prepared = if refused {
+                None
+            } else {
+                Some(write_lease_temporary(&path, &record()).unwrap())
+            };
+            // The blocking publisher has been admitted. Drop the owner before
+            // the actual rename or failed-write mark, without polling the task.
+            publish_lease_heartbeat(prepared.as_deref(), &path, &end, || drop(guard));
+            assert!(!path.exists(), "a late publisher recreated the ended lease");
+            assert!(lease_files(temp.path()).is_empty());
+        }
+
+        #[test]
+        fn late_lease_publish_after_guard_timeout() {
+            after_wait_expired(false);
+        }
+
+        #[test]
+        fn late_lease_mark_after_guard_timeout() {
+            after_wait_expired(true);
+        }
+
+        #[test]
+        fn lease_drop_preserves_successor_after_stale_takeover() {
+            let temp = tempfile::tempdir().unwrap();
+            let server = runtime();
+            server.block_on(async {
+                let old = lease(temp.path(), |_| {}).await;
+                let new = lease(temp.path(), |_| {}).await;
+                let expected = std::fs::read(new.lease_path()).unwrap();
+                drop(old);
+                assert_eq!(
+                    std::fs::read(new.lease_path()).expect("successor lease"),
+                    expected
+                );
+                drop(new);
+                assert!(!lease_path(temp.path()).exists());
+            });
+        }
+
+        #[test]
+        fn lease_shutdown_preserves_successor_after_stale_takeover() {
+            let temp = tempfile::tempdir().unwrap();
+            let server = runtime();
+            server.block_on(async {
+                let old = lease(temp.path(), |_| {}).await;
+                let new = lease(temp.path(), |_| {}).await;
+                old.shutdown().await;
+                assert!(new.lease_path().exists(), "successor must survive old task");
+                new.shutdown().await;
+                assert!(!lease_path(temp.path()).exists());
+            });
+        }
+
+        /// The names of the files in the realm's lease directory, sorted:
+        /// lease records and temporary files alike.
+        fn lease_files(realms_root: &Path) -> Vec<String> {
+            let lease_dir = realm_lease_dir(&realm_paths_in(realms_root, REALM));
+            let mut names: Vec<String> = std::fs::read_dir(lease_dir)
+                .expect("the lease directory")
+                .map(|entry| {
+                    entry
+                        .expect("a directory entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .filter(|name| cfg!(unix) || name != ".realm-mutations")
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// What a server does at an ordinary end, with a heartbeat under
+        /// way: its state, and the lease guard in it, drops inside the
+        /// runtime, and the runtime is dropped next.
+        ///
+        /// RED before: the lease directory held `server.json` again, a full
+        /// record with a fresh heartbeat, live for thirty seconds.
+        #[test]
+        fn a_heartbeat_write_under_way_at_its_guards_drop_puts_no_record_back() {
+            let temp = tempfile::tempdir().unwrap();
+            let realms_root = temp.path().join("realms");
+            let server = runtime();
+            let held = server.block_on(async {
+                let (before_publish, mut held) = held_heartbeat();
+                let guard = lease(&realms_root, before_publish).await;
+                held.reached().await;
+                drop(guard);
+                assert!(
+                    !lease_path(&realms_root).exists(),
+                    "the dropped guard removed its lease record"
+                );
+                held
+            });
+            // The heartbeat goes on to its publish step, and the server's
+            // runtime ends, which waits for that step.
+            held.release();
+            drop(server);
+            assert_eq!(
+                lease_files(&realms_root),
+                Vec::<String>::new(),
+                "no lease record and no temporary file is left"
+            );
+        }
+
+        /// The same for a guard that is dropped outside any runtime, which
+        /// aborts the heartbeat task: a publish step that has started is
+        /// not a thing an abort stops.
+        ///
+        /// RED before: the lease directory held `server.json` again.
+        #[test]
+        fn a_heartbeat_write_under_way_at_a_drop_outside_a_runtime_puts_no_record_back() {
+            let temp = tempfile::tempdir().unwrap();
+            let realms_root = temp.path().join("realms");
+            let server = runtime();
+            let (guard, held) = server.block_on(async {
+                let (before_publish, mut held) = held_heartbeat();
+                let guard = lease(&realms_root, before_publish).await;
+                held.reached().await;
+                (guard, held)
+            });
+            drop(guard);
+            assert!(
+                !lease_path(&realms_root).exists(),
+                "the dropped guard removed its lease record"
+            );
+            held.release();
+            drop(server);
+            assert_eq!(
+                lease_files(&realms_root),
+                Vec::<String>::new(),
+                "no lease record and no temporary file is left"
+            );
+        }
+
+        /// The heartbeat whose write the operating system refuses publishes
+        /// the mark: its record, emptied in place, which a reader counts as
+        /// a lease that may be live and never cleans up.
+        ///
+        /// RED before: the mark, landing after the guard's removal, created
+        /// `server.json` empty, and delete and prune then refuse the realm
+        /// with no time limit.
+        #[cfg(unix)]
+        #[test]
+        fn a_refused_heartbeat_write_under_way_at_its_guards_drop_leaves_no_empty_record() {
+            use crate::refused_writes_test_support::with_writes_refused;
+
+            with_writes_refused(
+                module_path!(),
+                "a_refused_heartbeat_write_under_way_at_its_guards_drop_leaves_no_empty_record",
+                |root| {
+                    runtime()
+                        .block_on(write_lease_record(&lease_path(root), &record()))
+                        .expect("the holder's first lease record");
+                },
+                |root| {
+                    let server = runtime();
+                    let held = server.block_on(async {
+                        let (before_publish, mut held) = held_heartbeat();
+                        let guard = hold_realm_lease(
+                            "server".to_string(),
+                            lease_path(root),
+                            same_file::Handle::from_path(lease_path(root)).unwrap(),
+                            record(),
+                            before_publish,
+                        );
+                        held.reached().await;
+                        assert_eq!(
+                            lease_files(root),
+                            ["server.json"],
+                            "the refused heartbeat write left no temporary file"
+                        );
+                        drop(guard);
+                        assert!(
+                            !lease_path(root).exists(),
+                            "the dropped guard removed its lease record"
+                        );
+                        held
+                    });
+                    held.release();
+                    drop(server);
+                    assert_eq!(
+                        lease_files(root),
+                        Vec::<String>::new(),
+                        "no emptied lease record is left"
+                    );
+                },
+                |root, ()| {
+                    assert_eq!(lease_files(root), Vec::<String>::new());
+                },
+            );
+        }
+
+        /// Control, green before and after: a guard's drop returns while a
+        /// heartbeat of its lease is stuck before its publish step, and has
+        /// removed the record. The drop runs on a thread of its own so that
+        /// a drop that waited would fail this row instead of hanging it.
+        #[test]
+        fn a_lease_guards_drop_does_not_wait_for_a_heartbeat_that_is_stuck() {
+            let temp = tempfile::tempdir().unwrap();
+            let realms_root = temp.path().join("realms");
+            let server = runtime();
+            let (guard, held) = server.block_on(async {
+                let (before_publish, mut held) = held_heartbeat();
+                let guard = lease(&realms_root, before_publish).await;
+                held.reached().await;
+                (guard, held)
+            });
+
+            let in_runtime = server.handle().clone();
+            let (dropped_tx, dropped) = std::sync::mpsc::channel();
+            let dropping = std::thread::spawn(move || {
+                let _in_runtime = in_runtime.enter();
+                drop(guard);
+                let _ = dropped_tx.send(());
+            });
+            assert!(
+                dropped.recv_timeout(Duration::from_mins(1)).is_ok(),
+                "the guard's drop returned while the heartbeat was still stuck"
+            );
+            dropping.join().expect("the dropping thread");
+            assert!(
+                !lease_path(&realms_root).exists(),
+                "the dropped guard removed its lease record"
+            );
+
+            held.release();
+            drop(server);
+        }
+
+        /// `shutdown()` waits for the heartbeat task, which removes the
+        /// record at its end. A caller that stops waiting (its future is
+        /// dropped) has still ended the lease.
+        ///
+        /// RED before: the shutdown had taken the task's handle out of the
+        /// guard before it waited, the guard's drop then found nothing to
+        /// do, and the record stayed until the task was polled again.
+        #[test]
+        fn a_shutdown_that_its_caller_stops_waiting_for_has_removed_the_lease_record() {
+            let temp = tempfile::tempdir().unwrap();
+            let realms_root = temp.path().join("realms");
+            let server = runtime();
+            let held = server.block_on(async {
+                let (before_publish, mut held) = held_heartbeat();
+                let guard = lease(&realms_root, before_publish).await;
+                held.reached().await;
+
+                // The heartbeat task cannot end while its heartbeat is
+                // held, so the shutdown waits for it.
+                let mut shutdown = Box::pin(guard.shutdown());
+                let waiting = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(shutdown.as_mut().poll(cx).is_pending())
+                })
+                .await;
+                assert!(waiting, "the shutdown waits for the heartbeat task");
+                drop(shutdown);
+                assert!(
+                    !lease_path(&realms_root).exists(),
+                    "the shutdown that was given up has removed the lease record"
+                );
+                held
+            });
+            held.release();
+            drop(server);
+            assert_eq!(
+                lease_files(&realms_root),
+                Vec::<String>::new(),
+                "no lease record and no temporary file is left"
+            );
+        }
+
+        /// The order itself: once a guard has ended, no publish step
+        /// starts.
+        #[test]
+        fn no_publish_step_starts_after_a_guards_end() {
+            let end = LeaseEnd::default();
+            assert!(
+                end.publish().is_some(),
+                "a publish step runs while the guard holds the lease"
+            );
+            assert!(end.end(Duration::ZERO), "no publish step is running");
+            assert!(
+                end.publish().is_none(),
+                "no publish step starts after the end"
+            );
+        }
+
+        /// A publish step that is running when the guard ends is waited
+        /// for, so the guard's removal comes after it.
+        #[test]
+        fn a_guards_end_waits_for_a_publish_step_that_is_running() {
+            let end = Arc::new(LeaseEnd::default());
+            let publishing = end.publish().expect("a publish step");
+
+            let (ended_tx, ended) = std::sync::mpsc::channel();
+            let ending = std::thread::spawn({
+                let end = Arc::clone(&end);
+                move || {
+                    let _ = ended_tx.send(end.end(Duration::from_mins(1)));
+                }
+            });
+            assert!(
+                ended.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the end does not return while the publish step runs"
+            );
+            drop(publishing);
+            assert_eq!(
+                ended.recv_timeout(Duration::from_mins(1)),
+                Ok(true),
+                "the end returned once the publish step had finished"
+            );
+            ending.join().expect("the ending thread");
+            assert!(end.publish().is_none());
+        }
+
+        /// The wait has a bound, and the end says that a step was still
+        /// running at it.
+        #[test]
+        fn a_guards_end_stops_waiting_for_a_publish_step_at_its_bound() {
+            let end = LeaseEnd::default();
+            let _publishing = end.publish().expect("a publish step");
+            let bound = Duration::from_millis(50);
+            let started = std::time::Instant::now();
+            assert!(
+                !end.end(bound),
+                "the end reports the publish step that is still running"
+            );
+            assert!(started.elapsed() >= bound, "the end waited for its bound");
+            assert!(
+                end.publish().is_none(),
+                "no publish step starts after the end"
+            );
+        }
+
+        /// A guard whose heartbeat is stuck inside its publish step (a
+        /// filesystem that stalls) does not hang in its drop: it waits for
+        /// the bound, removes the record and returns. The drop runs on a
+        /// thread of its own so that a drop that hung would fail this row.
+        #[test]
+        fn a_lease_guards_drop_returns_at_its_bound_when_a_publish_step_is_stuck() {
+            let temp = tempfile::tempdir().unwrap();
+            let realms_root = temp.path().join("realms");
+            let server = runtime();
+            let guard = server.block_on(lease(&realms_root, |_| {}));
+            let end = Arc::clone(&guard.end);
+            let stuck = end.publish().expect("a publish step");
+
+            let (dropped_tx, dropped) = std::sync::mpsc::channel();
+            let started = std::time::Instant::now();
+            let dropping = std::thread::spawn(move || {
+                drop(guard);
+                let _ = dropped_tx.send(());
+            });
+            assert!(
+                dropped.recv_timeout(Duration::from_mins(1)).is_ok(),
+                "the guard's drop returned while the publish step was still stuck"
+            );
+            assert!(
+                started.elapsed() >= LEASE_END_PUBLISH_WAIT,
+                "the drop waited for its bound first"
+            );
+            dropping.join().expect("the dropping thread");
+            assert!(
+                !lease_path(&realms_root).exists(),
+                "the dropped guard removed its lease record"
+            );
+            drop(stuck);
+        }
+
+        /// The order through the real guard, with a heartbeat held inside
+        /// its publish step: the step has started, so the guard's order
+        /// counts it as running, and it has not renamed yet. The guard's
+        /// drop waits for it and removes the record only after it, so the
+        /// record that the rename then puts in place is removed too.
+        ///
+        /// Nothing here is a delay. The row waits for an event, the drop
+        /// having begun its end (a flag of the order), and takes the
+        /// guard's bound out of the way.
+        ///
+        /// It fails on both one-line ways to break the order: a publish
+        /// step that gives its marker back before it renames (the first
+        /// assertion), and an end that removes the record before it waits
+        /// (the record is gone while the step still runs, and is back at
+        /// the end).
+        #[test]
+        fn a_lease_guards_drop_waits_for_a_publish_step_under_way_and_removes_the_record_after_it()
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let realms_root = temp.path().join("realms");
+            let server = runtime();
+            let (mut guard, held) = server.block_on(async {
+                let (at, mut held) = held_heartbeat_at(LeaseHeartbeatPoint::Publishing);
+                let guard = lease(&realms_root, at).await;
+                held.reached().await;
+                (guard, held)
+            });
+            let end = Arc::clone(&guard.end);
+            assert!(
+                end.state().publishing,
+                "a publish step that has not renamed yet counts as running"
+            );
+
+            // The row holds the publish step open for as long as it likes.
+            guard.end_wait = Duration::from_hours(1);
+            let in_runtime = server.handle().clone();
+            let (dropped_tx, dropped) = std::sync::mpsc::channel();
+            let dropping = std::thread::spawn(move || {
+                let _in_runtime = in_runtime.enter();
+                drop(guard);
+                let _ = dropped_tx.send(());
+            });
+            let deadline = std::time::Instant::now() + Duration::from_mins(1);
+            while !end.state().ended {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the guard's drop began its end"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                lease_path(&realms_root).exists(),
+                "the record is not removed while the publish step runs"
+            );
+            assert!(
+                dropped.try_recv().is_err(),
+                "the drop does not return while the publish step runs"
+            );
+
+            held.release();
+            assert!(
+                dropped.recv_timeout(Duration::from_mins(1)).is_ok(),
+                "the drop returned once the publish step had finished"
+            );
+            dropping.join().expect("the dropping thread");
+            drop(server);
+            assert_eq!(
+                lease_files(&realms_root),
+                Vec::<String>::new(),
+                "the record that the publish step put in place is removed after it"
+            );
+        }
+    }
+
     mod first_start_reservation {
         use super::manifest_lock::{paused_runtime, runtime};
         use super::*;
@@ -2907,6 +3963,7 @@ mod tests {
             };
             entries
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| cfg!(unix) || name != ".realm-mutations")
                 .collect()
         }
 
@@ -3140,6 +4197,7 @@ mod tests {
             tokio::fs::create_dir_all(&root_b).await.unwrap();
             // A crashed first start left a marker older than the stale TTL.
             let stale = FirstStartMarker {
+                generation: None,
                 realm_id: "team".to_string(),
                 pid: 0,
                 created_at_unix: now_unix_secs()
@@ -3181,6 +4239,7 @@ mod tests {
             // A live (fresh) reservation held by someone who never
             // materializes: the loser must fail typed, not guess a root.
             let fresh = FirstStartMarker {
+                generation: None,
                 realm_id: "team".to_string(),
                 pid: 0,
                 created_at_unix: now_unix_secs(),
@@ -3988,7 +5047,14 @@ mod tests {
                 },
                 |root| {
                     let mut record = lease(100);
-                    runtime().block_on(heartbeat_lease_record(&lease_path(root), &mut record));
+                    runtime().block_on(heartbeat_lease_record(
+                        &lease_path(root),
+                        &mut record,
+                        &Arc::new(LeaseEnd::holding(
+                            same_file::Handle::from_path(lease_path(root)).unwrap(),
+                        )),
+                        |_| {},
+                    ));
                     assert_eq!(
                         files_under(&realm_lease_dir(&realm_paths_in(root, REALM))),
                         ["instance.json"],
@@ -4016,7 +5082,14 @@ mod tests {
 
                     // The next heartbeat that succeeds restores the record.
                     let mut record = lease(100);
-                    runtime.block_on(heartbeat_lease_record(&lease_path(root), &mut record));
+                    runtime.block_on(heartbeat_lease_record(
+                        &lease_path(root),
+                        &mut record,
+                        &Arc::new(LeaseEnd::holding(
+                            same_file::Handle::from_path(lease_path(root)).unwrap(),
+                        )),
+                        |_| {},
+                    ));
                     let status = runtime
                         .block_on(inspect_realm_leases_in(root, REALM, false))
                         .expect("the lease status");

@@ -25,6 +25,8 @@ import { describe, it } from "node:test";
 import { MeerkatClient } from "../dist/client.js";
 import { CONTRACT_VERSION } from "../dist/generated/types.js";
 
+delete process.env.MEERKAT_BIN_PATH;
+
 const CLIENT_URL = new URL("../dist/client.js", import.meta.url).href;
 
 /**
@@ -56,7 +58,8 @@ const poll = setInterval(() => {
  * the exit then waits until that descendant runs, and after 2 s, inside the
  * 3 s the exit probe allows the exit, says on stderr that it never did.
  * `corruptOnRequest` answers that first request with a line that is not
- * JSON and keeps running.
+ * JSON and keeps running. `refuseMethod` rejects the named request and
+ * keeps reading stdin so that only the client can end the connection.
  */
 function writeFixture(
   root,
@@ -67,6 +70,7 @@ function writeFixture(
     exitOnRequest = false,
     lateStderr = false,
     corruptOnRequest = false,
+    refuseMethod = null,
   },
 ) {
   const bin = path.join(root, "rkat-rpc.cjs");
@@ -76,6 +80,11 @@ function writeFixture(
 const rl = require("node:readline").createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
+  if (msg.method === ${JSON.stringify(refuseMethod)}) {
+    const error = { code: -32603, message: msg.method + " refused", data: { pid: process.pid } };
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error }) + "\\n");
+    return;
+  }
   ${exitOnRequest ? `if (msg.method !== "initialize" && msg.method !== "capabilities/get") {
     process.stderr.write("fixture: first stderr line\\nfixture: last stderr line\\n", ${exitNow});
     return;
@@ -251,11 +260,8 @@ process.stdout.write(JSON.stringify(report) + "\\n");
 function runScript(root, name, source) {
   const script = path.join(root, name);
   writeFileSync(script, source);
-  const env = { ...process.env };
-  delete env.MEERKAT_BIN_PATH;
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [script], {
-      env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
@@ -319,6 +325,59 @@ function alive(pid) {
     throw error;
   }
 }
+
+describe("MeerkatClient.connect()", () => {
+  for (const method of ["initialize", "capabilities/get", "tools/register"]) {
+    it(`reaps the child when ${method} is refused and allows a retry`, { timeout: 15_000 }, async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "meerkat-ts-connect-"));
+      const client = new MeerkatClient(writeFixture(root, { refuseMethod: method }));
+      client.registerTool("test", "test", { type: "object" }, async () => "ok");
+      try {
+        await assert.rejects(client.connect(), (error) => {
+          assert.equal(error.code, "-32603");
+          assert.equal(error.message, `${method} refused`);
+          assert.equal(alive(error.details.pid), false, "the refused child must have exited");
+          return true;
+        });
+        assert.equal(client.process, null);
+        assert.equal(client.rl, null);
+        await assert.rejects(client.getConfig(), { code: "NOT_CONNECTED" });
+
+        writeFixture(root, {});
+        assert.equal(await client.connect(), client);
+      } finally {
+        await client.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("keeps a replacement alive when close interrupts initialize", { timeout: 15_000 }, async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "meerkat-ts-connect-"));
+    const client = new MeerkatClient(writeFixture(root, {}));
+    try {
+      // Close while initialize is pending, before its child can reply.
+      const request = client.request.bind(client);
+      const started = new Promise((resolve) => {
+        client.request = (method, params) => {
+          const response = request(method, params);
+          resolve();
+          return response;
+        };
+      });
+      const first = assert.rejects(client.connect(), { code: "CLIENT_CLOSED" });
+      await started;
+      client.request = request;
+      const closing = client.close();
+      const replacement = client.connect();
+      await Promise.all([first, closing, replacement]);
+      assert.equal(alive(client.process.pid), true);
+    } finally {
+      await client.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("MeerkatClient.close()", () => {
   it("lets the process exit as soon as the child has closed", { timeout: 20_000 }, async () => {

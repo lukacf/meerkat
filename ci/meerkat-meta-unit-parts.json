@@ -288,6 +288,7 @@
       "rpc_gateway::gateway_console_nested_mob_tests",
       "rpc_gateway::gateway_stage_guidance_tests",
       "rpc_gateway::identity_creation_launch_tests",
+      "rpc_gateway::instruction_origin::tests",
       "rpc_gateway::member_keyed_routing_config_tests",
       "rpc_gateway::native_host_cleanup_tests",
       "rpc_gateway::steward_promotion_gate_tests",

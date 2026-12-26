@@ -387,18 +387,22 @@ async def test_an_integrity_failure_never_falls_back_to_legacy_rkat(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_no_pinned_digest_keeps_the_legacy_fallback(monkeypatch):
-    monkeypatch.delenv("MEERKAT_BIN_PATH", raising=False)
-    unavailable = MeerkatError("BINARY_DIGEST_UNAVAILABLE", "no pinned digest")
+async def test_no_pinned_digest_preserves_install_advice_with_only_rkat_on_path(
+    release, monkeypatch
+):
+    monkeypatch.setattr(
+        _rkat_rpc_digests, "RKAT_RPC_DIGESTS", {"version": "", "archives": {}}
+    )
 
-    with patch("meerkat.client.shutil.which", side_effect=_which_only_legacy), patch.object(
-        MeerkatClient,
-        "_download_rkat_rpc_binary",
-        new=AsyncMock(side_effect=unavailable),
-    ):
-        path, legacy = await MeerkatClient()._resolve_rkat_binary("rkat-rpc")
+    with patch("meerkat.client.shutil.which", side_effect=_which_only_legacy):
+        with pytest.raises(MeerkatError) as excinfo:
+            await MeerkatClient()._resolve_rkat_binary("rkat-rpc")
 
-    assert (path, legacy) == ("rkat", True)
+    assert excinfo.value.code == "BINARY_DIGEST_UNAVAILABLE"
+    assert release.url in excinfo.value.message
+    assert "MEERKAT_BIN_PATH" in excinfo.value.message
+    assert "rkat_path" in excinfo.value.message
+    assert release.urls == []
 
 
 def test_binary_integrity_error_is_exported():

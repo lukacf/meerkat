@@ -490,13 +490,13 @@ describe("a Linux host the release binary cannot run on", () => {
     await assert.rejects(MeerkatClient.ensureDownloadedBinary(), { code: "BINARY_DIGEST_UNAVAILABLE" });
   });
 
-  it("still runs its own rkat", async () => {
+  it("preserves the platform error even with rkat on PATH", async () => {
     MeerkatClient.hostLibc = () => ({ family: "musl" });
     MeerkatClient.commandPath = (command) => (command === "rkat" ? "/usr/local/bin/rkat" : null);
 
-    assert.deepEqual(await MeerkatClient.resolveBinaryPath("rkat-rpc"), {
-      command: "/usr/local/bin/rkat",
-      useLegacySubcommand: true,
+    await assert.rejects(MeerkatClient.resolveBinaryPath("rkat-rpc"), {
+      code: "UNSUPPORTED_PLATFORM",
+      message: /this host has musl/,
     });
   });
 

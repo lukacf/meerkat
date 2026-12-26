@@ -578,17 +578,21 @@ async def test_a_host_that_is_not_linux_is_not_asked_for_its_libc(monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_a_refused_host_still_runs_its_own_rkat(linux_host, monkeypatch):
+async def test_a_refused_host_preserves_platform_advice_with_only_rkat_on_path(
+    linux_host, monkeypatch
+):
     monkeypatch.setattr(MeerkatClient, "_host_libc", staticmethod(lambda: ("musl", None)))
 
     def which_only_legacy(command: str):
         return "/usr/local/bin/rkat" if command == "rkat" else None
 
     with patch("meerkat.client.shutil.which", side_effect=which_only_legacy):
-        client = MeerkatClient()
-        path, legacy = await client._resolve_rkat_binary("rkat-rpc")
+        with pytest.raises(MeerkatError) as excinfo:
+            await MeerkatClient()._resolve_rkat_binary("rkat-rpc")
 
-    assert (path, legacy) == ("rkat", True)
+    assert excinfo.value.code == "UNSUPPORTED_PLATFORM"
+    assert "musl" in excinfo.value.message
+    assert f"cargo install meerkat-rpc --version {CONTRACT_VERSION}" in excinfo.value.message
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads this Linux host")

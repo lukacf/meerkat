@@ -41,26 +41,75 @@ async def test_default_path_download_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_default_path_legacy_fallback_to_rkat(monkeypatch):
+async def test_download_failure_with_only_rkat_on_path_never_starts_the_cli(monkeypatch):
     monkeypatch.delenv("MEERKAT_BIN_PATH", raising=False)
-    client = MeerkatClient()
+    failure = MeerkatError("BINARY_DOWNLOAD_FAILED", "release archive unavailable")
 
-    def which(command: str) -> str:
-        if command == "rkat-rpc":
-            return None
-        if command == "rkat":
-            return "/usr/local/bin/rkat"
-        return None
+    def which(command: str) -> str | None:
+        return "/usr/local/bin/rkat" if command == "rkat" else None
 
-    with patch("meerkat.client.shutil.which", side_effect=which), patch.object(
-        MeerkatClient,
-        "_download_rkat_rpc_binary",
-        new=AsyncMock(side_effect=MeerkatError("BINARY_DOWNLOAD_FAILED", "missing")),
+    with (
+        patch("meerkat.client.shutil.which", side_effect=which) as lookup,
+        patch.object(MeerkatClient, "_download_rkat_rpc_binary", side_effect=failure),
+        patch("meerkat.client._spawn_child", new_callable=AsyncMock) as spawn,
     ):
-        path, use_legacy = await client._resolve_rkat_binary("rkat-rpc")
+        with pytest.raises(MeerkatError) as excinfo:
+            await MeerkatClient().connect()
 
-    assert path == "rkat"
-    assert use_legacy
+    assert excinfo.value is failure
+    lookup.assert_called_once_with("rkat-rpc")
+    spawn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_standalone_rpc_on_path_precedes_download(monkeypatch):
+    monkeypatch.delenv("MEERKAT_BIN_PATH", raising=False)
+    binaries = {"rkat-rpc": "/bin/rkat-rpc", "rkat": "/bin/rkat"}
+
+    with patch("meerkat.client.shutil.which", side_effect=binaries.get), patch.object(
+        MeerkatClient, "_download_rkat_rpc_binary"
+    ) as download:
+        result = await MeerkatClient()._resolve_rkat_binary("rkat-rpc")
+
+    assert result == (binaries["rkat-rpc"], False)
+    download.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_env", [False, True], ids=["constructor", "environment"])
+@pytest.mark.parametrize(
+    ("binary", "args"), [("rkat-rpc", ()), ("rkat", ("rpc",))]
+)
+async def test_explicit_relative_binary_reaches_spawn_without_path_lookup(
+    monkeypatch, tmp_path, use_env, binary, args
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.delenv("MEERKAT_BIN_PATH", raising=False)
+    (tmp_path / binary).touch()
+    requested = f"./{binary}"
+    if use_env:
+        monkeypatch.setenv("MEERKAT_BIN_PATH", requested)
+    client = MeerkatClient() if use_env else MeerkatClient(rkat_path=requested)
+
+    with patch(
+        "meerkat.client._spawn_child", side_effect=OSError("stop before launch")
+    ) as spawn:
+        with pytest.raises(OSError, match="stop before launch"):
+            await client.connect()
+
+    assert spawn.await_args.args == (requested, *args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="creating symlinks can require privileges")
+async def test_explicit_symlink_preserves_the_selected_binary_name(monkeypatch, tmp_path):
+    monkeypatch.delenv("MEERKAT_BIN_PATH", raising=False)
+    (tmp_path / "rkat").touch()
+    rpc = tmp_path / "rkat-rpc"
+    rpc.symlink_to("rkat")
+
+    assert await MeerkatClient()._resolve_rkat_binary(str(rpc)) == (str(rpc), False)
 
 
 def test_unsupported_platform_rejected():

@@ -68,43 +68,61 @@ describe("MeerkatClient binary resolution", () => {
     }
   });
 
-  it("falls back to legacy rkat when default download fails", async () => {
+  it("preserves the download failure when only rkat is on PATH", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "meerkat-ts-legacy-"));
-    const legacy = path.join(root, "rkat");
-    writeFileSync(legacy, "#!/usr/bin/env bash\necho legacy\n");
-    chmodSync(legacy, 0o755);
-
-    const originalCommandPath = MeerkatClient.commandPath;
+    const ext = process.platform === "win32" ? ".EXE" : "";
+    const legacy = path.join(root, `rkat${ext}`);
+    writeFileSync(legacy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const originalPath = process.env.PATH;
     const originalEnsureDownloadedBinary = MeerkatClient.ensureDownloadedBinary;
     const originalMeerkatBinPath = process.env.MEERKAT_BIN_PATH;
-
-    process.env.MEERKAT_BIN_PATH = "";
-    MeerkatClient.commandPath = (command) => {
-      if (command === "rkat-rpc") {
-        return null;
-      }
-      if (command === "rkat") {
-        return legacy;
-      }
-      return null;
-    };
-    MeerkatClient.ensureDownloadedBinary = async () => {
-      throw new Error("download failed");
-    };
+    const failure = new Error("cannot write the rkat-rpc download cache");
+    MeerkatClient.ensureDownloadedBinary = async () => { throw failure; };
 
     try {
-      const resolved = await MeerkatClient.resolveBinaryPath("rkat-rpc");
-      assert.equal(resolved.command, legacy);
-      assert.equal(resolved.useLegacySubcommand, true);
-    } finally {
+      process.env.PATH = root;
       delete process.env.MEERKAT_BIN_PATH;
-      if (originalMeerkatBinPath === undefined) {
-        delete process.env.MEERKAT_BIN_PATH;
-      } else {
-        process.env.MEERKAT_BIN_PATH = originalMeerkatBinPath;
-      }
-      MeerkatClient.commandPath = originalCommandPath;
+      assert.equal(MeerkatClient.commandPath("rkat"), legacy);
+      await assert.rejects(new MeerkatClient().connect(), (error) => error === failure);
+
+      const rpc = path.join(root, `rkat-rpc${ext}`);
+      writeFileSync(rpc, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      assert.deepEqual(await MeerkatClient.resolveBinaryPath("rkat-rpc"), {
+        command: rpc,
+        useLegacySubcommand: false,
+      });
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      if (originalMeerkatBinPath !== undefined) process.env.MEERKAT_BIN_PATH = originalMeerkatBinPath;
       MeerkatClient.ensureDownloadedBinary = originalEnsureDownloadedBinary;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips non-executable files and directories on PATH", { skip: process.platform === "win32" }, async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "meerkat-ts-path-"));
+    const dirs = ["blocked", "directory", "valid"].map((name) => path.join(root, name));
+    const [blocked, directory, valid] = dirs.map((dir) => path.join(dir, "rkat-rpc"));
+    const originalPath = process.env.PATH;
+    const originalBin = process.env.MEERKAT_BIN_PATH;
+    try {
+      for (const dir of dirs) mkdirSync(dir);
+      writeFileSync(blocked, "#!/bin/sh\n", { mode: 0o644 });
+      mkdirSync(directory);
+      writeFileSync(valid, "#!/bin/sh\n", { mode: 0o755 });
+      process.env.PATH = dirs.join(path.delimiter);
+      delete process.env.MEERKAT_BIN_PATH;
+      assert.deepEqual(await MeerkatClient.resolveBinaryPath("rkat-rpc"), {
+        command: valid,
+        useLegacySubcommand: false,
+      });
+      process.env.PATH = dirs.slice(0, 2).join(path.delimiter);
+      assert.equal(MeerkatClient.commandPath("rkat-rpc"), null);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      if (originalBin !== undefined) process.env.MEERKAT_BIN_PATH = originalBin;
       rmSync(root, { recursive: true, force: true });
     }
   });

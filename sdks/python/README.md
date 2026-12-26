@@ -75,8 +75,12 @@ digests, so instead of downloading it raises `MeerkatError` with code
 `BINARY_DIGEST_UNAVAILABLE`. Install `rkat-rpc` yourself
 (`brew install lukacf/meerkat/rkat`, or the release archive for your platform)
 and put it on `PATH`, or set `MEERKAT_BIN_PATH` or `rkat_path` to a binary you
-trust. In that case, and when the download fails, an `rkat` binary on `PATH`
-is still used through its `rpc` subcommand.
+trust. If the download fails, the SDK reports the original error and stops.
+
+The SDK never selects `rkat` from `PATH` automatically. Current versions of
+`rkat` treat `rpc` as a model prompt. Only point `MEERKAT_BIN_PATH` or
+`rkat_path` at a binary named `rkat` if it is a legacy version with an
+`rpc` subcommand.
 
 ## Quick start
 

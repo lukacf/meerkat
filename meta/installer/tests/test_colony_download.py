@@ -182,7 +182,8 @@ def test_bad_file_records_or_ambiguous_manifest_are_refused(launcher, bundle, pr
 
 
 @pytest.mark.parametrize("flags", [
-    [], ["serve"], ["doctor"], ["serve", "--colony", "--port", "0"],
+    [], ["serve"], ["doctor"], ["--vers"], ["serve", "--colony", "--version"],
+    ["serve", "--colony", "--port", "0"],
     ["serve", "--colony", "--port", "65536"], ["serve", "--colony", "--web-search"],
     ["serve", "--colony", "--exa-search"], ["serve", "--colony", "--prep"],
     ["serve", "--colony", "--find-reads", "model", "--web-search", "--exa-search"],
@@ -235,6 +236,43 @@ def test_only_canonical_relative_manifest_paths_are_accepted(launcher, bundle, n
     save_manifest(root, manifest)
     with pytest.raises(ValueError, match="file name"):
         launcher.verify_bundle(root)
+
+
+@pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="The download requires Python 3.12")
+@pytest.mark.parametrize("problem", [None, "changed-file", "wrong-release", "wrong-sdk"])
+def test_download_version_checks_release_without_starting_forge(bundle, problem):
+    root, manifest = bundle
+    home = root.parent / "unused home"
+    sdk = "0.0.0" if problem == "wrong-sdk" else SELECTED_VERSION
+    # Include just the Guide version and SDK metadata. The other files are
+    # inert, so importing the application or running a native tool would fail.
+    for name, data in {
+        "launchkit/__init__.py": b"",
+        "launchkit/guide_sdk.py": (SOURCE.parents[1] / "launchkit/guide_sdk.py").read_bytes(),
+        f"python/meerkat_meta-{sdk}.dist-info/METADATA": f"Name: meerkat-meta\nVersion: {sdk}\n".encode(),
+    }.items():
+        path = root / name
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o600)
+        manifest["files"][name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    if problem == "wrong-release":
+        manifest["version"] = "0.0.0"
+    if problem == "changed-file":
+        (root / "bin/meerkat-connect").write_bytes(b"changed")
+    save_manifest(root, manifest)
+    result = subprocess.run(
+        [root / "meta-forge", "--version"], cwd=root.parent, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=10,
+        env={"PATH": os.defpath, "PYTHON_BIN": sys.executable, "HOME": str(home)})
+    assert not home.exists()
+    if problem:
+        assert result.returncode != 0 and not result.stdout
+        assert ("digest or size" if problem == "changed-file" else "SDK") in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == (
+            f"Meerkat Connect and Forge {SELECTED_VERSION} ({manifest['target']}, {manifest['commit']})\n")
 
 
 @pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="The download requires Python 3.12")

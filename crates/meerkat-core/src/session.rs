@@ -7305,13 +7305,8 @@ impl Session {
         committed
     }
 
-    /// Apply an identity-bearing provider realtime transcript event.
-    ///
-    /// This is the canonical append authority for provider-managed realtime
-    /// turns. Provider item ids, predecessor links, and content segment ids
-    /// reduce into the in-memory projection while the exact typed event is
-    /// appended to the authenticated HeadCanonical component sidecar.
-    /// WholeBlob serialization alone materializes the accumulated projection.
+    /// Append a previously validated event. For live provider input, use
+    /// [`Self::try_append_realtime_transcript_event`] to handle rejection.
     pub fn append_realtime_transcript_event(
         &mut self,
         event: RealtimeTranscriptEvent,
@@ -7319,6 +7314,8 @@ impl Session {
         self.append_realtime_transcript_event_with_origin(event, None)
     }
 
+    /// Append a previously validated event from a channel. Live callers
+    /// use [`Self::try_append_realtime_transcript_event_for_channel`].
     pub fn append_realtime_transcript_event_for_channel(
         &mut self,
         event: RealtimeTranscriptEvent,
@@ -7332,18 +7329,54 @@ impl Session {
         event: RealtimeTranscriptEvent,
         channel_id: Option<crate::LiveChannelId>,
     ) -> RealtimeTranscriptApplyOutcome {
+        self.try_append_realtime_transcript_event_with_origin(event, channel_id)
+            .unwrap_or_else(|err| {
+                fail_closed_generated_restore(
+                    "realtime-transcript",
+                    <serde_json::Error as serde::de::Error>::custom(err),
+                )
+            })
+    }
+
+    /// Apply an identity-bearing live event through the canonical reducer.
+    /// A refusal is recoverable. The sidecar, rows and usage advance only
+    /// after the reducer accepts the event. HeadCanonical retains the exact
+    /// typed event in its authenticated sidecar. WholeBlob serialization
+    /// materializes the accumulated projection.
+    pub fn try_append_realtime_transcript_event(
+        &mut self,
+        event: RealtimeTranscriptEvent,
+    ) -> Result<RealtimeTranscriptApplyOutcome, crate::error::AgentError> {
+        self.try_append_realtime_transcript_event_with_origin(event, None)
+    }
+
+    /// Apply a live event with its originating channel under the same
+    /// authority as [`Self::try_append_realtime_transcript_event`].
+    pub fn try_append_realtime_transcript_event_for_channel(
+        &mut self,
+        event: RealtimeTranscriptEvent,
+        channel_id: crate::LiveChannelId,
+    ) -> Result<RealtimeTranscriptApplyOutcome, crate::error::AgentError> {
+        self.try_append_realtime_transcript_event_with_origin(event, Some(channel_id))
+    }
+
+    fn try_append_realtime_transcript_event_with_origin(
+        &mut self,
+        event: RealtimeTranscriptEvent,
+        channel_id: Option<crate::LiveChannelId>,
+    ) -> Result<RealtimeTranscriptApplyOutcome, crate::error::AgentError> {
         let applied = match channel_id {
             Some(channel) => self
                 .realtime_transcript
                 .apply_event_from_channel(event, Some(channel)),
             None => self.realtime_transcript.apply_event(event),
         };
-        let (commit, recorded) = applied.unwrap_or_else(|err| {
-            fail_closed_generated_restore(
-                "realtime-transcript",
-                <serde_json::Error as serde::de::Error>::custom(err),
-            )
-        });
+        let (commit, recorded) = applied.map_err(|err| match err {
+            RealtimeTranscriptSidecarError::Reducer(rejection) => {
+                crate::error::AgentError::ConfigError(rejection.to_string())
+            }
+            other => crate::error::AgentError::InternalError(other.to_string()),
+        })?;
         let start = self.messages.len() as u64;
         let messages = commit
             .messages
@@ -7381,7 +7414,7 @@ impl Session {
         if commit.usage != Usage::default() {
             self.record_cumulative_usage(commit.usage);
         }
-        commit.outcome
+        Ok(commit.outcome)
     }
 
     /// Preview replay/rejection for non-text realtime user content without
@@ -7491,13 +7524,31 @@ impl Session {
         content_index: u32,
         observation_id: Option<crate::LiveContextObservationId>,
     ) -> Result<crate::LiveAssistantPlaybackTarget, crate::error::AgentError> {
+        if observation_id
+            .as_ref()
+            .is_some_and(|id| id.channel_id() != channel_id)
+        {
+            return Err(crate::error::AgentError::ConfigError(
+                "live assistant playback observation channel mismatch".into(),
+            ));
+        }
+        let state = self.realtime_transcript.state();
+        // The receipt registry has one entry per provider item. Returning a
+        // target here would let callers bind a fresh output handle to a
+        // terminal item, even if the replay did not mutate the transcript.
+        if state.has_playback_settlement(item_id) {
+            return Err(crate::error::AgentError::ConfigError(
+                "live assistant playback target already settled".into(),
+            ));
+        }
         if let Some(existing) = realtime_transcript_revision::live_assistant_playback_target(
-            self.realtime_transcript.state(),
+            state,
             channel_id.as_str(),
             item_id,
             content_index,
         ) {
-            if existing.response_id() == response_id {
+            if existing.response_id() == response_id && existing.interaction_id() == interaction_id
+            {
                 if observation_id
                     .as_ref()
                     .is_some_and(|id| existing.context_observation_id() != Some(id))
@@ -7511,10 +7562,10 @@ impl Session {
             }
 
             return Err(crate::error::AgentError::ConfigError(
-                "live assistant playback target response identity mismatch".to_string(),
+                "live assistant playback target admission mismatch".to_string(),
             ));
         }
-        let _ = self.append_realtime_transcript_event(
+        self.try_append_realtime_transcript_event(
             RealtimeTranscriptEvent::AssistantPlaybackTargetAdmitted {
                 channel_id: channel_id.to_string(),
                 interaction_id,
@@ -7523,7 +7574,7 @@ impl Session {
                 content_index,
             }
             .with_context_observation(observation_id),
-        );
+        )?;
         realtime_transcript_revision::live_assistant_playback_target(
             self.realtime_transcript.state(),
             channel_id.as_str(),
@@ -7536,6 +7587,14 @@ impl Session {
                     .to_string(),
             )
         })
+    }
+
+    /// A provider item with a terminal receipt cannot start new playback,
+    /// even under a different interaction or segment identity.
+    pub fn has_live_assistant_playback_settlement(&self, item_id: &str) -> bool {
+        self.realtime_transcript
+            .state()
+            .has_playback_settlement(item_id)
     }
 
     pub fn live_assistant_playback_settlement(
@@ -7566,7 +7625,7 @@ impl Session {
         item_id: &str,
         content_index: u32,
     ) -> Result<(), crate::error::AgentError> {
-        let _ = self.append_realtime_transcript_event(
+        self.try_append_realtime_transcript_event(
             RealtimeTranscriptEvent::AssistantPlaybackTargetResolved {
                 channel_id: channel_id.to_string(),
                 interaction_id,
@@ -7574,7 +7633,7 @@ impl Session {
                 item_id: item_id.to_string(),
                 content_index,
             },
-        );
+        )?;
         Ok(())
     }
 
@@ -7592,7 +7651,7 @@ impl Session {
         stop_reason: crate::StopReason,
         usage: crate::TurnUsage,
     ) -> Result<(), crate::error::AgentError> {
-        let _ = self.append_realtime_transcript_event(
+        self.try_append_realtime_transcript_event(
             RealtimeTranscriptEvent::AssistantPlaybackTerminalObserved {
                 channel_id: channel_id.to_string(),
                 interaction_id,
@@ -7603,7 +7662,7 @@ impl Session {
                 stop_reason,
                 usage,
             },
-        );
+        )?;
         Ok(())
     }
 
@@ -7622,6 +7681,17 @@ impl Session {
             item_id,
             content_index,
         )
+    }
+
+    /// The session has one active playback slot across all channels.
+    /// Callers must still match its exact identity before resolving it.
+    #[must_use]
+    pub fn active_live_assistant_playback_target(
+        &self,
+    ) -> Option<crate::LiveAssistantPlaybackTarget> {
+        self.realtime_transcript
+            .state()
+            .active_live_assistant_playback_target()
     }
 
     /// Return the one active assistant playback target for an exact channel.
@@ -16155,6 +16225,297 @@ mod tests {
             }))
             .expect("origins committed before the field existed still load");
         assert!(restored.provider_item_ids().is_empty());
+    }
+
+    #[test]
+    fn live_playback_settled_start_replay_never_reoccupies_the_slot() {
+        let channel = crate::LiveChannelId::new("live");
+        let interaction = crate::InteractionId::new();
+        let start = |session: &mut Session| {
+            session.admit_live_assistant_playback_target(&channel, interaction, "a", "item-a", 0)
+        };
+        let settled = crate::LiveAssistantPlaybackSettlement {
+            evidence: crate::LiveAssistantPlaybackEvidence::Unmeasured,
+            authoritative_final: None,
+            completion: None,
+        };
+        let close = RealtimeTranscriptEvent::AssistantPlaybackTerminalSettled {
+            channel_id: channel.to_string(),
+            interaction_id: interaction,
+            response_id: "a".into(),
+            item_id: "item-a".into(),
+            content_index: 0,
+            settlement: Box::new(settled.clone()),
+        };
+        let mut session = Session::new();
+        let target = start(&mut session).unwrap();
+        session
+            .try_append_realtime_transcript_event(close.clone())
+            .unwrap();
+        let mut wire = serde_json::to_value(&session).unwrap();
+        let restored: Session = serde_json::from_value(wire.clone()).unwrap();
+        // An earlier writer might have saved the duplicate admission.
+        wire["metadata"][SESSION_REALTIME_TRANSCRIPT_STATE_KEY]["assistant_playback_target"] =
+            serde_json::to_value(&target).unwrap();
+        let legacy: Session = serde_json::from_value(wire).unwrap();
+        for mut current in [session, restored, legacy] {
+            assert!(current.active_live_assistant_playback_target().is_none());
+            let prefix = current.realtime_component_event_prefix().unwrap();
+            assert!(matches!(
+                start(&mut current),
+                Err(crate::error::AgentError::ConfigError(_))
+            ));
+            assert_eq!(current.realtime_component_event_prefix().unwrap(), prefix);
+            assert!(current.active_live_assistant_playback_target().is_none());
+            current
+                .try_append_realtime_transcript_event(close.clone())
+                .unwrap();
+            assert!(current.active_live_assistant_playback_target().is_none());
+            let next = current
+                .admit_live_assistant_playback_target(&channel, interaction, "b", "item-b", 0)
+                .unwrap();
+            assert!(matches!(
+                start(&mut current),
+                Err(crate::error::AgentError::ConfigError(_))
+            ));
+            current
+                .try_append_realtime_transcript_event(close.clone())
+                .unwrap();
+            assert_eq!(current.active_live_assistant_playback_target(), Some(next));
+            assert_eq!(
+                current.live_assistant_playback_settlement(&channel, interaction, "a", "item-a", 0),
+                Some(settled.clone())
+            );
+            assert!(current.messages().is_empty());
+        }
+    }
+
+    #[test]
+    fn live_playback_duplicate_start_in_verified_sidecar_keeps_settlement_terminal() {
+        let channel = crate::LiveChannelId::new("live");
+        let interaction = crate::InteractionId::new();
+        let start = RealtimeTranscriptEvent::AssistantPlaybackTargetAdmitted {
+            channel_id: channel.to_string(),
+            interaction_id: interaction,
+            response_id: "a".into(),
+            item_id: "item-a".into(),
+            content_index: 0,
+        };
+        let close = RealtimeTranscriptEvent::AssistantPlaybackTerminalSettled {
+            channel_id: channel.to_string(),
+            interaction_id: interaction,
+            response_id: "a".into(),
+            item_id: "item-a".into(),
+            content_index: 0,
+            settlement: Box::new(crate::LiveAssistantPlaybackSettlement {
+                evidence: crate::LiveAssistantPlaybackEvidence::Unmeasured,
+                authoritative_final: None,
+                completion: None,
+            }),
+        };
+        let mut session = Session::new();
+        let resolved = RealtimeTranscriptEvent::AssistantPlaybackTargetResolved {
+            channel_id: channel.to_string(),
+            interaction_id: interaction,
+            response_id: "a".into(),
+            item_id: "item-a".into(),
+            content_index: 0,
+        };
+        for event in [
+            start.clone(),
+            close.clone(),
+            start.clone(),
+            close,
+            start,
+            resolved,
+        ] {
+            session.try_append_realtime_transcript_event(event).unwrap();
+            if session
+                .live_assistant_playback_settlement(&channel, interaction, "a", "item-a", 0)
+                .is_some()
+            {
+                assert!(session.active_live_assistant_playback_target().is_none());
+            }
+        }
+        assert!(session.active_live_assistant_playback_target().is_none());
+        let suffix = session
+            .prepare_realtime_component_event_suffix()
+            .unwrap()
+            .unwrap();
+        let rows = suffix
+            .events()
+            .iter()
+            .enumerate()
+            .map(|(offset, event)| {
+                crate::StoredComponentEventRow::new(offset as u64, event.bytes().to_vec())
+            })
+            .collect();
+        let verified =
+            crate::VerifiedComponentEventSequence::verify_full(suffix.successor().clone(), rows)
+                .unwrap();
+        session
+            .install_verified_realtime_component_sequence(&verified)
+            .unwrap();
+        assert!(session.active_live_assistant_playback_target().is_none());
+        assert!(
+            session
+                .live_assistant_playback_settlement(&channel, interaction, "a", "item-a", 0)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn live_playback_conflicts_preserve_target_and_realtime_prefix() {
+        let mut session = Session::new();
+        let channel = crate::LiveChannelId::new("first");
+        let other = crate::LiveChannelId::new("second");
+        let interaction = crate::InteractionId::new();
+        let next = crate::InteractionId::new();
+        let target = session
+            .admit_live_assistant_playback_target(&channel, interaction, "response", "item", 0)
+            .unwrap();
+        let before = serde_json::to_value(&session).unwrap();
+        let prefix = session.realtime_component_event_prefix().unwrap();
+        assert_eq!(
+            session
+                .admit_live_assistant_playback_target(&channel, interaction, "response", "item", 0)
+                .unwrap(),
+            target
+        );
+        assert!(matches!(
+            session.admit_live_assistant_playback_target(&channel, next, "response", "item", 0),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        assert!(matches!(
+            session.admit_live_assistant_playback_target_with_context_observation(
+                &other,
+                next,
+                "next",
+                "next-item",
+                0,
+                Some(crate::LiveContextObservationId::new(
+                    "captured",
+                    other.clone()
+                )),
+            ),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        assert!(matches!(
+            session.observe_live_assistant_playback_terminal(
+                &channel,
+                next,
+                "response",
+                "item",
+                0,
+                crate::LiveAssistantPlaybackEvidence::Unmeasured,
+                StopReason::Cancelled,
+                test_turn_usage(Usage::default()),
+            ),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        assert!(matches!(
+            session.resolve_live_assistant_playback_target(
+                &other,
+                interaction,
+                "response",
+                "item",
+                0
+            ),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        assert_eq!(
+            session.active_live_assistant_playback_target(),
+            Some(target)
+        );
+        assert_eq!(session.realtime_component_event_prefix().unwrap(), prefix);
+        assert_eq!(serde_json::to_value(&session).unwrap(), before);
+        session
+            .resolve_live_assistant_playback_target(&channel, interaction, "response", "item", 0)
+            .unwrap();
+        assert!(session.active_live_assistant_playback_target().is_none());
+        let next_target = session
+            .admit_live_assistant_playback_target(&other, next, "next", "next-item", 0)
+            .unwrap();
+        assert!(next_target.context_observation_id().is_none());
+    }
+
+    #[test]
+    fn live_realtime_rejection_rolls_back_channel_and_context() {
+        let mut session = Session::new();
+        let channel = crate::LiveChannelId::new("live");
+        session
+            .try_append_realtime_transcript_event(
+                RealtimeTranscriptEvent::AssistantTranscriptDelta {
+                    response_id: "response".into(),
+                    delta_id: "delta".into(),
+                    item_id: "item".into(),
+                    previous_item_id: None,
+                    content_index: 0,
+                    delta: "spoken".into(),
+                },
+            )
+            .unwrap();
+        let before = serde_json::to_value(&session).unwrap();
+        let prefix = session.realtime_component_event_prefix().unwrap();
+        let observation = crate::LiveContextObservationId::new("captured", channel.clone());
+        // Valid evidence, but no active target. Generated authority refuses
+        // the snapshot after tentative item origin and context stamping.
+        let snapshot = RealtimeTranscriptEvent::AssistantPlaybackSnapshotCommitted {
+            channel_id: channel.to_string(),
+            interaction_id: crate::InteractionId::new(),
+            response_id: "response".into(),
+            item_id: "item".into(),
+            content_index: 0,
+            text: "spoken".into(),
+            evidence: crate::LiveAssistantPlaybackEvidence::CallerConfirmedSnapshot(
+                "spoken".into(),
+            ),
+        }
+        .with_context_observation(Some(observation.clone()));
+        assert!(matches!(
+            session.try_append_realtime_transcript_event_for_channel(snapshot, channel.clone()),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        let malformed = RealtimeTranscriptEvent::UserContentFinal {
+            idempotency_key: "bad-image".into(),
+            item_id: "image".into(),
+            previous_item_id: None,
+            content_index: 0,
+            content: Vec::new(),
+        }
+        .with_context_observation(Some(observation));
+        let rejected = session
+            .try_append_realtime_transcript_event_for_channel(malformed, channel)
+            .unwrap();
+        assert!(matches!(
+            rejected.user_content,
+            Some(crate::RealtimeUserContentApplyOutcome::RejectedInvalidIdentity { .. })
+        ));
+        assert_eq!(session.realtime_component_event_prefix().unwrap(), prefix);
+        assert_eq!(serde_json::to_value(&session).unwrap(), before);
+    }
+
+    #[test]
+    fn live_playback_corrupt_persisted_target_still_fails_restore() {
+        let mut session = Session::new();
+        session
+            .admit_live_assistant_playback_target(
+                &crate::LiveChannelId::new("live"),
+                crate::InteractionId::new(),
+                "response",
+                "item",
+                0,
+            )
+            .unwrap();
+        let mut wire = serde_json::to_value(&session).unwrap();
+        let restored = serde_json::from_value::<Session>(wire.clone()).unwrap();
+        assert_eq!(
+            restored.active_live_assistant_playback_target(),
+            session.active_live_assistant_playback_target()
+        );
+        wire["metadata"][SESSION_REALTIME_TRANSCRIPT_STATE_KEY]["assistant_playback_target"]["item_id"] =
+            serde_json::json!("");
+        assert!(serde_json::from_value::<Session>(wire).is_err());
     }
 
     #[test]

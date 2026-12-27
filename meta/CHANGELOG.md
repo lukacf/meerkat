@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A quick sleep and wake during a voice interaction no longer stops the
+  member's session task. Reopening voice after an upgrade also clears
+  abandoned playback for the same session without resetting its history.
 - Forge can start when its usual port is busy and can open paths containing
   an equals sign. You can stop other colonies while signing in to a service.
 - After an interrupted approval, Forge checks the host for the outcome

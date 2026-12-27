@@ -43,6 +43,13 @@ them.
   5.6 (`claude-opus-5-6`). Explicit model choices, including Opus 5.5,
   and the global default stay unchanged.
 
+### Fixed
+
+- Reopening GPT Live while a previous voice channel finishes closing no
+  longer crashes the session or leaves the member unable to use tools.
+  A new open settles abandoned playback from the previous channel without
+  marking that speech as heard.
+
 ## [0.9.34] - 2026-12-27
 
 ### Breaking

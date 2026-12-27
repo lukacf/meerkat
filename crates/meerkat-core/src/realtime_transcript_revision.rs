@@ -353,6 +353,29 @@ pub struct SessionRealtimeTranscriptState {
 }
 
 impl SessionRealtimeTranscriptState {
+    pub(crate) fn active_live_assistant_playback_target(
+        &self,
+    ) -> Option<LiveAssistantPlaybackTarget> {
+        self.assistant_playback_target.clone()
+    }
+
+    pub(crate) fn has_playback_settlement(&self, item_id: &str) -> bool {
+        self.assistant_playback_settlements.contains_key(item_id)
+    }
+
+    fn playback_target_settled(&self, target: &LiveAssistantPlaybackTarget) -> bool {
+        self.assistant_playback_settlements
+            .get(target.item_id())
+            .is_some_and(|receipt| {
+                receipt.matches_identity(
+                    target.channel_id(),
+                    target.interaction_id(),
+                    target.response_id(),
+                    target.content_index(),
+                )
+            })
+    }
+
     pub(crate) fn has_context_observations(&self) -> bool {
         !self.context_observations.is_empty()
             || self
@@ -377,6 +400,22 @@ struct PlaybackSettlementReceipt {
     settlement: crate::LiveAssistantPlaybackSettlement,
 }
 
+impl PlaybackSettlementReceipt {
+    // The item ID is the registry key.
+    fn matches_identity(
+        &self,
+        channel_id: &str,
+        interaction_id: crate::InteractionId,
+        response_id: &str,
+        content_index: u32,
+    ) -> bool {
+        self.channel_id == channel_id
+            && self.interaction_id == interaction_id
+            && self.response_id == response_id
+            && self.content_index == content_index
+    }
+}
+
 pub fn playback_settlement(
     state: &SessionRealtimeTranscriptState,
     channel_id: &str,
@@ -389,10 +428,7 @@ pub fn playback_settlement(
         .assistant_playback_settlements
         .get(item_id)
         .filter(|receipt| {
-            receipt.channel_id == channel_id
-                && receipt.interaction_id == interaction_id
-                && receipt.response_id == response_id
-                && receipt.content_index == content_index
+            receipt.matches_identity(channel_id, interaction_id, response_id, content_index)
         })
         .map(|receipt| receipt.settlement.clone())
 }
@@ -658,7 +694,7 @@ pub struct RealtimeMaterializedRow {
 /// realtime-transcript restore transition. The shell computes the consistency
 /// observations mechanically; the machine decides legality.
 pub fn restore_realtime_transcript_state(
-    state: SessionRealtimeTranscriptState,
+    mut state: SessionRealtimeTranscriptState,
 ) -> Result<SessionRealtimeTranscriptState, RealtimeTranscriptShellError> {
     let first_seen_ids = state
         .first_seen_order
@@ -717,6 +753,15 @@ pub fn restore_realtime_transcript_state(
         ),
         realtime_transcript_discarded_assistant_items_are_skipped_or_materialized(&state),
     )?;
+    // Earlier writers could admit an already settled target again. Only
+    // retire an exact duplicate after the original snapshot passed restore.
+    if state
+        .assistant_playback_target
+        .as_ref()
+        .is_some_and(|active| state.playback_target_settled(active))
+    {
+        state.assistant_playback_target = None;
+    }
     Ok(state)
 }
 
@@ -878,28 +923,36 @@ pub fn apply_realtime_transcript_event_from_channel(
         }
         _ => None,
     };
+    let stamped = assistant_item
+        .as_ref()
+        .is_some_and(|(item_id, channel)| stamp_assistant_item_channel(state, item_id, channel));
+    let result = apply_realtime_transcript_event_from_channel_inner(state, event, source_channel);
     if let Some((item_id, channel)) = &assistant_item {
-        stamp_assistant_item_channel(state, item_id, channel);
+        if result.is_ok() {
+            stamp_assistant_item_channel(state, item_id, channel);
+        } else if stamped && let Some(item) = state.items.get_mut(item_id) {
+            // A rejected envelope or snapshot must not claim an existing
+            // segment. Undo only the stamp installed by this dispatch.
+            item.source_channel = None;
+        }
     }
-    let commit = apply_realtime_transcript_event_from_channel_inner(state, event, source_channel)?;
-    if let Some((item_id, channel)) = &assistant_item {
-        stamp_assistant_item_channel(state, item_id, channel);
-    }
-    Ok(commit)
+    result
 }
 
 fn stamp_assistant_item_channel(
     state: &mut SessionRealtimeTranscriptState,
     item_id: &str,
     channel: &crate::LiveChannelId,
-) {
+) -> bool {
     if let Some(item) = state.items.get_mut(item_id)
         && matches!(item.role, RealtimeTranscriptRole::Assistant)
         && !item.materialized
         && item.source_channel.is_none()
     {
         item.source_channel = Some(channel.clone());
+        return true;
     }
+    false
 }
 
 fn apply_realtime_transcript_event_from_channel_inner(
@@ -934,14 +987,25 @@ fn apply_realtime_transcript_event_from_channel_inner(
                     op: "context_observation_channel_mismatch",
                 });
             }
-            let prior = state.context_observations.get(&item_id).cloned();
+            let already_bound = state.context_observations.contains_key(&item_id);
             bind_context_observation(state, item_id.clone(), observation_id.clone())?;
             let result = apply_realtime_transcript_event_from_channel(
                 state,
                 *event,
                 Some(observation_id.channel_id().clone()),
             );
-            if result.is_err() && prior.is_none() {
+            // Non-text input refusals are typed outcomes. Like a reducer
+            // error they park no sidecar event, so retain no new binding.
+            let accepted = result.as_ref().is_ok_and(|commit| {
+                matches!(
+                    commit.outcome.user_content.as_ref(),
+                    None | Some(
+                        RealtimeUserContentApplyOutcome::Committed(_)
+                            | RealtimeUserContentApplyOutcome::AlreadyCommitted(_)
+                    )
+                )
+            });
+            if !accepted && !already_bound {
                 state.context_observations.remove(&item_id);
             }
             result?
@@ -1146,10 +1210,7 @@ fn apply_realtime_transcript_event_from_channel_inner(
             settlement,
         } => {
             if let Some(prior) = state.assistant_playback_settlements.get(&item_id) {
-                if prior.channel_id != channel_id
-                    || prior.interaction_id != interaction_id
-                    || prior.response_id != response_id
-                    || prior.content_index != content_index
+                if !prior.matches_identity(&channel_id, interaction_id, &response_id, content_index)
                     || prior.settlement != *settlement
                 {
                     return Err(RealtimeTranscriptShellError {
@@ -1262,6 +1323,11 @@ fn apply_assistant_playback_target_admitted(
         content_index,
     )
     .with_context_observation(state.context_observations.get(&item_id).cloned());
+    // Historical sidecars may carry another admission after a terminal.
+    // Replaying it must preserve both the receipt and any newer target.
+    if state.playback_target_settled(&candidate) {
+        return Ok(RealtimeTranscriptApplyCommit::default());
+    }
     match state.assistant_playback_target.as_ref() {
         None => state.assistant_playback_target = Some(candidate),
         Some(existing) if existing == &candidate => {}
@@ -1283,6 +1349,17 @@ fn apply_assistant_playback_target_resolved(
     content_index: u32,
 ) -> Result<RealtimeTranscriptApplyCommit, RealtimeTranscriptShellError> {
     let Some(active) = state.assistant_playback_target.as_ref() else {
+        // Legacy snapshot replay could pair a duplicate admission with
+        // explicit resolution. It has no active slot left to consume.
+        if state
+            .assistant_playback_settlements
+            .get(&item_id)
+            .is_some_and(|prior| {
+                prior.matches_identity(&channel_id, interaction_id, &response_id, content_index)
+            })
+        {
+            return Ok(RealtimeTranscriptApplyCommit::default());
+        }
         return Err(RealtimeTranscriptShellError {
             op: "assistant_playback_target_not_active",
         });

@@ -5757,11 +5757,31 @@ impl ExperimentalGptLiveDeferredAdapter {
                 let response_id = Self::local_response_id(&turn);
                 let item_id = Self::local_item_id(&turn);
                 let provider_turn_ref = turn.adapter_key().to_string();
-                if let Some(observation_id) = context_observation_id.clone()
-                    && let Ok(mut observations) = self.turn_context_observations.lock()
-                {
-                    // One admitted ordinal per provider turn: later events of
-                    // this turn (deltas, final) inherit it.
+                let Ok(mut playback) = self.playback_by_item.lock() else {
+                    return Some(LiveAdapterObservation::Error {
+                        code: LiveAdapterErrorCode::InternalError,
+                        message: "playback observation custody is unavailable".to_string(),
+                    });
+                };
+                // A continuation changes the item key but keeps the turn ref.
+                // Reject a duplicate before replacing either the open segment
+                // or the observation ordinal inherited by its final.
+                if playback.iter().any(|(item, pending)| {
+                    item == &item_id || pending.provider_turn_ref == provider_turn_ref
+                }) {
+                    return Some(LiveAdapterObservation::Error {
+                        code: LiveAdapterErrorCode::ProviderError,
+                        message: "experimental GPT Live duplicated an assistant output start"
+                            .to_string(),
+                    });
+                }
+                if let Some(observation_id) = context_observation_id.clone() {
+                    let Ok(mut observations) = self.turn_context_observations.lock() else {
+                        return Some(LiveAdapterObservation::Error {
+                            code: LiveAdapterErrorCode::InternalError,
+                            message: "assistant source-observation custody is unavailable".into(),
+                        });
+                    };
                     observations.insert(provider_turn_ref.clone(), observation_id);
                 }
                 let pending = PendingExperimentalGptLivePlayback {
@@ -5786,19 +5806,7 @@ impl ExperimentalGptLiveDeferredAdapter {
                     segment: 0,
                     boundary_pending: false,
                 };
-                let inserted = self
-                    .playback_by_item
-                    .lock()
-                    .ok()
-                    .and_then(|mut playback| playback.insert(item_id.clone(), pending))
-                    .is_none();
-                if !inserted {
-                    return Some(LiveAdapterObservation::Error {
-                        code: LiveAdapterErrorCode::ProviderError,
-                        message: "experimental GPT Live duplicated an assistant output start"
-                            .to_string(),
-                    });
-                }
+                playback.insert(item_id.clone(), pending);
                 if self.snapshot_cuts {
                     return None;
                 }
@@ -16332,11 +16340,25 @@ mod tests {
         meerkat_core::SessionId,
         tempfile::TempDir,
     ) {
+        Box::pin(materialized_member_session_with_store(Arc::new(
+            meerkat_runtime::InMemoryRuntimeStore::new(),
+        )))
+        .await
+    }
+
+    async fn materialized_member_session_with_store(
+        store: Arc<dyn meerkat_runtime::store::RuntimeStore>,
+    ) -> (
+        Arc<crate::PersistentSessionService<crate::FactoryAgentBuilder>>,
+        Arc<meerkat_runtime::MeerkatMachine>,
+        meerkat_core::SessionId,
+        tempfile::TempDir,
+    ) {
         use meerkat_core::service::{DeferredPromptPolicy, InitialTurnPolicy, SessionBuildOptions};
 
         let persistence = crate::PersistenceBundle::new(
             Arc::new(crate::MemoryStore::new()),
-            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            store,
             Arc::new(meerkat_store::MemoryBlobStore::new()),
         )
         .expect("construct runtime authority");
@@ -18017,6 +18039,432 @@ mod tests {
         );
     }
 
+    /// Bind a real assistant turn before its output start reaches the transcript.
+    /// The local broker only supplies the provider's empty seed acknowledgement.
+    async fn open_deferred_assistant_turn(
+        runtime: &meerkat_runtime::MeerkatMachine,
+        host: &meerkat_live::LiveAdapterHost,
+        session_id: &meerkat_core::SessionId,
+        channel: &meerkat_live::LiveChannelId,
+    ) -> meerkat_runtime::meerkat_machine::LiveAssistantOutputHandle {
+        let admission = runtime
+            .resolve_live_open_admission(session_id, channel, &deferred_settlement_identity())
+            .await
+            .expect("admit the live channel");
+        host.open_channel_with_authority(
+            admission.channel_open_authority().expect("open authority"),
+        )
+        .await
+        .expect("open the host channel");
+        let profile = meerkat_runtime::live_execution::LiveExecutionProfileSelection::__test_new(
+            "test-client-context",
+            meerkat_core::LiveExecutionMode::ClientContext,
+            meerkat_core::LiveExecutionCapabilities {
+                function_bridge: false,
+                client_context: true,
+            },
+        )
+        .expect("client-context profile");
+        runtime
+            .resolve_live_execution_profile_admission(session_id, channel, &profile)
+            .await
+            .expect("admit client context");
+        let stage = runtime
+            .stage_experimental_live_execution(session_id, channel, 0)
+            .await
+            .expect("stage the empty transcript");
+        runtime
+            .register_live_playback_owner(&stage, "deferred-output-owner")
+            .await
+            .expect("playback owner ready");
+        let token = format!("fixture-token-{channel}");
+        runtime
+            .record_live_webrtc_token_issued(session_id, channel, &token, 100, 1000)
+            .await
+            .expect("issue signaling token");
+        let answer = runtime
+            .resolve_live_webrtc_answer_admission(session_id, channel, &token, 101)
+            .await
+            .expect("admit the answer");
+        let offer = LiveWebrtcAdmittedOffer::from_machine_admission(
+            channel.clone(),
+            session_id.clone(),
+            Some(meerkat_live::LiveWebrtcRuntimeBinding {
+                generation: stage.binding().generation(),
+                fence: stage.binding().fence_token(),
+            }),
+            "test-offer-sdp".to_string(),
+            answer.transport_seal.expect("admitted offer"),
+        )
+        .into_provider_offer()
+        .expect("provider offer");
+        let binding = offer.binding().clone();
+        let (_, _sideband, ready) = SeededAnswerBroker {
+            sideband: Arc::new(ControlledAmbiguousSideband::new()),
+            canonical_seed_cursor: 0,
+        }
+        .answer(offer)
+        .await
+        .expect("local answer")
+        .into_parts();
+        let receipt = ready
+            .__resolve_after_answer_delivery()
+            .await
+            .expect("empty seed acknowledged");
+        runtime
+            .accept_live_webrtc_answer_and_bind_execution(&binding, &receipt, 1)
+            .await
+            .expect("bind the channel to the member runtime");
+        let turn = LiveSidebandTurnRef::__from_provider_observation(
+            channel,
+            format!("turn-{channel}"),
+            format!("private-turn-{channel}"),
+        )
+        .expect("provider assistant turn");
+        runtime
+            .observe_live_assistant_turn_started(&LiveSidebandObservation::new(
+                binding,
+                LiveSidebandObservationKind::TurnStarted {
+                    turn,
+                    role: LiveSidebandTurnRole::Assistant,
+                },
+            ))
+            .await
+            .expect("generated assistant output handle")
+    }
+
+    /// A close can owe just an output start. The provider sent no final or
+    /// playback release. The start must land under its generated handle and
+    /// settle on A before the same durable transcript accepts output from B.
+    #[tokio::test]
+    async fn deferred_assistant_start_settles_before_a_new_channel_after_durable_reload() {
+        Box::pin(assert_deferred_assistant_start_recovery(
+            DeferredStartOrder::CloseFirst,
+        ))
+        .await;
+    }
+
+    /// The replay can outlive the close's wait for the member turn. The
+    /// generated handle stays available until the detached replay settles A.
+    #[tokio::test(start_paused = true)]
+    async fn deferred_assistant_start_settles_in_detached_replay_after_the_hang_guard() {
+        Box::pin(assert_deferred_assistant_start_recovery(
+            DeferredStartOrder::Detached,
+        ))
+        .await;
+    }
+
+    /// A new channel can start before an old channel's detached replay.
+    /// Refusing the late start must leave the actor and B's exact target intact.
+    #[tokio::test]
+    async fn deferred_assistant_start_cannot_replace_an_active_new_channel() {
+        Box::pin(assert_deferred_assistant_start_recovery(
+            DeferredStartOrder::ReplacementFirst,
+        ))
+        .await;
+    }
+
+    enum DeferredStartOrder {
+        CloseFirst,
+        Detached,
+        ReplacementFirst,
+    }
+
+    async fn assert_deferred_assistant_start_recovery(order: DeferredStartOrder) {
+        use crate::session_runtime::live_orchestration::{
+            DeferredCloseSettlementGiveUp, DeferredCloseSettlementOutcome,
+            settle_live_close_playback_deferred,
+        };
+        use meerkat_core::live_adapter::LiveAdapterObservation;
+
+        let (service, runtime, session_id, _temp) = materialized_member_session().await;
+        let host = meerkat_live::LiveAdapterHost::new(Arc::new(
+            crate::surface::ServiceLiveProjection::new(Arc::clone(&service), Arc::clone(&runtime)),
+        ));
+        let a = meerkat_live::LiveChannelId::new("delayed-output-a");
+        let output = Box::pin(open_deferred_assistant_turn(
+            &runtime,
+            &host,
+            &session_id,
+            &a,
+        ))
+        .await;
+        let start = LiveAdapterObservation::AssistantOutputStarted {
+            provider_turn_ref: output.__assistant_turn_ref().to_string(),
+            response_id: "response-a".into(),
+            provider_item_id: "item-a".into(),
+            content_index: 0,
+        };
+        let boundary = service
+            .acquire_runtime_turn_finalization_guard(&session_id)
+            .await;
+        service.release_live_projection_turn_boundary_waiters(&session_id, &a);
+        assert!(matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                host.apply_observation(&a, &start)
+            )
+            .await
+            .expect("the released projection does not wait on the turn"),
+            Err(meerkat_live::LiveAdapterHostError::ProjectionError(
+                meerkat_live::LiveProjectionError::SessionBusy(_)
+            ))
+        ));
+        assert!(output.__target().is_none());
+        host.defer_projection_after_close(&a, start).await.unwrap();
+        let close = host
+            .reserve_channel_close_observation(
+                &a,
+                meerkat_core::LiveChannelCloseReason::ClientRequested,
+            )
+            .await
+            .unwrap();
+        host.prepare_channel_physical_close(&close).await.unwrap();
+        let replay = runtime.begin_live_close_replay(&session_id, &a).await;
+        assert!(replay.is_recorded());
+        let authority = runtime
+            .resolve_live_close_result(&session_id, &close)
+            .await
+            .unwrap();
+        let _retention = host
+            .retain_channel_close_projection(&session_id, &a)
+            .await
+            .unwrap();
+        host.commit_channel_close_observation(
+            &close,
+            authority.channel_close_commit_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+        let hold = runtime.hold_live_assistant_output_handles(&session_id, &a);
+        runtime.retire_live_assistant_output_handles(&session_id, &a);
+        assert!(
+            runtime
+                .live_assistant_output_handle(output.output_id())
+                .is_some()
+        );
+        runtime
+            .defer_live_close_settlement(&session_id, &a)
+            .await
+            .unwrap();
+        let deferred = host.take_deferred_projections(&a).await;
+        assert_eq!(deferred.len(), 1);
+        let settlement = settle_live_close_playback_deferred(
+            Arc::clone(&service),
+            Arc::clone(&runtime),
+            host.owned_handle(),
+            deferred,
+            session_id.clone(),
+            a.clone(),
+            Some(hold),
+            replay,
+        );
+        let b = meerkat_live::LiveChannelId::new("replacement-output-b");
+        let start_b = async |next: &meerkat_runtime::meerkat_machine::LiveAssistantOutputHandle| {
+            let started = host
+                .apply_observation(
+                    &b,
+                    &LiveAdapterObservation::AssistantOutputStarted {
+                        provider_turn_ref: next.__assistant_turn_ref().to_string(),
+                        response_id: "response-b".into(),
+                        provider_item_id: "item-b".into(),
+                        content_index: 0,
+                    },
+                )
+                .await
+                .expect("the running service admits B");
+            assert!(
+                matches!(started, meerkat_live::ObservationOutcome::AssistantOutputAvailable(address)
+                if address.output_id == next.output_id())
+            );
+        };
+        if matches!(order, DeferredStartOrder::ReplacementFirst) {
+            drop(boundary);
+            let next = Box::pin(open_deferred_assistant_turn(
+                &runtime,
+                &host,
+                &session_id,
+                &b,
+            ))
+            .await;
+            start_b(&next).await;
+            let active = service
+                .live_assistant_playback_target(&session_id, b.clone(), "item-b".into(), 0)
+                .await
+                .unwrap()
+                .expect("B owns the active slot");
+            assert_eq!(active.interaction_id(), next.interaction_id());
+            let error = service
+                .admit_live_assistant_playback_target(
+                    &session_id,
+                    a.clone(),
+                    output.interaction_id(),
+                    "response-a".into(),
+                    "item-a".into(),
+                    0,
+                )
+                .await
+                .expect_err("late A cannot supersede B");
+            assert!(
+                matches!(
+                    error,
+                    meerkat_core::SessionError::Agent(meerkat_core::AgentError::ConfigError(_))
+                ),
+                "a live actor must answer the conflict: {error:?}"
+            );
+            assert_eq!(settlement.await, DeferredCloseSettlementOutcome::Settled);
+            assert!(output.__target().is_none());
+            assert_eq!(
+                service
+                    .live_assistant_playback_target(&session_id, b.clone(), "item-b".into(), 0)
+                    .await
+                    .expect("the same actor still answers"),
+                Some(active.clone())
+            );
+            let restored = service
+                .load_authoritative_session(&session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                restored.live_assistant_playback_target_for_channel(&b),
+                Some(active)
+            );
+            assert!(
+                restored
+                    .live_assistant_playback_settlement(
+                        &b,
+                        next.interaction_id(),
+                        "response-b",
+                        "item-b",
+                        0
+                    )
+                    .is_none()
+            );
+            return;
+        }
+        if matches!(order, DeferredStartOrder::Detached) {
+            assert_eq!(
+                settlement.await,
+                DeferredCloseSettlementOutcome::GaveUp(DeferredCloseSettlementGiveUp::HangGuard),
+            );
+            assert_eq!(
+                runtime.session_live_close_replay(&session_id).await,
+                Some(meerkat_runtime::SessionLiveCloseReplay::Running),
+            );
+            assert!(
+                runtime
+                    .live_assistant_output_handle(output.output_id())
+                    .is_some()
+            );
+            drop(boundary);
+            assert_eq!(
+                close_replay_once_none_runs(&runtime, &session_id).await,
+                meerkat_runtime::SessionLiveCloseReplay::EndedCleanly,
+            );
+        } else {
+            tokio::pin!(settlement);
+            assert!(futures::poll!(settlement.as_mut()).is_pending());
+            drop(boundary);
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), settlement)
+                    .await
+                    .expect("settlement finishes once the turn ends"),
+                DeferredCloseSettlementOutcome::Settled,
+            );
+            assert!(
+                runtime
+                    .live_close_settlement_deferred_channels(&session_id)
+                    .await
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            output.__target(),
+            Some(("response-a".into(), "item-a".into(), 0))
+        );
+        assert!(
+            runtime
+                .live_assistant_output_handle(output.output_id())
+                .is_none()
+        );
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::EndedCleanly),
+        );
+
+        let mut restored = service
+            .load_authoritative_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            restored
+                .live_assistant_playback_target_for_channel(&a)
+                .is_none()
+        );
+        let settled = restored
+            .live_assistant_playback_settlement(
+                &a,
+                output.interaction_id(),
+                "response-a",
+                "item-a",
+                0,
+            )
+            .expect("the exact deferred start was admitted and settled");
+        assert_eq!(
+            settled.evidence,
+            meerkat_core::LiveAssistantPlaybackEvidence::Unmeasured
+        );
+        assert!(settled.authoritative_final.is_none() && settled.completion.is_none());
+        assert!(
+            service
+                .resolve_live_assistant_playback_on_channel_close(&session_id, a.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "a close retry cannot settle A twice"
+        );
+
+        let next = Box::pin(open_deferred_assistant_turn(
+            &runtime,
+            &host,
+            &session_id,
+            &b,
+        ))
+        .await;
+        let target = restored
+            .admit_live_assistant_playback_target(
+                &b,
+                next.interaction_id(),
+                "response-b",
+                "item-b",
+                0,
+            )
+            .expect("B gets the active slot on the reloaded transcript");
+        assert_eq!(target.interaction_id(), next.interaction_id());
+        start_b(&next).await;
+        let restored = service
+            .load_authoritative_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            restored.live_assistant_playback_target_for_channel(&b),
+            Some(target)
+        );
+        assert_eq!(
+            restored.live_assistant_playback_settlement(
+                &a,
+                output.interaction_id(),
+                "response-a",
+                "item-a",
+                0
+            ),
+            Some(settled)
+        );
+    }
+
     /// S104's graceful browser disconnect (the peer closes its data channel
     /// and ends its audio track while the RTCPeerConnection stays connected)
     /// reaches the host as no transport signal at all, so the host close is
@@ -19326,6 +19774,92 @@ mod tests {
             }
             other => panic!("unmeasured release must carry unmeasured evidence: {other:?}"),
         }
+    }
+
+    #[test]
+    fn duplicate_assistant_start_preserves_pending_speech_and_output_identity() {
+        let binding = ProviderWebrtcBinding::new(
+            meerkat_live::LiveChannelId::new("duplicate-assistant-start"),
+            meerkat_core::SessionId::new(),
+            meerkat_live::LiveRuntimeBindingGeneration::new(1),
+            meerkat_live::LiveRuntimeBindingFence::new(1),
+        );
+        let adapter = unmeasured_test_adapter(&binding, Arc::new(RecordingCaptionSink::default()));
+        let mut correlations = SidebandCorrelations::default();
+        let mut provider_turn = || {
+            correlations
+                .lower_turn_provider_id(binding.channel_id(), "provider-turn", false)
+                .expect("start resolves the provider turn")
+        };
+        let start = |turn| LiveSidebandObservationKind::TurnStarted {
+            turn,
+            role: LiveSidebandTurnRole::Assistant,
+        };
+        let lower = |kind, ordinal| {
+            adapter.lower_observation(LiveSidebandObservation::new(binding.clone(), kind), ordinal)
+        };
+        let original =
+            meerkat_core::LiveContextObservationId::new("test", binding.channel_id().clone());
+        let turn = provider_turn();
+        assert!(lower(start(turn.clone()), Some(original.clone())).is_none());
+        let delta = |text: &str| LiveSidebandObservationKind::TurnSnapshotDelta {
+            turn: turn.clone(),
+            delta: text.to_string(),
+        };
+        let Some(LiveAdapterObservation::WithContextObservation { observation, .. }) =
+            lower(delta("Before"), None)
+        else {
+            panic!("first segment starts")
+        };
+        let LiveAdapterObservation::AssistantOutputStarted {
+            response_id,
+            provider_item_id,
+            ..
+        } = *observation
+        else {
+            panic!("first output")
+        };
+        adapter
+            .record_unmeasured_output(&response_id, &provider_item_id, "first-output")
+            .unwrap();
+        let mut assert_duplicate_refused = || {
+            let duplicate =
+                meerkat_core::LiveContextObservationId::new("test", binding.channel_id().clone());
+            assert!(matches!(
+                lower(start(provider_turn()), Some(duplicate)),
+                Some(LiveAdapterObservation::Error {
+                    code: LiveAdapterErrorCode::ProviderError,
+                    ..
+                })
+            ));
+        };
+        assert_duplicate_refused();
+        assert_eq!(
+            adapter
+                .turn_context_observations
+                .lock()
+                .unwrap()
+                .get(turn.adapter_key()),
+            Some(&original)
+        );
+        assert!(
+            lower(delta(" and after"), None).is_none(),
+            "the existing output continues"
+        );
+        adapter.mark_speech_boundary();
+        let second = lower(delta("Next"), None).expect("continuation starts");
+        adapter.note_deferred_output_start(&second);
+        assert_duplicate_refused();
+        assert!(adapter.seal_open_unmeasured_segments());
+        let seals = drain_unmeasured_seals(&adapter);
+        let [first, second] = seals.as_slice() else {
+            panic!("one seal per segment")
+        };
+        assert_eq!(first.output_id.as_deref(), Some("first-output"));
+        assert_eq!(first.context_observation_id.as_ref(), Some(&original));
+        assert_eq!(unmeasured_release_text(first), "Before and after");
+        assert!(second.start_deferred);
+        assert_eq!(unmeasured_release_text(second), "Next");
     }
 
     #[test]
@@ -27775,7 +28309,7 @@ mod tests {
     ))]
     mod promoted_turn_context_regression {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::Duration;
 
         use async_trait::async_trait;
@@ -27855,11 +28389,13 @@ mod tests {
             kind: PreparedRuntimeSessionCommitKind,
         }
 
-        /// Observe the real store boundary without manufacturing a checkpoint or
-        /// replacing any store write. The retained candidate and final exact
+        /// Observe real store boundaries. The retained candidate and final
         /// bytes distinguish a body-free promotion from receipt-only success.
+        /// The close regression can also refuse one snapshot before it lands.
+        #[derive(Default)]
         struct PromotionRecordingStore {
             inner: InMemoryRuntimeStore,
+            refuse_next_snapshot: AtomicBool,
             promotion: Mutex<Option<PromotionEvidence>>,
             entered: Notify,
             release: Notify,
@@ -27877,6 +28413,13 @@ mod tests {
                 request: PreparedRuntimeSessionCommit,
             ) -> Result<PreparedRuntimeSessionCommitResult, RuntimeStoreError> {
                 let kind = request.kind();
+                if kind == PreparedRuntimeSessionCommitKind::SnapshotOnly
+                    && self.refuse_next_snapshot.swap(false, Ordering::SeqCst)
+                {
+                    return Err(RuntimeStoreError::WriteFailed(
+                        "injected refusal of the playback settlement snapshot".into(),
+                    ));
+                }
                 if matches!(
                     kind,
                     PreparedRuntimeSessionCommitKind::ServiceTurnTerminal
@@ -28201,6 +28744,107 @@ mod tests {
             }
         }
 
+        /// The actor has already applied the close when the snapshot write
+        /// fails. Its eviction must not let the detached retry report a clean
+        /// replay while the store still holds the original target.
+        #[tokio::test]
+        async fn deferred_close_save_failure_keeps_the_durable_target_and_interrupts_replay() {
+            use crate::session_runtime::live_orchestration::{
+                DeferredCloseSettlementGiveUp, DeferredCloseSettlementOutcome,
+                settle_live_close_playback_deferred,
+            };
+            use meerkat_core::service::SessionService as _;
+
+            let store = Arc::new(PromotionRecordingStore::default());
+            let (service, runtime, id, _temp) =
+                Box::pin(super::materialized_member_session_with_store(store.clone())).await;
+            let channel = meerkat_live::LiveChannelId::new("failed-close-save");
+            runtime
+                .resolve_live_open_admission(&id, &channel, &super::deferred_settlement_identity())
+                .await
+                .unwrap();
+            let interaction = meerkat_core::InteractionId::new();
+            let target = service
+                .admit_live_assistant_playback_target(
+                    &id,
+                    channel.clone(),
+                    interaction,
+                    "response-a".into(),
+                    "item-a".into(),
+                    0,
+                )
+                .await
+                .expect("persist the pending target before closing");
+            let replay = runtime.begin_live_close_replay(&id, &channel).await;
+            assert!(replay.is_recorded());
+            runtime
+                .abandon_live_open_admission(&id, &channel)
+                .await
+                .unwrap();
+            runtime
+                .defer_live_close_settlement(&id, &channel)
+                .await
+                .unwrap();
+
+            store.refuse_next_snapshot.store(true, Ordering::SeqCst);
+            let outcome = tokio::time::timeout(
+                DEADLINE,
+                Box::pin(settle_live_close_playback_deferred(
+                    service.clone(),
+                    runtime.clone(),
+                    meerkat_live::LiveAdapterHost::new(Arc::new(meerkat_live::NoOpProjectionSink)),
+                    Vec::new(),
+                    id.clone(),
+                    channel.clone(),
+                    None,
+                    replay,
+                )),
+            )
+            .await
+            .expect("the failed save returns without waiting for a turn");
+            assert!(!store.refuse_next_snapshot.load(Ordering::SeqCst));
+            assert_eq!(
+                outcome,
+                DeferredCloseSettlementOutcome::GaveUp(
+                    DeferredCloseSettlementGiveUp::SettlementFailed
+                ),
+            );
+            assert_eq!(
+                super::close_replay_once_none_runs(&runtime, &id).await,
+                meerkat_runtime::SessionLiveCloseReplay::EndedOtherwise(
+                    meerkat_runtime::SessionLiveCloseReplayEnd::Interrupted,
+                ),
+            );
+            assert!(!service.has_live_session(&id).await.unwrap());
+            assert_eq!(
+                runtime.live_close_settlement_deferred_channels(&id).await,
+                vec![channel.clone()],
+            );
+            let persisted = store
+                .load_committed_whole_blob_snapshot(&LogicalRuntimeId::for_session(&id))
+                .await
+                .unwrap()
+                .expect("original committed snapshot survives the refusal");
+            assert_eq!(
+                persisted
+                    .session()
+                    .live_assistant_playback_target_for_channel(&channel),
+                Some(target),
+            );
+            assert!(
+                persisted
+                    .session()
+                    .live_assistant_playback_settlement(
+                        &channel,
+                        interaction,
+                        "response-a",
+                        "item-a",
+                        0,
+                    )
+                    .is_none()
+            );
+        }
+
         #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
         struct MirroredText {
             role: String,
@@ -28337,12 +28981,7 @@ mod tests {
         }
 
         async fn run_promoted_turn_context_regression(path: PromotionTurnPath) {
-            let store = Arc::new(PromotionRecordingStore {
-                inner: InMemoryRuntimeStore::new(),
-                promotion: Mutex::new(None),
-                entered: Notify::new(),
-                release: Notify::new(),
-            });
+            let store = Arc::new(PromotionRecordingStore::default());
             assert_eq!(
                 store.session_persistence_profile(),
                 RuntimeSessionPersistenceProfile::WholeBlobV1

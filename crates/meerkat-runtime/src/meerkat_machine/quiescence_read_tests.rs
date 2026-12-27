@@ -1397,7 +1397,7 @@ async fn a_deferred_live_close_settlement_reads_deferred_until_it_is_settled() {
 
 #[cfg(feature = "live")]
 #[tokio::test]
-async fn live_playback_owner_is_orphaned_only_outside_active_and_deferred_ownership() {
+async fn live_playback_owner_requires_current_lease_and_no_active_or_deferred_ownership() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, _comms) = registered_with_drain(&machine).await;
     let lease = machine
@@ -1410,12 +1410,24 @@ async fn live_playback_owner_is_orphaned_only_outside_active_and_deferred_owners
     let other_orphaned = || machine.live_playback_owner_is_orphaned(&lease, &other);
     assert!(orphaned().await, "cold open after loss of the provider");
 
+    let replacement = MeerkatMachine::ephemeral();
+    let stale = || replacement.live_playback_owner_is_orphaned(&lease, &channel);
+    assert!(!stale().await, "a missing registration proves nothing");
+    replacement
+        .register_session(session_id.clone())
+        .await
+        .expect("register the same session id with another lifecycle gate");
+    assert!(!stale().await, "same id, different registration");
+
+    let custody = machine.begin_live_close_replay(&session_id, &channel).await;
+    assert!(!custody.is_recorded(), "no channel was ever bound");
+    assert!(!orphaned().await, "unrecorded replay still owns playback");
+    custody.finish().await;
+    assert!(orphaned().await);
+
     assert!(resolve_live_open(&machine, &session_id, channel.as_str()).await);
     assert!(!orphaned().await, "the original channel is active");
-    assert!(
-        !other_orphaned().await,
-        "any active channel prevents repair"
-    );
+    assert!(!other_orphaned().await, "active channel blocks repair");
     machine
         .__begin_live_close_replay_for_test(&session_id, channel.as_str())
         .await
@@ -1438,41 +1450,11 @@ async fn live_playback_owner_is_orphaned_only_outside_active_and_deferred_owners
         .await
         .expect("record the outstanding settlement");
     assert!(!orphaned().await, "the settlement still owns this target");
-    assert!(
-        other_orphaned().await,
-        "deferral covers only its own channel"
-    );
+    assert!(other_orphaned().await, "deferral is channel-specific");
     machine
         .resolve_live_close_settlement(&session_id, &channel)
         .await
         .expect("resolve settlement");
-    assert!(orphaned().await);
-}
-
-#[cfg(feature = "live")]
-#[tokio::test]
-async fn live_playback_owner_is_orphaned_requires_current_lease_and_no_process_custody() {
-    let machine = Arc::new(MeerkatMachine::ephemeral());
-    let (session_id, _comms) = registered_with_drain(&machine).await;
-    let lease = machine
-        .acquire_live_open_lifecycle_lease(&session_id)
-        .await
-        .expect("hold the open lease");
-    let channel = meerkat_live::LiveChannelId::new("lost-playback");
-    let replacement = MeerkatMachine::ephemeral();
-    let stale = || replacement.live_playback_owner_is_orphaned(&lease, &channel);
-    assert!(!stale().await, "a missing registration proves nothing");
-    replacement
-        .register_session(session_id.clone())
-        .await
-        .expect("register the same session id with another lifecycle gate");
-    assert!(!stale().await, "same id, different registration");
-
-    let custody = machine.begin_live_close_replay(&session_id, &channel).await;
-    assert!(!custody.is_recorded(), "no channel was ever bound");
-    let orphaned = || machine.live_playback_owner_is_orphaned(&lease, &channel);
-    assert!(!orphaned().await);
-    custody.finish().await;
     assert!(orphaned().await);
 }
 

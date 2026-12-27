@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import logging
 import platform
-import shutil
 import subprocess
 import os
 import re
@@ -50,7 +49,7 @@ from .remote_deployment import RemoteDeploymentService, RemoteProductActionNotSe
 from .gcp_preflight import GcpPreflightService
 from .gcp_provisioning import GcpProvisioningService
 from .gcp_access import GcpAccessService
-from .gcp_transport import GcpIapTransport
+from .gcp_transport import GcpIapTransport, IapPathError, checked_iap_path
 from .ssh_profiles import configured_ssh_transport
 from .rehearsal import RehearsalService, StartNotAdmitted, start_request_fingerprint
 from .provider_settings import GuideProviderSettings, ProviderSettingsUnavailable, canonical_setup_provider
@@ -342,8 +341,16 @@ cloud_transport = None
 if gcp_preflight.command.available:
     cloud_home = gcp_preflight.command.environment.get("HOME", str(Path.home()))
     cloud_config = gcp_preflight.command.environment.get("CLOUDSDK_CONFIG", str(Path(cloud_home) / ".config/gcloud"))
-    cloud_transport = GcpIapTransport(gcp_provisioning.verify, gcp_access.host_keys, gcp_access.identity_file,
-        gcloud_executable=gcp_preflight.command.executable, cli_home=cloud_home, cli_config_directory=cloud_config)
+    try:
+        # Any future operation's identity file will be under this root.
+        checked_iap_path(gcp_access.root)
+        cloud_transport = GcpIapTransport(gcp_provisioning.verify, gcp_access.host_keys, gcp_access.identity_file,
+            gcloud_executable=gcp_preflight.command.executable, cli_home=cloud_home, cli_config_directory=cloud_config)
+    except IapPathError:
+        # Keep local setup usable. Block cloud preflight before it can offer a
+        # deployment without a transport. Never substitute another CLI context.
+        gcp_preflight.command.unavailable_reason = (
+            "Google Cloud deployment requires absolute paths without percent signs or tildes.")
 remote_deployment = RemoteDeploymentService(STUDIO_ROOT, guide, implementation, deployment,
     transport=configured_ssh_transport(), cloud_transport=cloud_transport)
 remote_deployment.cloud_removal_status = gcp_provisioning.lifecycle
@@ -552,11 +559,13 @@ async def local_requests(request: Request, call_next):
 
 
 def cloud_capability() -> dict:
-    binary = shutil.which("gcloud")
-    if not binary:
-        return {"available": False, "project": None, "reason": "The package includes Google Cloud CLI setup instructions."}
+    command = gcp_preflight.command
+    if not command.available:
+        return {"available": False, "project": None, "reason": command.unavailable_reason
+                or "The package includes Google Cloud CLI setup instructions."}
     try:
-        result = subprocess.run([binary, "config", "get-value", "project"], capture_output=True, text=True, timeout=5, check=False)
+        result = subprocess.run([command.executable, "config", "get-value", "project"], env=command.environment,
+                                capture_output=True, text=True, timeout=5, check=False)
         value = result.stdout.strip()
         project = value if result.returncode == 0 and value and value != "(unset)" else None
     except (OSError, subprocess.TimeoutExpired):

@@ -569,7 +569,7 @@
           "FILE:@@//meta/crates/meerkat-meta/Cargo.toml a2b12701edda683b6069bd1f2e89928d17d9ae252183377881fbdb2be29cd796",
           "FILE:@@//meta/crates/meta-extension-state/Cargo.toml 7039f6eb40cb1fdfda115306b60c8b11938a1cbb93cc4572556a97ac88785249",
           "FILE:@@//meta/crates/meta-store-conformance/Cargo.toml 343326e3c85024178c8bf0906c1af0a3336d8e7e6d71911bb66388826c335326",
-          "FILE:@@//connect/crates/meerkat-connect/Cargo.toml 40a84b60af89da94ced369a82fcefb2df616e3e3b10c970481b336beb3014aa5",
+          "FILE:@@//connect/crates/meerkat-connect/Cargo.toml 417dd6bffbf64dc96e65dd8195dc40829cca50f99529fad7c93bd0cb2be30a8e",
           "FILE:@@//connect/crates/meerkat-toolkit/Cargo.toml 46745619a230f18cc769f8a37bd0a6d8dde14e20cab09e77745d3bf204ae888e",
           "FILE:@@//connect/crates/toolkit-catalog/Cargo.toml 561c85bfd1b1b4b35aa5d655a8eb563b3e79da4fb3ad607be6ff2c0b205e71f6",
           "FILE:@@//connect/crates/toolkit-package/Cargo.toml 856d4222ca8d1fea76978d6ae42e96024b0f89e60eebbce8c9705e6a94440748",

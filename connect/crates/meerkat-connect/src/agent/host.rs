@@ -608,7 +608,12 @@ impl<'a> Session<'a> {
         terminal: &Terminal,
     ) -> Result<()> {
         match action {
-            prepare::AfterAcceptance::Wait => Ok(()),
+            prepare::AfterAcceptance::Wait => {
+                eprintln!(
+                    "To use the new offer, ask the agent to request it for your task. Check /list for an open access request, then use /review N with the candidate number."
+                );
+                Ok(())
+            }
             prepare::AfterAcceptance::Request => {
                 if self.catalog_at_last_task >= self.candidates.len() {
                     return Err("Missing accepted connector".into());
@@ -1056,6 +1061,11 @@ impl<'a> Session<'a> {
 pub(crate) async fn run(mut options: Options) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() || !io::stdout().is_terminal() {
         return Err("Run meerkat-connect agent from a trusted local terminal".into());
+    }
+    if options.model.trim().is_empty() {
+        return Err(
+            "Supply a non-empty model ID with --model. Check the value in this shell.".into(),
+        );
     }
     if let Some(node) = &mut options.node {
         *node = setup::node_executable(node)?;

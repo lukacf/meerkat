@@ -72,6 +72,12 @@ Continue only after `Ready in` prints the new directory. Keep that folder
 intact. For a single agent, [start Connect](#give-one-agent-a-tool-during-a-conversation)
 from there. To set up a team, continue with Forge.
 
+To identify the download later, run `./meta-forge --version` in that
+folder with CPython 3.12. It checks the unpacked files and the Guide and
+Meta SDK versions, then prints the paired release, platform and source
+commit without starting Forge. `./bin/meerkat-connect --version` shows
+the standalone CLI version, which can differ.
+
 ## Install the Forge shortcut
 
 Use a private desktop computer. Put `python3.12` on your path or export

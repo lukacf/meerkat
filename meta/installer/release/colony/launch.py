@@ -121,7 +121,10 @@ def private_home(root: Path, requested: Path | None) -> Path:
 
 
 def arguments(argv):
+    if argv == ["--version"]:
+        return argparse.Namespace(command="version")
     parser = argparse.ArgumentParser(prog="meta-forge", allow_abbrev=False,
+        epilog="Use ./meta-forge --version to show the downloaded release, platform and source commit.",
         description="Run './meta-forge serve --colony' for the local Guide and browser setup. "
                     "For a single agent, run './bin/meerkat-connect agent --help'.")
     parser.add_argument("command", choices=["serve"])
@@ -195,13 +198,28 @@ def check_programs(root, manifest):
     return programs
 
 
+def release_version(root, manifest):
+    from launchkit import guide_sdk
+
+    version = manifest["version"]
+    clients = metadata.distributions(name=guide_sdk.DISTRIBUTION, path=[str(root / "python")])
+    if (guide_sdk.declared_core_version() != version or guide_sdk.SELECTED_VERSION != version
+            or [client.version for client in clients] != [version]):
+        raise ValueError("The Guide and bundled Meta SDK must match the downloaded release.")
+    return version
+
+
 def run(args):
     root = Path(__file__).absolute().parent
     manifest = verify_bundle(root)
     # Isolated Python excludes caller and site packages. Do not process any
     # startup hooks when adding the verified dependencies.
     sys.path.extend([str(root), str(root / "python")])
-    from launchkit import bootstrap, guide_sdk
+    if args.command == "version":
+        version = release_version(root, manifest)
+        print(f"Meerkat Connect and Forge {version} ({manifest['target']}, {manifest['commit']})")
+        return
+    from launchkit import bootstrap
     from launchkit.cli.commands.host import child_environment
     from launchkit.startup_state import configure_saved_state_root
 
@@ -220,11 +238,7 @@ def run(args):
     route = guide_inputs(args.guide_host)
     if args.find_reads is not None and not local_team.valid_model_id(args.find_reads):
         raise ValueError("Choose one model ID for Connect research.")
-    version = manifest["version"]
-    clients = metadata.distributions(name=guide_sdk.DISTRIBUTION, path=[str(root / "python")])
-    if (guide_sdk.declared_core_version() != version or guide_sdk.SELECTED_VERSION != version
-            or [client.version for client in clients] != [version]):
-        raise ValueError("The Guide and bundled Meta SDK must match the downloaded release.")
+    version = release_version(root, manifest)
     home = private_home(root, args.home)
     os.environ["META_FORGE_HOME"] = str(home)
     os.environ["META_FORGE_PORT"] = str(args.port)

@@ -134,7 +134,7 @@ def arguments(argv):
                         help="check the download and install Meerkat Forge in your applications menu, then exit")
     parser.add_argument("--prepare-only", action="store_true", help="check the download without starting a team")
     parser.add_argument("--home", type=Path, help="private state folder (default: ~/.local/share/meerkat/forge-colony)")
-    parser.add_argument("--port", type=int, default=8787, help="loopback port (default: 8787)")
+    parser.add_argument("--port", type=int, help="pin a loopback port (browser default: 8787 or a free port)")
     # The download must verify launchkit before importing any of it.
     parser.add_argument("--guide-host", nargs=4, metavar=("FILE", "PROVIDER", "MODEL", "REALM:BINDING"),
                         help="pin the Guide to a private Linux host config and named binding")
@@ -150,7 +150,7 @@ def arguments(argv):
         if args.terminal or args.find_reads is not None or args.inherit_provider_env:
             parser.error("Install the browser shortcut without terminal review or shell credentials.")
         args.prepare_only = True
-    if not 1 <= args.port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("Choose a port from 1 to 65535.")
     if (args.web_search or args.exa_search) and not args.find_reads:
         parser.error("Use --find-reads MODEL before enabling public search.")
@@ -241,7 +241,10 @@ def run(args):
     version = release_version(root, manifest)
     home = private_home(root, args.home)
     os.environ["META_FORGE_HOME"] = str(home)
-    os.environ["META_FORGE_PORT"] = str(args.port)
+    if args.port is None:
+        os.environ.pop("META_FORGE_PORT", None)
+    else:
+        os.environ["META_FORGE_PORT"] = str(args.port)
     configure_saved_state_root(home)
     os.chdir(root)
     if browser and not args.prepare_only:

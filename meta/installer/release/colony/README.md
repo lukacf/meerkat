@@ -94,6 +94,14 @@ Keep the unpacked directory and Python installation in place. The shortcut
 uses both on every launch. If a file changed or an extra file appeared,
 unpack a fresh copy of the verified archive and install the shortcut again.
 
+Forge tries local port 8787 first. If another application uses it, Forge
+opens the browser on a free local port. To require a particular port, add
+`--port 8910` to the install command, substituting your port. If a pinned
+shortcut stops opening, run `./meta-forge serve --colony --port 8910`
+with that same port to see the startup error. To restore automatic selection,
+quit Forge and reinstall the shortcut without a port. The
+`--prepare-only` check does not start the browser server.
+
 If the shortcut fails to open, run `./meta-forge serve --colony --prepare-only`
 from the extracted folder in a terminal. This checks the installation
 without starting a team. Look for `Prepared Core/Meta` and the release

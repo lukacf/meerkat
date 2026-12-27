@@ -145,8 +145,9 @@ async def serve_command(context):
                    "Forge uses the keys saved in its Guide settings; add --inherit-provider-env to forward them.")
         context.output.note("Not forwarding " + ", ".join(withheld) + " from this shell to Forge. " + message)
     if args.colony:
-        argv = [sys.executable, "-B", "-I", "-m", "launchkit.source_colony",
-                "--port", str(default_port(environment))]
+        argv = [sys.executable, "-B", "-I", "-m", "launchkit.source_colony"]
+        if environment.get("META_FORGE_PORT") or environment.get("MOBKIT_LAUNCH_PORT"):
+            argv.extend(["--port", str(default_port(environment))])
         if args.prepare_only:
             argv.append("--prepare-only")
         if args.terminal:

@@ -65,6 +65,14 @@ place. The shortcut checks the original Git revision and native programs
 each time it starts Forge. Install it again after changing the checkout or
 moving Git.
 
+Forge tries local port 8787 first. If another application uses it, Forge
+opens the browser on a free local port. To require a particular port, add
+`--port 8910` to the install command, substituting your port. If a pinned
+shortcut stops opening, run `./meta/installer/meta-forge serve --colony --port 8910`
+with that same port to see the startup error. To restore automatic selection,
+quit Forge and reinstall the shortcut without a port. Also unset
+`META_FORGE_PORT` and `MOBKIT_LAUNCH_PORT` in that shell.
+
 Set your desktop to open local HTML files in your browser. On Linux, Forge
 uses `xdg-open` or, when it is missing, `gio open`. If the file opens in
 an editor, close it without sharing or saving it, change the default

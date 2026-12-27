@@ -478,19 +478,31 @@ class _Starting:
 class BrowserColony:
     def __init__(self, client: ColonyClient):
         self._client = client
+        # Acquire admission before the state lock. Keep FIFO admission for
+        # the whole setup exchange so a later deploy cannot pass a cancel.
+        self._closed = False
+        self._admission = asyncio.Lock()
         self._lock = asyncio.Lock()
+        self._setup: tuple[str, str] | None = None
         self._reviews: dict[str, _Review] = {}
         self._starting: dict[str, _Starting] = {}
         self._stopping: dict[str, asyncio.Task] = {}
         self._failed_stops: set[str] = set()
 
+    def _ensure_open(self):
+        if self._closed:
+            raise HTTPException(409, "Reopen Forge to manage your colonies.")
+
     async def close(self):
-        async with self._lock:
+        async with self._admission, self._lock:
+            self._closed = True
             stops = list(self._stopping.values())
             for task in stops:
                 task.cancel()
             await asyncio.gather(*stops, *(review.plan.close() for review in self._reviews.values()),
                                  return_exceptions=True)
+            # A task cancelled before its first step never runs its finally.
+            self._stopping.clear()
             self._reviews.clear()
 
     async def _stop(self, store, digest, launch, instance):
@@ -565,7 +577,8 @@ class BrowserColony:
             selection = removal_selection(request, await request.body() if request.method == "POST" else b"")
         except (ValueError, TypeError, RecursionError):
             raise HTTPException(422, "Choose one saved colony provider key to remove.") from None
-        async with self._lock:
+        async with self._admission, self._lock:
+            self._ensure_open()
             if guard_colony_request(request) is not None:
                 raise HTTPException(403, "Reopen Forge to manage your saved colony keys.")
             try:
@@ -584,7 +597,8 @@ class BrowserColony:
                 raise HTTPException(409, "Could not confirm the saved colony keys. Refresh before trying again.") from None
 
     async def providers(self, store, identity, data):
-        async with self._lock:
+        async with self._admission, self._lock:
+            self._ensure_open()
             version, digest = data["version"], data["sha256"]
             team = await asyncio.to_thread(_select, store, identity, version, digest)
             if "provider" not in data:
@@ -613,6 +627,7 @@ class BrowserColony:
                                   for row in settings["providers"]]}
 
     async def request(self, store, identity, data):
+        self._ensure_open()
         if not data:
             history = await asyncio.to_thread(_launches, store, identity)
             return {"deployments": [{"version": version, "sha256": digest} for version, digest in history]}
@@ -623,13 +638,45 @@ class BrowserColony:
             history = await asyncio.to_thread(_launches, store, identity)
             await self._running(store, digest, history.get((version, digest), []), data["instance"])
             return await self._client.control(digest, data["command"], data["instance"])
-        async with self._lock:
-            history = await asyncio.to_thread(_launches, store, identity)
-            launches = history.get((version, digest), [])
-            answer = await self._act(store, identity, version, digest, launches, data)
-            return {"version": version, "sha256": digest, **answer}
+        selection = {"version": version, "sha256": digest}
+        action = data.get("action")
+        pending = self._setup
+        if (pending and action in (None, "stop", "stop_for_setup")
+                and identity != pending[0] and digest != pending[1]):
+            # Keep our place ahead of a queued close if the exchange ends
+            # while we wait for another poll. A replacement setup needs a
+            # fresh admission check.
+            async with self._lock:
+                if self._setup is pending or self._setup is None:
+                    answer = await self._act(store, identity, version, digest, data)
+                    return {**selection, **answer}
 
-    async def _act(self, store, identity, version, digest, launches, data):
+        async with self._admission:
+            if action == "setup":
+                self._setup = (identity, digest)
+            try:
+                async with self._lock:
+                    answer = await self._act(store, identity, version, digest, data)
+                    if not isinstance(answer, _Review):
+                        return {**selection, **answer}
+                    review = answer
+                try:
+                    reply = await review.plan.setup(data["command"])
+                except ColonyError:
+                    if not review.plan.closed:
+                        raise  # An explicit refusal leaves the planner usable.
+                    raise HTTPException(502, "Forge could not confirm the setup outcome. "
+                                        "Check the current status before continuing.") from None
+                return {**selection, **review.view(), "result": reply["result"]}
+            finally:
+                # Admission still excludes every other setup. No await on
+                # cancellation, even when an unrelated host is still polling.
+                self._setup = None
+
+    async def _act(self, store, identity, version, digest, data) -> dict | _Review:
+        self._ensure_open()
+        history = await asyncio.to_thread(_launches, store, identity)
+        launches = history.get((version, digest), [])
         action = data.get("action")
         review = self._reviews.get(identity)
         if data.get("view") == "deployment":
@@ -694,8 +741,7 @@ class BrowserColony:
             if name in _PACKAGE_PREVIEWS or name in _PACKAGE_REVIEWS:
                 if (await self._status(store, digest, launches))["status"] not in _INACTIVE:
                     raise DraftConflict("Check the existing host before reviewing software.")
-            reply = await review.plan.setup(data["command"])
-            return {**review.view(), "result": reply["result"]}
+            return review
 
         # A second Guide can compile to the same team. Its operator may have
         # started that host while this review was open.

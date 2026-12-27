@@ -951,7 +951,7 @@ function requestedScope(hint, optional, addition) {
     !Object.hasOwn(row, "operator_reviewed") || row.operator_reviewed === true)) return missing[0];
 }
 
-function ServiceEditor({ services, project, request, busy, onReady, requestedRead: handoff, chosenProposal, setChosenProposal }) {
+function ServiceEditor({ services, project, request, refresh, busy, onReady, requestedRead: handoff, chosenProposal, setChosenProposal }) {
   const [drafts, setDrafts] = useState({});
   const [inventory, setInventory] = useState(null);
   const [packageReview, setPackageReview] = useState(null);
@@ -966,6 +966,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   const [notice, setNotice] = useState("");
   const [checking, setChecking] = useState(false);
   const [uncertain, setUncertain] = useState(false);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
   const alert = useRef(null);
   const { authorized, destination_sha256, interrupted, additions_sha256 = [] } = services;
   const saved = savedSourceSummary(services);
@@ -995,13 +996,38 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   const skip = !required.length && !optional.some(row => drafts[scopeKey(row)]?.kind);
   const accounts = valid && authorized ? services.servers.map(server =>
     ({ server, step: slackSecretStep(services.account_targets?.[server]) })) : [];
-  const ready = valid && authorized === true && services.ready === true && !creating && !adding && !uncertain && !checking &&
+  const ready = valid && authorized === true && services.ready === true && !creating && !adding && !uncertain && !needsRefresh && !checking &&
     accounts.every(({ step }) => step !== "set" && step !== "unknown");
   useLayoutEffect(() => { onReady(ready); }, [ready, onReady]);
   useEffect(() => { if (error) alert.current?.focus(); }, [error]);
 
-  async function run(command, accept) {
+  function clearSources() {
+    setChosenProposal(null);
+    setReviewedProposal(null);
+    setPrepared(null);
+    setInventory(null);
+    setDrafts({});
+    setEditing(false);
+  }
+
+  async function checkSetup() {
     if (busy || checking) return;
+    setChecking(true);
+    try {
+      // Observe this revision through the normal status check. Never repeat
+      // the command or infer approval from a lost reply.
+      await refresh();
+      setNeedsRefresh(false);
+      setError("");
+    } catch (failure) {
+      setError(failure.status === 403 ? failure.message : "Forge could not verify this setup. Check again before continuing.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function run(command, accept) {
+    if (busy || checking || needsRefresh) return;
     setError("");
     setNotice("");
     setChecking(true);
@@ -1009,19 +1035,14 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
     setPackageReview(null);
     setFinderReview(null);
     if (["inspect", "discover"].includes(command.action)) setInventory(null);
+    let received = false;
     try {
       const result = await request(command);
+      received = true;
       accept?.(result);
       if (["finder_preview", "finder_select", "finder_draft", "finder_packages", "finder_installed_draft"].includes(command.action))
         setFinderReview(result?.finder);
-      if (command.action === "authorize" || command.action === "skip") {
-        setChosenProposal(null);
-        setReviewedProposal(null);
-        setPrepared(null);
-        setInventory(null);
-        setDrafts({});
-        setEditing(false);
-      }
+      if (command.action === "authorize" || command.action === "skip") clearSources();
       if (command.action === "account") {
         if (command.command !== "verify_inputs") setUncertain(false);
         setNotice(result?.message ?? "");
@@ -1031,6 +1052,16 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
       // reply leaves the displayed phase stale until we check the account.
       if (command.action === "account") setUncertain(true);
       if (command.action === "authorize") setPrepared(null);
+      // A host refusal or a local preview validation error leaves the form
+      // editable. An interrupted exchange may already have changed the host.
+      if (!received && refresh && !(failure.status >= 400 && failure.status < 500)) {
+        setNeedsRefresh(true);
+        // A discarded slot can reopen in the same editor and host epoch.
+        if (command.action === "skip") clearSources();
+        else setPrepared(null);
+        setError("Forge could not confirm the host’s response. Check setup status before continuing.");
+        return;
+      }
       setError(failure.message || "The host could not confirm this action. Check the setup again.");
     } finally {
       setChecking(false);
@@ -1090,7 +1121,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   if (!valid) return <p role="alert">The proposed services don’t match this team’s optional reads.
     Cancel setup and reopen the current saved plan.</p>;
   return <section className="colony-services" aria-label="Service setup">
-    <fieldset disabled={busy || checking}>
+    <fieldset disabled={busy || checking || needsRefresh}>
       {(!authorized || adding) && !prepared && <>
         {adding && addition.retry_sha256 && <p role="alert">A service update was interrupted.
           Re-enter the same sources and approve them again to recover update SHA-256 <code>{addition.retry_sha256}</code>.</p>}
@@ -1188,5 +1219,6 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
     {checking && <p role="status">Waiting for the host…</p>}
     {notice && <p role="status">{notice}</p>}
     {error && <p ref={alert} role="alert" tabIndex={-1}>{error}</p>}
+    {needsRefresh && <Action disabled={busy || checking} onClick={checkSetup}>Check setup status</Action>}
   </section>;
 }

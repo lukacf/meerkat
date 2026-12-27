@@ -87,7 +87,7 @@ function ModelAccess({ view, save, busy, onReview }) {
   </>;
 }
 
-function DeployReview({ plan, file, status, setup, busy, onDeploy, requestedRead }) {
+function DeployReview({ plan, file, status, setup, refresh, busy, onDeploy, requestedRead }) {
   const [authorized, setAuthorized] = useState(false);
   const { required, optional, saved_sources } = status.services;
   const hasServices = required.length > 0 || optional?.length > 0 || !!status.services.addition || status.services.extend_members?.length > 0 ||
@@ -99,7 +99,7 @@ function DeployReview({ plan, file, status, setup, busy, onDeploy, requestedRead
       studioAvailable={status.services.allow_studio === true} />
     {hasServices
       ? <ColonyServices requestedRead={requestedRead} services={status.services} project={plan.project.slug}
-          request={setup} busy={busy} onReady={setAuthorized} />
+          request={setup} refresh={refresh} busy={busy} onReady={setAuthorized} />
       : <p>This team does not request any service reads.</p>}
     <section className="colony-decision" aria-label="Startup approval">
       <h3>Deploy on this computer</h3>
@@ -281,6 +281,8 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
       }
       if (body?.action === "control") return value;
       const next = checkColonyStatus(value, version, file, body?.command);
+      if (body?.action === "setup" && (next.status !== "review" || body.review_id !== next.review_id))
+        throw new Error("The startup review changed. Check the new review before continuing.");
       if (!management && body?.action !== "cancel" && ["idle", "failed", "stopped", "unconfirmed"].includes(next.status))
         setProviders(checkColonyProviders(await send(null, true), version, file));
       else setProviders(null);
@@ -288,12 +290,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
         setRequestedRead(undefined);
       // Keep the temporary account inventory in the requesting form only.
       setStatus(body?.command?.action === "lookup_account" ? { ...next, result: undefined } : next);
-      if (body?.action === "setup") {
-        if (next.status !== "review" || body.review_id !== next.review_id)
-          throw new Error("The startup review changed. Check the new review before continuing.");
-        return next.result;
-      }
-      return next;
+      return body?.action === "setup" ? next.result : next;
     } finally {
       if (pending.current === controller) {
         pending.current = null;
@@ -392,7 +389,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
       {operation === "plan" && <p role="status">Preparing the host review…</p>}
       {operation === "deploy" && <p role="status">Sending your deployment approval…</p>}
       {reviewing ? <DeployReview key={reviewId} plan={plan} file={file} status={status}
-        busy={busy} setup={setup} requestedRead={requestedRead} onDeploy={() => update({ action: "deploy", review_id: reviewId })} />
+        busy={busy} setup={setup} refresh={transact} requestedRead={requestedRead} onDeploy={() => update({ action: "deploy", review_id: reviewId })} />
         : status?.status === "running"
           ? <RunningColony key={instance} instance={instance} teamSha256={file.portable_team_sha256} detail={status.detail} control={control} busy={busy}
             guideId={guideId} version={version} onNewRevision={setCurrentVersion}

@@ -21,8 +21,13 @@ def _folder(path: Path):
         raise ValueError("Choose an absolute applications directory.")
     path.mkdir(mode=0o700, exist_ok=True, parents=True)
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise ValueError("Use an owned applications directory that other users cannot modify.")
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError(f"Use an applications directory you own without a symbolic link at {str(path)!r}.")
+    if info.st_mode & 0o022:
+        raise ValueError(
+            f"The applications directory {str(path)!r} has mode {stat.S_IMODE(info.st_mode):04o}. "
+            "Remove write access for the group and others before installing the shortcut."
+        )
 
 
 def _publish(path: Path, content: str, *, header: str):
@@ -107,21 +112,28 @@ def _mac(command):
 
 def install_shortcut(args, command: list[str], home: Path):
     """Only trusted launcher arguments belong here. Never copy the shell environment."""
-    environment = [f"META_FORGE_HOME={home}", f"META_FORGE_PORT={args.port}"]
+    environment = [f"META_FORGE_HOME={home}"]
     # A desktop launch may not inherit the installer's Node search path.
     # Retain only the executable. No package code or version probe runs here.
     search = os.pathsep.join(folder for folder in os.get_exec_path() if os.path.isabs(folder))
     node = shutil.which("node", path=search) if search else None
     if node:
         selected = os.path.realpath(node)
-        if selected.isprintable() and "=" not in selected:
+        if selected.isprintable():
             environment.append(f"MEERKAT_COLONY_NODE={selected}")
-    command = [*command, "--port", str(args.port)]
+    command = list(command)
+    if args.port is not None:
+        environment.append(f"META_FORGE_PORT={args.port}")
+        command.extend(["--port", str(args.port)])
     if args.guide_host is not None:
         environment.append(f"XDG_CONFIG_HOME={os.environ['XDG_CONFIG_HOME']}")
         command.extend(["--guide-host", *args.guide_host])
     if args.colony_config is not None:
         command.extend(["--colony-config", str(args.colony_config)])
+    if "=" in command[0]:
+        # env treats an executable containing '=' as another assignment.
+        # Keep the exact interpreter (including venv links) and all arguments positional.
+        command = ["/bin/sh", "-c", 'exec "$@"', "forge", *command]
     command = ["/usr/bin/env", *environment, *command]
     if any(not value.isprintable() for value in command):
         raise ValueError("Use paths without control characters for the Forge shortcut.")

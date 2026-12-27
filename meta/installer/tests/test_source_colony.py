@@ -15,6 +15,19 @@ from launchkit.guide import BROWSER_GUIDANCE, LOCAL_COLONY_GUIDANCE, TERMINAL_GU
 from test_game_studio_guide import IDEA, answer, studio
 
 
+@pytest.mark.parametrize("settings, expected", [
+    ({}, []), ({"META_FORGE_PORT": "8787"}, ["--port", "8787"]),
+    ({"MOBKIT_LAUNCH_PORT": "9012"}, ["--port", "9012"]),
+])
+async def test_shortcut_pins_only_configured_ports(settings, expected):
+    calls = []
+    result = await cli(["serve", "--colony", "--install-shortcut"], environ={"PATH": "/bin", **settings},
+                       executor=lambda *args: calls.append(args))
+    assert result.code == 0, result.text
+    (_, args, _), = calls
+    assert args[5:] == [*expected, "--install-shortcut"]
+
+
 @pytest.mark.parametrize("search", ["--web-search", "--exa-search"])
 async def test_serve_colony_uses_private_launcher_and_cli_environment(tmp_path, search):
     calls = []

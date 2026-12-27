@@ -168,7 +168,7 @@ def main():
     parser.add_argument("--install-shortcut", action="store_true")
     parser.add_argument("--installed-git", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--installed-build", nargs=4, help=argparse.SUPPRESS)
-    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--port", type=int)
     add_guide_host(parser)
     parser.add_argument("--colony-config", type=Path)
     parser.add_argument("--find-reads")
@@ -180,7 +180,7 @@ def main():
         parser.error("Install the Forge shortcut again to select Git.")
     if args.colony_config is not None and (not args.colony_config.is_absolute() or not args.colony_config.is_file()):
         parser.error("Choose an existing local model configuration for the colony.")
-    if not 1 <= args.port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("Choose a port from 1 to 65535.")
     if ((args.find_reads is not None and not valid_model_id(args.find_reads))
             or (args.web_search or args.exa_search) and not args.find_reads):

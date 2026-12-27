@@ -6,18 +6,21 @@ import argparse
 import asyncio
 from concurrent.futures import Future
 from dataclasses import dataclass
+import errno
 import hashlib
 import os
 from pathlib import Path
 import re
 import shlex
 import signal
+import socket
 import sys
 from threading import Lock
 
 from fastapi import HTTPException, Request
 
 from .blueprint import ID, parse_blueprint_json
+from .cli.client import DEFAULT_PORT
 from .meta_host_startup import ExactFile
 from .portable_team import UnsupportedTeam, export_team
 from .projects import DraftConflict
@@ -299,7 +302,20 @@ async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, co
             terminal.finish(team)
 
 
-async def serve(operator: Path | ExactFile, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None,
+def _browser_listener(port: int | None) -> socket.socket:
+    # Keep the selected socket through startup. Checking availability and
+    # binding again could give a different application the browser handoff.
+    try:
+        return socket.create_server(("127.0.0.1", DEFAULT_PORT if port is None else port))
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        if port is not None:
+            raise ValueError(f"Local port {port} is already in use. Choose another --port or omit it.") from error
+    return socket.create_server(("127.0.0.1", 0))
+
+
+async def serve(operator: Path | ExactFile, config: Path | None, port: int | None, read_catalog: tuple[Path, str] | None = None,
                 playtest_runner: Path | None = None, find_reads: str | None = None, web_search: bool = False,
                 exa_search: bool = False, *, colony_env: dict[str, str] | None = None,
                 browser_mode: bool = False):
@@ -309,8 +325,10 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int, read
     import uvicorn
     from .server import STUDIO_ROOT, app
 
-    http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, proxy_headers=False,
-                                         access_log=False, log_level="warning", timeout_graceful_shutdown=20))
+    def server_for(selected_port):
+        return uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=selected_port, proxy_headers=False,
+                                             access_log=False, log_level="warning", timeout_graceful_shutdown=20))
+
     if browser_mode:
         if any((read_catalog, playtest_runner, find_reads, web_search, exa_search)):
             raise ValueError("These setup options require the terminal operator.")
@@ -319,40 +337,47 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int, read
         from .colony_client import ColonyClient, ColonyError
         from .server import architect
 
-        client = ColonyClient(STUDIO_ROOT, operator, config, colony_env=colony_env)
-        try:
-            models = await client.guide_models()
-        except ColonyError:
-            # Older hosts can still manage deployments. Never substitute a
-            # different model for a saved selection we cannot check.
-            models = {}
-        session = ColonyBrowserSession(port, STUDIO_ROOT)
-        host = BrowserColony(client)
-        architect.guide_model_choices = models
-        app.state.colony_browser = session
-        app.state.browser_colony = host
+        with _browser_listener(port) as listener:
+            port = listener.getsockname()[1]
+            colony_env["META_FORGE_PORT"] = str(port)
+            http = server_for(port)
+            client = ColonyClient(STUDIO_ROOT, operator, config, colony_env=colony_env)
+            try:
+                models = await client.guide_models()
+            except ColonyError:
+                # Older hosts can still manage deployments. Never substitute a
+                # different model for a saved selection we cannot check.
+                models = {}
+            session = ColonyBrowserSession(port, STUDIO_ROOT)
+            host = BrowserColony(client)
+            architect.guide_model_choices = models
+            app.state.colony_browser = session
+            app.state.browser_colony = host
 
-        def browser_opened(task):
-            # Failure to open the browser must not leave an inaccessible server.
-            if not task.cancelled() and task.exception() is not None:
-                http.should_exit = True
+            def browser_opened(task):
+                # Failure to open the browser must not leave an inaccessible server.
+                if not task.cancelled() and task.exception() is not None:
+                    http.should_exit = True
 
-        opening = asyncio.create_task(session.open_when_ready(http))
-        opening.add_done_callback(browser_opened)
-        try:
-            await http.serve()
-            if opening.done():
-                await opening
-        finally:
-            opening.cancel()
-            await asyncio.gather(opening, return_exceptions=True)
-            session.close()
-            del app.state.colony_browser
-            del app.state.browser_colony
-            architect.guide_model_choices = None
-            await host.close()
+            opening = asyncio.create_task(session.open_when_ready(http))
+            opening.add_done_callback(browser_opened)
+            try:
+                await http.serve(sockets=[listener])
+                if opening.done():
+                    await opening
+            finally:
+                opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
+                session.close()
+                del app.state.colony_browser
+                del app.state.browser_colony
+                architect.guide_model_choices = None
+                await host.close()
         return
 
+    if port is None:
+        port = DEFAULT_PORT
+    http = server_for(port)
     terminal = Terminal(Finder.selected(find_reads, web_search, exa_search))
     app.state.local_team_terminal = terminal
     print(f"Open http://127.0.0.1:{port} and review a saved team. Leave this terminal open.", flush=True)

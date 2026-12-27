@@ -274,32 +274,37 @@ async def test_browser_server_exits_on_quit_or_failed_desktop_launch(tmp_path, m
     import uvicorn
     from launchkit import local_team, server
 
-    # Bind an ephemeral loopback port before handing the socket to Uvicorn.
-    # Leave shared Guide owners outside this short-lived server's lifespan.
+    # Block the preferred port. The browser must receive the origin of
+    # the actual loopback socket, including when another app owns the default.
     ticket = asyncio.get_running_loop().create_future()
     serve = uvicorn.Server.serve
 
-    async def serve_bound(http):
+    async def serve_bound(http, *, sockets):
         http.config.lifespan = "off"
-        await serve(http, sockets=[listener])
+        await serve(http, sockets=sockets)
 
     async def desktop(path):
-        ticket.set_result(re.search(r"#forge-colony=([A-Za-z0-9_-]{43})", path.read_text())[1])
+        match = re.search(r"(http://127[.]0[.]0[.]1:[0-9]+)/#forge-colony=([A-Za-z0-9_-]{43})", path.read_text())
+        ticket.set_result(match.groups())
         return desktop_available
 
     monkeypatch.setattr(server, "STUDIO_ROOT", tmp_path)
     monkeypatch.setattr(uvicorn.Server, "serve", serve_bound)
     monkeypatch.setattr(browser, "_open_file", desktop)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-        origin = f"http://127.0.0.1:{port}"
-        serving = asyncio.create_task(local_team.serve(tmp_path / "unused", None, port, browser_mode=True))
+    with socket.create_server(("127.0.0.1", 0)) as occupied:
+        port = occupied.getsockname()[1]
+        monkeypatch.setattr(local_team, "DEFAULT_PORT", port)
+        with pytest.raises(ValueError, match="already in use"):
+            await local_team.serve(tmp_path / "unused", None, port, browser_mode=True)
+        assert not ticket.done()
+        serving = asyncio.create_task(local_team.serve(tmp_path / "unused", None, None, browser_mode=True))
         try:
             async with asyncio.timeout(10):
                 if desktop_available:
+                    origin, code = await ticket
+                    assert origin != f"http://127.0.0.1:{port}"
                     async with httpx.AsyncClient(base_url=origin, trust_env=False, headers={"Origin": origin}) as api:
-                        session = await api.post(SESSION, headers={HEADER: await ticket})
+                        session = await api.post(SESSION, headers={HEADER: code})
                         token = session.json()["session"]
                         result = await api.post(QUIT, headers={HEADER: token}, json={})
                         assert result.status_code == 200 and result.json() == {"quitting": True}

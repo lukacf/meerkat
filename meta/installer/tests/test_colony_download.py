@@ -197,7 +197,7 @@ def test_prepare_only_selects_colony_and_leaves_provider_inheritance_off(launche
     state = tmp_path / "state"
     args = launcher.arguments(["serve", "--colony", "--prepare-only", "--home", str(state)])
     assert args.colony and args.prepare_only and args.home == state
-    assert args.port == 8787 and not args.inherit_provider_env
+    assert args.port is None and not args.inherit_provider_env
     assert not state.exists()
 
 
@@ -390,7 +390,7 @@ def test_prebuilt_browser_launch_uses_verified_runtime_without_tty(launcher, bun
         calls.append("install")
 
     async def serve(pin, config, port, **kw):
-        assert pin.path == root / "bin/meerkat-colony" and config is None and port == 8787
+        assert pin.path == root / "bin/meerkat-colony" and config is None and port is None
         assert kw["browser_mode"] and "OPENAI_API_KEY" not in kw["colony_env"]
         calls.append("serve")
 

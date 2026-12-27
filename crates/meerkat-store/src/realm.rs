@@ -626,19 +626,20 @@ impl RealmLeaseGuard {
     fn end_record(&self) {
         let finished = self.end.end(self.end_wait);
         let path = &self.lease_path;
-        let directory = path.parent().expect("lease directory");
-        let result = if finished {
-            with_realm_mutation(directory, || self.end.remove_owned(path))
-        } else {
-            // A blocked publisher may itself hold the directory lock.
-            // Never wait for that same operation again after the deadline.
-            // It also tests ended before leaving its critical section.
-            realm_mutation_lock(directory).and_then(|lock| match lock.try_lock() {
-                Ok(()) => self.end.remove_owned(path),
-                Err(std::fs::TryLockError::WouldBlock) => Ok(()),
-                Err(std::fs::TryLockError::Error(e)) => Err(e),
-            })
-        };
+        let result = lease_record_directory(path).and_then(|directory| {
+            if finished {
+                with_realm_mutation(directory, || self.end.remove_owned(path))
+            } else {
+                // A blocked publisher may itself hold the directory lock.
+                // Never wait for that same operation again after the deadline.
+                // It also tests ended before leaving its critical section.
+                realm_mutation_lock(directory).and_then(|lock| match lock.try_lock() {
+                    Ok(()) => self.end.remove_owned(path),
+                    Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+                    Err(std::fs::TryLockError::Error(e)) => Err(e),
+                })
+            }
+        });
         if let Err(error) = result {
             tracing::warn!(lease = %path.display(), %error, "could not release realm lease");
         }
@@ -766,13 +767,30 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+// The temporary file and mutation lock must use the record's own directory.
+fn lease_record_directory(path: &Path) -> std::io::Result<&Path> {
+    path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "realm lease record has no parent directory",
+        )
+    })
+}
+
+fn with_lease_mutation<T>(
+    path: &Path,
+    op: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    with_realm_mutation(lease_record_directory(path)?, op)
+}
+
 /// Write `record` to a fresh temporary file beside the lease record at
 /// `path` and return that file's path. Nothing is published: the record at
 /// `path` changes only when the temporary file is renamed onto it.
 fn write_lease_temporary(path: &Path, record: &RealmLeaseRecord) -> Result<PathBuf, StoreError> {
     use std::io::Write;
     let payload = serde_json::to_vec_pretty(record).map_err(StoreError::Serialization)?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = lease_record_directory(path)?;
     let tmp = parent.join(format!(".lease.tmp.{}", Uuid::now_v7()));
     let mut file = std::fs::File::create_new(&tmp).map_err(StoreError::Io)?;
     if let Err(error) = file.write_all(&payload).and_then(|()| file.sync_all()) {
@@ -804,7 +822,7 @@ async fn write_lease_record(
     path: &Path,
     record: &RealmLeaseRecord,
 ) -> Result<same_file::Handle, StoreError> {
-    tokio::fs::create_dir_all(path.parent().expect("lease directory"))
+    tokio::fs::create_dir_all(lease_record_directory(path)?)
         .await
         .map_err(StoreError::Io)?;
     let target = path.to_owned();
@@ -814,7 +832,7 @@ async fn write_lease_record(
     let (tmp, holder, _guard) = tokio::task::spawn_blocking(move || {
         let tmp = PreparedLease(write_lease_temporary(&target, &initial)?);
         let holder = live_lease_handle(&tmp.0)?;
-        let lock = acquire_realm_mutation(target.parent().expect("lease directory"))?;
+        let lock = acquire_realm_mutation(lease_record_directory(&target)?)?;
         Ok::<_, StoreError>((tmp, holder, lock))
     })
     .await??;
@@ -898,7 +916,7 @@ fn publish_lease_heartbeat(
         return;
     };
     let mut consumed = false;
-    let result = with_realm_mutation(path.parent().expect("lease directory"), || {
+    let result = with_lease_mutation(path, || {
         if !end.state().ended && end.owns(path) {
             // The actual mutation is now admitted. Tests can hold it even
             // beyond the destructor budget to exercise publisher cleanup.
@@ -1036,7 +1054,7 @@ fn hold_realm_lease(
             }
         }
         let _ = tokio::task::spawn_blocking(move || {
-            with_realm_mutation(heartbeat_path.parent().expect("lease directory"), || {
+            with_lease_mutation(&heartbeat_path, || {
                 heartbeat_end.remove_owned(&heartbeat_path)
             })
         })
@@ -3424,6 +3442,17 @@ mod tests {
                 .await
                 .expect("the first lease record");
             hold_realm_lease("server".to_string(), path, owner, record, at)
+        }
+
+        #[test]
+        fn a_missing_lease_directory_refuses_creation_and_mutation() {
+            let path = Path::new("");
+            assert!(matches!(
+                runtime().block_on(write_lease_record(path, &record())),
+                Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+            let result: std::io::Result<()> = with_lease_mutation(path, || panic!("no mutation"));
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
         }
 
         #[test]

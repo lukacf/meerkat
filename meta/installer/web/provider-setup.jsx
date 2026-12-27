@@ -1,12 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
-import { request } from "./state.mjs";
+import { DEFAULT_MODELS, request } from "./state.mjs";
 import { startingContextDetails } from "./forge-starting-context.mjs";
 import { guideStartupObservation, guideStartupDetail } from "./guide-startup.mjs";
 import "./provider-setup.css";
 import { NativeProviderSetup } from "./native-provider-setup.jsx";
 
 const LABELS = { openai: "OpenAI", anthropic: "Anthropic", gemini: "Google Gemini" };
-const MODELS = { openai: "gpt-6.1-sol", anthropic: "claude-sonnet-4-6", gemini: "gemini-3.1-pro-preview" };
 const KEY_HELP = {
   openai: "https://platform.openai.com/api-keys",
   anthropic: "https://platform.claude.com/docs/en/get-api-key",
@@ -285,8 +284,8 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
   const effectiveModel = effective && typeof settings?.effective_model === "string" && settings.effective_model.trim()
     ? settings.effective_model.trim() : null;
   const effectiveRow = settings?.providers?.find(item => item.provider === effective);
-  const currentModel = effectiveModel || (browserColony ? effectiveRow?.guide_model : MODELS[effective]);
-  const displayedModel = provider === effective ? currentModel : browserColony ? selected?.guide_model : MODELS[provider];
+  const currentModel = effectiveModel || (browserColony ? effectiveRow?.guide_model : DEFAULT_MODELS[effective]);
+  const displayedModel = provider === effective ? currentModel : browserColony ? selected?.guide_model : DEFAULT_MODELS[provider];
   const modelChoices = browserColony ? guideModelChoices(settings, selected) : [];
   const initialModel = modelChoices.includes(selected?.guide_model) ? selected.guide_model : modelChoices[0];
   const chosenModel = modelChoices.includes(modelDraft) ? modelDraft : initialModel;
@@ -349,7 +348,7 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
           ? `This saved setup team uses ${LABELS[settings.locked_provider]}.`
           : effective ? `${LABELS[effective]} is currently used by the setup team.`
             : browserColony ? "Choose a service for the setup team."
-            : `${LABELS[provider]} uses ${MODELS[provider]} by default.`}</p>
+            : `${LABELS[provider]} uses ${DEFAULT_MODELS[provider]} by default.`}</p>
       </div>
       <select id="setup-guide-provider" value={provider} disabled={!!pending || checkingStart || !!settings.locked_provider || settings.runtime_active}
       onChange={event => { setProvider(event.target.value); setModelDraft(""); setApiKey(""); setMessage(""); }}>

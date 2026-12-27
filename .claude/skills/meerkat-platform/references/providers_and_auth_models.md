@@ -78,7 +78,7 @@ Rules:
 | Scope | 0.9.1 default |
 |---|---|
 | No hints at all (global default) | `gpt-6.3-astra` (0.9.23; `gpt-6-astra` before) |
-| Anthropic | `claude-opus-5-5` |
+| Anthropic | `claude-opus-5-6` |
 | OpenAI | `gpt-6.3-astra` on the API route (0.9.23); `gpt-6-astra` on GitHub Copilot, ChatGPT sign-in and Azure routes |
 | Gemini | `gemini-4-neon` (paid Gemini API tiers; on the free tier select `gemini-4-hydrogen` (0.9.15) or `gemini-3.8-flash`, for example `[models] gemini = "gemini-3.8-flash"`) |
 | Self-hosted | `[self_hosted] default_model`, or the only configured alias |
@@ -122,8 +122,8 @@ recommended, S = supported):
 | Anthropic | Tier | Context / output | Thinking | Effort |
 |---|---|---|---|---|
 | `claude-fable-5-2` (0.9.12), `claude-fable-5-1`, `claude-fable-5` | R | 1M / 128K | adaptive only | low, medium, high, xhigh, max |
-| `claude-opus-5-6`, `claude-sonnet-5-6` (0.9.30) | R | 1M / 128K | adaptive only | low..max |
-| `claude-opus-5-5` (default) | R | 1M / 128K | adaptive only | low..max |
+| `claude-opus-5-6` (default), `claude-sonnet-5-6` (0.9.30) | R | 1M / 128K | adaptive only | low..max |
+| `claude-opus-5-5` | R | 1M / 128K | adaptive only | low..max |
 | `claude-opus-5` | R | 1M / 128K | adaptive or `disabled` (effort `high` or below) | low..max |
 | `claude-opus-4-8` | R | 1M / 128K | adaptive or `disabled` | low..max |
 | `claude-opus-4-7` | S | 1M / 128K | adaptive or `disabled` | low..max |

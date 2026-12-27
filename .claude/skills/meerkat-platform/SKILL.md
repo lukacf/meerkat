@@ -421,7 +421,7 @@ surface, not the old live-adapter/docs-refresh snapshot:
     EOF (with `--tcp`, connections drain first).
 - Default hosted text selections are OpenAI `gpt-6.3-astra` (backend availability
   remains independent; Azure, Copilot, and custom support are not implied),
-  Anthropic `claude-opus-5-5`, and Gemini `gemini-4-neon` (default; paid
+  Anthropic `claude-opus-5-6`, and Gemini `gemini-4-neon` (default; paid
   Gemini API tiers only). On the native Gemini API, opt in to `gemini-helium`
   for all five thinking levels from `minimal` through `xhigh`.
   `gemini-4-hydrogen`, in the catalog from 0.9.15, is

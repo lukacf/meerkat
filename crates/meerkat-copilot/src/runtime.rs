@@ -5666,8 +5666,7 @@ mod tests {
 
         /// A catalog id resolves on the Anthropic route to the entry the
         /// account writes with a dot, and the route carries that entry's
-        /// capabilities. `claude-opus-5-5` is also the model a Copilot
-        /// Anthropic route runs when a request names none.
+        /// capabilities.
         #[test]
         fn a_catalog_id_resolves_to_the_entry_the_account_writes_with_a_dot() {
             let state = account_with(account_list());

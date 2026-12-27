@@ -390,7 +390,7 @@ test("unconfigured first-run key help stays optional and follows the chosen prov
       picker.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
     assert.match(help.textContent, /Anthropic API account/);
-    assert.equal(document.querySelector(".setup-provider-model").textContent, "Default modelclaude-sonnet-4-6");
+    assert.equal(document.querySelector(".setup-provider-model").textContent, "Default modelclaude-opus-5-6");
     assert.equal(document.querySelector(".setup-provider-key-heading a").getAttribute("href"),
       "https://platform.claude.com/docs/en/get-api-key");
     assert.equal(document.querySelectorAll("a").length, 1, "Help reuses the existing provider key link.");

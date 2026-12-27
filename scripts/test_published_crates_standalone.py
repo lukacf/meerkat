@@ -163,7 +163,7 @@ elif args[:1] == ["metadata"]:
         package("meerkat-meta", cwd / "meerkat-meta-0.8.31", kinds=("lib", "bin")),
         package("meerkat-core", root / "registry/meerkat-core", source=registry)]}))
 elif args[:1] in (["build"], ["check"]):
-    sys.exit(0)
+    sys.exit(int(os.environ.get("FLOOR_STUB_BUILD_RC", "0")))
 else:
     print(f"floor cargo stub: unexpected command {args}", file=sys.stderr)
     sys.exit(2)
@@ -200,12 +200,12 @@ class FloorFixture:
         return {path.relative_to(self.tmp): (path.stat().st_mtime_ns, path.read_bytes())
                 for path in sorted(self.tmp.rglob("*")) if path.is_file() and path != self.log}
 
-    def run_floor(self, name, *, resolve_only, resolve_error=None, pad=""):
+    def run_floor(self, name, *, resolve_only, resolve_error=None, pad="", mode="release"):
         out = self.tmp / name
         env = dict(self.env, FLOOR_STUB_RESOLVE_ERROR=resolve_error or "", FLOOR_STUB_PAD=pad)
         with unittest.mock.patch.dict(os.environ, env), \
                 contextlib.redirect_stdout(io.StringIO()) as stdout:
-            status = pcs.floor(self.root, "meta", out, "release", False, resolve_only=resolve_only)
+            status = pcs.floor(self.root, "meta", out, mode, False, resolve_only=resolve_only)
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.log.write_text("")
         return status, json.loads((out / "floor.json").read_text()), calls, stdout.getvalue(), out
@@ -244,8 +244,43 @@ class FloorNoBuild(FloorFixture, unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual((built["stage"], built["problems"]), ("build", []))
         self.assertEqual(built["lock_sha256"], resolved["lock_sha256"])
-        self.assertEqual(calls[-1]["args"], ["build", "--workspace", "--lib", "--bins"])
+        self.assertEqual([c["args"] for c in calls if c["args"][0] == "build"],
+                         [["build", "--workspace", "--lib", "--bins", "--timings"]])
         self.assertIn("releasable against published dependencies", stdout)
+
+    def test_pr_floor_still_checks_without_timings(self):
+        status, _, calls, stdout, _ = self.run_floor("out", resolve_only=False, mode="pr")
+        self.assertEqual(status, 0)
+        self.assertEqual(calls[-1]["args"], ["check", "--workspace", "--lib", "--bins"])
+        self.assertNotIn("floor cargo", stdout)
+
+    def test_missing_timings_preserve_a_build_failure(self):
+        self.env["FLOOR_STUB_BUILD_RC"] = "101"
+        status, report, _, stdout, _ = self.run_floor("out", resolve_only=False)
+        self.assertEqual((status, report["stage"]), (1, "build"))
+        self.assertIn("floor cargo timings unavailable", stdout)
+        self.assertTrue(report["problems"])
+
+    def test_timings_keep_repeated_units_and_slow_dependencies(self):
+        path = self.tmp / "cargo-timings" / "cargo-timing.html"
+        path.parent.mkdir()
+        units = [
+            {"name": "meerkat-meta", "target": "", "duration": 90, "start": 1},
+            {"name": "meerkat-meta", "target": "bin", "duration": 2, "start": 91},
+            {"name": "slow", "duration": 30},
+            {"name": "fast", "duration": 1},
+        ]
+        path.write_text("<script>const UNIT_DATA = " + json.dumps(units) + ";</script>")
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            pcs.report_floor_timings(self.tmp, {"meerkat-meta"})
+        rows = [json.loads(line.removeprefix("floor cargo unit (seconds) ")) for line in stdout.getvalue().splitlines()]
+        self.assertEqual([(row["name"], row["duration"]) for row in rows],
+                         [("meerkat-meta", 90), ("meerkat-meta", 2), ("slow", 30)])
+        for malformed in ("", "const UNIT_DATA = [", "const UNIT_DATA = [{}]"):
+            path.write_text(malformed)
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                pcs.report_floor_timings(self.tmp, {"meerkat-meta"})
+            self.assertIn("floor cargo timings unavailable", stdout.getvalue())
 
     def test_no_build_names_a_declaration_crates_io_cannot_resolve(self):
         error = "error: failed to select a version for the requirement `meerkat-core = \"=0.8.31\"`"

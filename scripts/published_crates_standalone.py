@@ -1903,6 +1903,30 @@ def floor_needs_command(root: pathlib.Path, product_name: str, report: pathlib.P
     return 1 if unnamed else 0
 
 
+def report_floor_timings(target: pathlib.Path, in_repo: set[str]) -> None:
+    """Log each in-repo unit and slow dependency separately, even for repeated crates.
+
+    Cargo's HTML is diagnostic only. A change to its format must not change
+    the build verdict or the floor record used for candidate reuse.
+    """
+    try:
+        html = (target / "cargo-timings" / "cargo-timing.html").read_text(encoding="utf-8")
+        marker = re.search(r"\bconst\s+UNIT_DATA\s*=\s*", html)
+        if not marker:
+            raise ValueError("missing Cargo unit data")
+        units, _ = json.JSONDecoder().raw_decode(html, marker.end())
+        if not isinstance(units, list):
+            raise ValueError("unexpected Cargo unit data")
+        fields = ("name", "version", "target", "start", "duration", "sections")
+        for unit in units:
+            if not isinstance(unit, dict):
+                continue
+            if unit["name"] in in_repo or unit["duration"] >= 30:
+                print("floor cargo unit (seconds) " + json.dumps({key: unit.get(key) for key in fields}))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        print("floor cargo timings unavailable")
+
+
 def floor(root: pathlib.Path, product_name: str, out: pathlib.Path, mode: str, allow_dirty: bool,
           resolve_only: bool = False) -> int:
     product = load_product(root, product_name)
@@ -2006,7 +2030,12 @@ def floor(root: pathlib.Path, product_name: str, out: pathlib.Path, mode: str, a
         return finish("resolve", [])
 
     command = [cargo(), "check" if mode == "pr" else "build", "--workspace", *surface_flags(resolved, floor_members)]
+    timed = product_name == "meta" and mode == "release"
+    if timed:
+        command.append("--timings")
     rc, output = run(command, ws, env, logs / "build.log")
+    if timed:
+        report_floor_timings(out / "target", set(in_repo))
     if rc != 0:
         errors = [line for line in output.splitlines() if line.startswith("error")][:10]
         return finish("build", [f"`{' '.join(command[1:])}` against the published dependencies fails", *errors])

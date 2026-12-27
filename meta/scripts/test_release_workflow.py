@@ -3170,6 +3170,23 @@ class MetaCiGateTests(unittest.TestCase):
         late Core publication ends in the wait's own message."""
         self.assertRegex(job_block("floor_check", META_RELEASE_WORKFLOW), r"\n    timeout-minutes: 240\n")
 
+    def test_only_the_floor_workflow_helpers_use_a_sparse_checkout(self):
+        source = step_block("Checkout", "floor_check", META_RELEASE_WORKFLOW)
+        self.assertIn("ref: ${{ needs.resolve_release.outputs.sha }}", source)
+        self.assertNotIn("sparse-checkout", source)
+        tools = step_block("Checkout immutable workflow tools", "floor_check", META_RELEASE_WORKFLOW)
+        self.assertIn("ref: ${{ github.workflow_sha }}", tools)
+        self.assertIn("path: .release-tools", tools)
+        self.assertIn("sparse-checkout-cone-mode: false", tools)
+        paths = tools.split("sparse-checkout: |", 1)[1].split("\n      - ", 1)[0]
+        self.assertEqual(paths.split(), [
+            "/meta/scripts/release-candidate.py",
+            "/meta/scripts/verify-release-assets.py",
+            "/scripts/published_crates_standalone.py",
+            "/scripts/run-memory-limited",
+            "/scripts/sample-build-memory",
+        ])
+
     def test_the_floor_build_runs_inside_the_memory_limit(self):
         """The floor build once took its runner's memory and the runner with
         it. It runs through the workflow's own copy of

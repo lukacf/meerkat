@@ -955,6 +955,15 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          # Only the immutable helpers are read from this second checkout.
+          # The full release tree above still supplies the packages and lock.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/release-candidate.py
+            /meta/scripts/verify-release-assets.py
+            /scripts/published_crates_standalone.py
+            /scripts/run-memory-limited
+            /scripts/sample-build-memory
 
       - uses: ./.github/actions/setup-rust-ci
 

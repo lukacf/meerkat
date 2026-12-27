@@ -1191,6 +1191,9 @@ describe("long-term agents in the console", () => {
     const readsBefore = reads();
     fireEvent.click(within(notice).getByTestId("identity-reload"));
     await gone(view, "identity-notice");
+    // Reload clears the refusal before the fresh schedule preview enables Confirm.
+    await waitFor(() => expect(within(confirm).getByTestId("identity-confirm-yes")).toBeEnabled(), { timeout: 5_000 });
+    expect(reads()).toBe(readsBefore + 1);
     expect(confirm.textContent).toContain("Archive Chief warden?");
     expect(calls(family, "meta/identity/archive")).toHaveLength(1);
     fireEvent.click(within(confirm).getByTestId("identity-confirm-yes"));

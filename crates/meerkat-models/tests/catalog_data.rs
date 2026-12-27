@@ -199,7 +199,7 @@ fn claude_fable_51_is_recommended_without_changing_default_ladder() {
         allowed_models(Provider::Anthropic).any(|id| id == "claude-fable-5-1"),
         "claude-fable-5-1 must be in the Anthropic allowlist"
     );
-    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-6"));
     assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
@@ -224,7 +224,7 @@ fn claude_fable_5_2_is_cataloged_without_changing_the_defaults() {
         "claude-fable-5-2 must be in the Anthropic allowlist"
     );
     assert_eq!(infer_provider(id), Some(Provider::Anthropic));
-    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-6"));
     assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
@@ -468,7 +468,7 @@ fn claude_opus_5_remains_cataloged_without_owning_the_anthropic_default() {
         "claude-opus-5 must be in the Anthropic allowlist"
     );
     assert_eq!(infer_provider("claude-opus-5"), Some(Provider::Anthropic));
-    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-6"));
 }
 
 #[test]
@@ -489,7 +489,7 @@ fn anthropic_final_block_handling_requires_a_known_later_model() {
 }
 
 #[test]
-fn claude_opus_and_sonnet_5_6_are_selectable_without_changing_defaults() {
+fn claude_opus_5_6_is_the_anthropic_default_and_sonnet_5_6_remains_selectable() {
     for (id, name, family, timeout) in [
         ("claude-opus-5-6", "Claude Opus 5.6", "claude-opus-5", 300),
         (
@@ -546,12 +546,12 @@ fn claude_opus_and_sonnet_5_6_are_selectable_without_changing_defaults() {
             "{id}"
         );
     }
-    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-6"));
     assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 #[test]
-fn claude_opus_5_5_is_cataloged_and_owns_the_anthropic_default() {
+fn claude_opus_5_5_remains_selectable_after_the_default_changes() {
     let entry = entry_for(Provider::Anthropic, "claude-opus-5-5")
         .expect("claude-opus-5-5 must be in catalog");
     assert_eq!(entry.provider, "anthropic");
@@ -564,7 +564,7 @@ fn claude_opus_5_5_is_cataloged_and_owns_the_anthropic_default() {
         "claude-opus-5-5 must be in the Anthropic allowlist"
     );
     assert_eq!(infer_provider("claude-opus-5-5"), Some(Provider::Anthropic));
-    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-6"));
     assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
@@ -585,7 +585,7 @@ fn claude_sonnet_5_5_is_cataloged_without_changing_the_anthropic_default() {
         infer_provider("claude-sonnet-5-5"),
         Some(Provider::Anthropic)
     );
-    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-6"));
 }
 
 #[test]
@@ -652,7 +652,7 @@ fn claude_haiku_5_5_is_cataloged_without_changing_the_anthropic_default() {
         infer_provider("claude-haiku-5-5"),
         Some(Provider::Anthropic)
     );
-    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-6"));
 }
 
 #[test]
@@ -715,7 +715,7 @@ fn claude_sonnet_5_is_cataloged_as_a_supported_legacy_model() {
         "claude-sonnet-5 must be in the Anthropic allowlist"
     );
     assert_eq!(infer_provider("claude-sonnet-5"), Some(Provider::Anthropic));
-    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-6"));
 }
 
 #[test]

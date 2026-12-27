@@ -3,7 +3,7 @@ import limits from "../launchkit/blueprint-limits.json" with { type: "json" };
 export const PLANNING_LIMITS = Object.freeze(limits);
 export const DEFAULT_MODELS = {
   openai: "gpt-6.1-sol",
-  anthropic: "claude-sonnet-4-6",
+  anthropic: "claude-opus-5-6",
   gemini: "gemini-3.1-pro-preview",
 };
 export const DRAFT_KEY = "mobkit-launch-blueprint-v2";

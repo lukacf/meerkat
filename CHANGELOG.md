@@ -35,6 +35,12 @@ them.
 
 ## [Unreleased]
 
+### Changed
+
+- Choosing Anthropic without specifying a model now selects Claude Opus
+  5.6 (`claude-opus-5-6`). Explicit model choices, including Opus 5.5,
+  and the global default stay unchanged.
+
 ## [0.9.34] - 2026-12-27
 
 ### Breaking

@@ -51,7 +51,7 @@ def test_openai_default_is_shared_by_all_target_contracts_and_starter():
 
 
 @pytest.mark.parametrize("provider,model", [
-    ("openai", "gpt-6.1-sol"), ("anthropic", "claude-sonnet-4-6"),
+    ("openai", "gpt-6.1-sol"), ("anthropic", "claude-opus-5-6"),
     ("gemini", "gemini-3.1-pro-preview")])
 def test_omitted_model_uses_selected_provider_without_changing_other_defaults(provider, model):
     assert DeploymentSpec.model_validate(deployment(provider=provider)).model == model
@@ -135,7 +135,7 @@ def test_new_default_package_and_trial_use_builtin_model_without_custom_collisio
 
 
 @pytest.mark.parametrize("provider,model", [
-    ("openai", "gpt-6.1-sol"), ("anthropic", "claude-sonnet-4-6"),
+    ("openai", "gpt-6.1-sol"), ("anthropic", "claude-opus-5-6"),
     ("gemini", "gemini-3.1-pro-preview")])
 def test_omitted_knowledge_extraction_model_uses_provider_default(provider, model):
     files = generate_elephant_files({"mode": "local"}, "planning-team", provider=provider)
@@ -154,6 +154,7 @@ def test_target_defaults_do_not_replace_setup_configuration_or_active_model(tmp_
         "available": False, "provider": "openai", "reason": "Offline model-policy fixture"})
     service = ArchitectService(tmp_path / "unused-runtime")
     assert SETUP_MODELS["openai"] == "gpt-6.1-sol"
+    assert SETUP_MODELS["anthropic"] == "claude-opus-5-6"
     monkeypatch.setenv("MOBKIT_ARCHITECT_MODEL", "gpt-6-astra")
     assert service.status()["model"] == "gpt-6-astra"
     service.active_model = "gpt-6.1-sol"

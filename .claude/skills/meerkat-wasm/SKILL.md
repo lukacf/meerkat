@@ -119,7 +119,7 @@ provider (Anthropic, then OpenAI, then Gemini) and reports it as
 `InitResult.model`. The OpenAI and global catalog default is `gpt-6.3-astra`.
 Confirm the proxy's API organization has access; otherwise select `gpt-5.5`
 explicitly. Existing configured models are unchanged. Anthropic examples should
-use the current `claude-opus-5-5` default; Gemini examples should explicitly pin
+use the current `claude-opus-5-6` default; Gemini examples should explicitly pin
 `gemini-3.8-flash`. A Gemini-only bootstrap with a Gemini key and no explicit
 `model` or configured Gemini model selects the catalog default, `gemini-4-neon`,
 and reports it as `InitResult.model`; an existing configured Gemini pin remains.

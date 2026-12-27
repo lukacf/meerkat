@@ -305,7 +305,7 @@ test("a lost model save requires readback and restores the server's model withou
 });
 
 test("fixed models and non-colony setup retain key-only saves", async () => {
-  for (const [browserColony, provider, expected] of [[true, "gemini", "host-gemini"], [false, "anthropic", "claude-sonnet-4-6"]]) {
+  for (const [browserColony, provider, expected] of [[true, "gemini", "host-gemini"], [false, "anthropic", "claude-opus-5-6"]]) {
     await mounted(call => call.url === "/api/provider-settings" ? guideSettings() : { status: "stopped" },
       async ({ document, calls, click, choose, enter }) => {
         await choose(provider);

@@ -653,6 +653,13 @@ if run_part audits-aa; then
   TLC_WORKERS="${tlc_workers}" "${live_close_replay_audit}" "${LIVE_CLOSE_REPLAY_AUDIT_MAX_STEPS:-10}" --mutants
 fi
 
+# Two generated authorities share one saved playback target. Exercise the
+# close task, both admission orders, a failed write and a cold registration.
+if run_part audits-aa; then
+  echo "running bounded live playback composition TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${workspace_root}/specs/machines/meerkat_machine/live_playback_composition.sh" --mutants
+fi
+
 # Bounded audit of a durable worker start that resolves after its channel
 # closed (Turbo S S104 R7): from an authorized worker start it explores the
 # close and close settlement, start resolution through the operation's own

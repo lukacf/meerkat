@@ -186,6 +186,10 @@ todo = "deny"
 unimplemented = "deny"
 
 [[test]]
+name = "agent_guidance"
+required-features = ["agent-cli"]
+
+[[test]]
 name = "agent_investigation"
 required-features = ["setup"]
 

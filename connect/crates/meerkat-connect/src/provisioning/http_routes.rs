@@ -9,7 +9,8 @@ use super::{
 };
 use async_trait::async_trait;
 use meerkat::{
-    AgentBuildConfig, AgentFactory, DynAgent, McpAdapterCustody, McpAdapterCustodyClosed,
+    AgentBuildConfig, AgentFactory, BuildAgentError, DynAgent, FactoryError, McpAdapterCustody,
+    McpAdapterCustodyClosed,
 };
 use meerkat_core::{Config, RuntimeBuildMode};
 use meerkat_core::{
@@ -52,6 +53,26 @@ pub struct HttpRoutes {
     router: Arc<McpRouterAdapter>,
 }
 
+// Core selects the model and resolves credentials. Its error payloads can
+// contain private model names, account details and provider diagnostics.
+fn build_failure(error: BuildAgentError) -> &'static str {
+    match error {
+        BuildAgentError::UnknownProvider { .. } => {
+            "Could not identify the model provider. Check the model ID and any custom model settings."
+        }
+        BuildAgentError::LlmClient(FactoryError::AccountModel(_)) => {
+            "Could not confirm model access. Check the models available to the selected account."
+        }
+        BuildAgentError::LlmClient(FactoryError::ProviderAuth(_)) => {
+            "Could not resolve provider credentials. Check the configured sign-in or make the provider key available in this shell. Keep credentials out of prompts."
+        }
+        BuildAgentError::LlmClient(FactoryError::ConnectionTarget(_)) => {
+            "Could not select a provider connection. Check the realm and provider bindings in the model configuration."
+        }
+        _ => "Could not build the agent. Check the model, provider and tool settings.",
+    }
+}
+
 impl HttpRoutes {
     /// Create a fresh standalone session with Core's grant gate and the host's
     /// OAuth resolver. Retain this handle until the router has been shut down.
@@ -86,9 +107,7 @@ impl HttpRoutes {
             .with_mcp_adapter_custody(custody.clone())
             .build_agent(build, config)
             .await
-            .map_err(
-                |_| "Could not build the agent. Check the model, provider and tool settings.",
-            )?;
+            .map_err(build_failure)?;
         let router = custody.0.get().ok_or("No live MCP router")?.clone();
         if agent.session().id() != &id || !router.active_server_names().await.is_empty() {
             let _ = router.shutdown_with_report().await;
@@ -195,6 +214,53 @@ mod tests {
     use super::*;
     use crate::provisioning::ContentDigest;
     use meerkat_mcp::McpRouter;
+
+    #[test]
+    fn build_guidance_omits_private_factory_details() -> serde_json::Result<()> {
+        use meerkat_core::ConnectionTargetError;
+        use meerkat_llm_core::provider_runtime::{AccountModelRefusal, ProviderAuthError};
+
+        let private = "private-detail";
+        for (error, hint) in [
+            (
+                BuildAgentError::UnknownProvider {
+                    model: private.into(),
+                },
+                "model ID",
+            ),
+            (
+                BuildAgentError::LlmClient(FactoryError::from(AccountModelRefusal::NotOffered {
+                    credential: serde_json::from_value(serde_json::json!({
+                        "realm": "work", "account": private
+                    }))?,
+                    model: private.into(),
+                    available: vec![private.into()],
+                })),
+                "model access",
+            ),
+            (
+                BuildAgentError::LlmClient(FactoryError::ProviderAuth(
+                    ProviderAuthError::SourceResolutionFailed(private.into()),
+                )),
+                "provider credentials",
+            ),
+            (
+                BuildAgentError::LlmClient(FactoryError::ConnectionTarget(
+                    ConnectionTargetError::UnknownRealm(private.into()),
+                )),
+                "provider bindings",
+            ),
+            (
+                BuildAgentError::Config(private.into()),
+                "Could not build the agent",
+            ),
+        ] {
+            let message = build_failure(error);
+            assert!(message.contains(hint));
+            assert!(!message.contains(private));
+        }
+        Ok(())
+    }
 
     fn routes() -> HttpRoutes {
         let policy = Arc::new(Policy::default());

@@ -942,6 +942,19 @@ model on that route. Use a standalone configuration without
 preconfigured MCP servers, governance or confinement. Keep governed
 workloads on their native host.
 
+For a first run with a provider key, you can use an empty TOML file in a
+private directory outside this download. For example, if your account
+supports the OpenAI model below, use your secret manager to make
+`RKAT_OPENAI_API_KEY` available to this shell. Keep the key out of the
+TOML file, shell history and prompts.
+
+```sh
+config_dir=$(mktemp -d "$HOME/connect.XXXXXXXX") &&
+  MODEL_CONFIG="$config_dir/model.toml" &&
+  touch "$MODEL_CONFIG" &&
+  MODEL=gpt-6.3-astra
+```
+
 Try a spreadsheet with no tools installed in the session. Have a trusted
 Node.js 22.2+ installation available. The built-in writer runs as your user. The numbers below go to your model provider.
 External connector search stays off for this exercise.
@@ -952,6 +965,11 @@ reports=$(mktemp -d) &&
   printf 'Private output directory: %s\n' "$reports" &&
   ./bin/meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL"
 ```
+
+Look for `connect >`. If Connect cannot identify the provider, check
+the model ID. If it cannot resolve credentials, check your sign-in or
+provider key in the shell where you ran the command. The first model
+request is what tests provider access.
 
 1. Ask “Can you put these shipments in Excel and total the units?
    North shipped 42 units, South 37, Central 81.”
@@ -964,6 +982,8 @@ reports=$(mktemp -d) &&
    directory printed above. Check the path and the built-in
    package details. Type `offer excel and continue` to let the agent
    request the tool. At this point nothing has been installed.
+   If you chose `offer excel` instead, ask the agent to request the Excel
+   writer for this report. Wait until `/list` shows an open access request.
 3. Type `/list`. Use `/review N` with the **candidate** number for
    `excel / save_workbook`. Check the operation, destination, duration
    and archive digest against the offer. To proceed, enter `approve excel`,

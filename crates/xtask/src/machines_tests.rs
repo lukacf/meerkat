@@ -2792,7 +2792,7 @@ fn meerkat_rotation_witness_tlc_controls() {
     let (witness, witness_config) =
         meerkat_rotation_profile(&projection, &model, &companion, &config).expect("profile");
     fs::write(dir.path().join("exclusivity-ci.cfg"), &witness_config).expect("config");
-    for (name, mutated, mutated_config) in [
+    for (name, mutated, mutated_config, control_budget) in [
         (
             "empty_strings",
             witness.clone(),
@@ -2803,6 +2803,7 @@ fn meerkat_rotation_witness_tlc_controls() {
                 "{}\nCHECK_DEADLOCK FALSE\n",
                 witness_config.replace("StringValues = {\"sessionid_1\"}", "StringValues = {}")
             ),
+            budget,
         ),
         (
             "empty_session_ids",
@@ -2811,11 +2812,19 @@ fn meerkat_rotation_witness_tlc_controls() {
                 "SessionIdValues = {\"sessionid_1\"}",
                 "SessionIdValues = {}",
             ),
+            budget,
         ),
         (
             "empty_run_ids",
             witness.clone(),
             witness_config.replace("RunIdValues = {\"runid_1\"}", "RunIdValues = {}"),
+            // Emptying RunIdValues still left 1,289 states queued at the
+            // last progress report before the 180s timeout (job 160990396217).
+            // TLC must finish before we can check for missing successors.
+            TlcRunBudget {
+                cap: Duration::from_mins(5),
+                ..budget
+            },
         ),
         (
             "short_path",
@@ -2824,6 +2833,7 @@ fn meerkat_rotation_witness_tlc_controls() {
                 "DeepStateConstraint /\\ model_step_count <= 4",
             ),
             witness_config.clone(),
+            budget,
         ),
     ] {
         assert!(mutated != witness || mutated_config != witness_config);
@@ -2834,7 +2844,7 @@ fn meerkat_rotation_witness_tlc_controls() {
             name,
             "exclusivity-ci.cfg",
             VerifyProfile::Ci,
-            budget,
+            control_budget,
             true,
         );
         assert!(

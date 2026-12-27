@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.34
+
 ### Added
 
 - With a matching 0.9.34 stdio gateway, `runtime.identities` offers

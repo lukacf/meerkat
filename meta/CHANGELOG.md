@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.34] - 2026-12-27
+
 ### Added
 
 - The Console's Decision Ledger lets signed-in participants search

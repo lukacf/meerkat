@@ -1405,8 +1405,8 @@ release-web-sdk:
 	@scripts/release-workflow-dispatch --mode web-sdk
 
 # Pre-tag prebuild of the release commit already on main (VERSION=vX.Y.Z):
-# builds and attests every release artifact, publishes nothing; the tag run of
-# that exact commit then publishes them instead of rebuilding.
+# Start Core, both Meta tiers and the Connect and Forge downloads together.
+# Each product verifies its candidates before publication.
 release-prebuild:
 	@echo "$(GREEN)Dispatching release prebuild workflow...$(NC)"
 	@scripts/release-workflow-dispatch --mode prebuild
@@ -1597,7 +1597,7 @@ help:
 	@echo "  $(GREEN)release-assets$(NC)        - Dispatch binary asset release/recovery workflow"
 	@echo "  $(GREEN)release-packages$(NC)      - Dispatch registry package release/recovery workflow"
 	@echo "  $(GREEN)release-web-sdk$(NC)       - Dispatch Web SDK package recovery workflow"
-	@echo "  $(GREEN)release-prebuild$(NC)      - Dispatch the pre-tag prebuild of the release commit on main"
+	@echo "  $(GREEN)release-prebuild$(NC)      - Prebuild Core, Meta, Connect and Forge together on main"
 	@echo "  $(GREEN)publish-dry-run$(NC)       - Dry-run cargo publish for all crates"
 	@echo "  $(GREEN)publish-dry-run-python$(NC) - Dry-run Python SDK publish check (build + twine check)"
 	@echo "  $(GREEN)publish-dry-run-typescript$(NC)- Dry-run TypeScript SDK publish check (npm publish --dry-run)"

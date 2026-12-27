@@ -15,15 +15,19 @@ download are three different things. The
 or the checkout. Its JSON records which check passed. The owner decides
 whether to publish, which platforms to include and when to announce them.
 
-## Start the candidate
+## Find the candidate
+
+The normal Meerkat prebuild (`make release-prebuild VERSION=vX.Y.Z`)
+starts Connect and Forge alongside Core and both Meta tiers. Record the
+`connect-forge-downloads.yml` run for the same commit. A prebuild never
+publishes downloads.
 
 Use Bash, Python 3.12, Git and a GitHub CLI with attestation support in a
 clean, trusted checkout of the chosen commit at the repository root. Use
 a private working directory outside the repository. Set `VERSION` to the
 Core version without the leading v. Select the official release commit
-with the cut owner. Launch while its main CI runs. If main has already
-advanced, dispatch at an existing paired tag on that commit and set
-`REF` to the exact full tag ref, for example `refs/tags/v$VERSION`.
+with the cut owner. Use the ref on which the candidate was built, even
+if main has since advanced.
 
 ```bash
 set -euo pipefail
@@ -34,11 +38,23 @@ tag="colony-v${VERSION:?}"
 REF=refs/heads/main
 work=$(mktemp -d)
 tool=meta/scripts/verify-colony-release.py
+gh run list --repo "$repo" --workflow connect-forge-downloads.yml \
+  --event workflow_dispatch --commit "$sha" --json databaseId,attempt,headBranch,status,conclusion,url
+```
+
+**Recovery only.** If the dispatch is missing, start just this workflow.
+Do not repeat the whole prebuild. If main has already advanced, use an
+existing paired tag on the selected commit and set `REF` to its full
+ref, for example `refs/tags/v$VERSION`.
+
+```bash
 gh workflow run connect-forge-downloads.yml --repo "$repo" \
   --ref "${REF#refs/*/}" -f source_sha="$sha"
 ```
 
-Record the run ID and attempt of that dispatch in `RUN` and `ATTEMPT`.
+Record the selected run ID and attempt in `RUN` and `ATTEMPT`. For an
+existing tag dispatch, set `REF` to `refs/tags/<headBranch>` from the
+selected run instead of the main default.
 A pull request build cannot sign the files. For a new attempt rerun all
 jobs, including the builds. The workflow's attestation proves where the
 candidate came from. Release requires the private owner checks below.

@@ -13,12 +13,17 @@ use crate::workgraph_wiring::WorkGraphStores;
 use meerkat::{AgentFactory, Config, build_ephemeral_service};
 use meerkat_mob::{MobDefinition, MobStorage};
 
-const MOB: &str = "ledger-tests";
+// Routers in parallel tests register their supervisor in the same process.
+fn ledger_mob() -> String {
+    format!("ledger-tests-{}", uuid::Uuid::new_v4().simple())
+}
+
 const CREATE: &str = "meta/workgraph/decisions/create";
 const UPDATE: &str = "meta/workgraph/decisions/update";
 const DELETE: &str = "meta/workgraph/decisions/delete";
 
 async fn console(
+    mob: &str,
     authority: CompositionAuthority,
     enabled: bool,
 ) -> (tempfile::TempDir, axum::Router) {
@@ -29,10 +34,10 @@ async fn console(
         4,
     );
     let definition = MobDefinition::from_toml(&format!(
-        "[mob]\nid = \"{MOB}\"\n[profiles.worker]\nmodel = \"gpt-5.5\"\n[profiles.worker.tools]\ncomms = true\n"
+        "[mob]\nid = \"{mob}\"\n[profiles.worker]\nmodel = \"gpt-5.5\"\n[profiles.worker.tools]\ncomms = true\n"
     )).expect("definition");
     let stores = WorkGraphStores::ephemeral();
-    let graph = stores.service(MOB);
+    let graph = stores.service(mob);
     let spec =
         crate::MobBootstrapSpec::new(definition, MobStorage::in_memory(), Arc::new(sessions))
             .with_options(crate::MobBootstrapOptions {
@@ -77,7 +82,7 @@ async fn candidates_and_unbound_registers_refuse_the_whole_family() {
             "register_unavailable",
         ),
     ] {
-        let (_dir, app) = with_test_grants("[]", console(authority, enabled)).await;
+        let (_dir, app) = with_test_grants("[]", console(&ledger_mob(), authority, enabled)).await;
         for method in METHODS {
             let answer = console_rpc(&app, &signed_in(), method, json!({})).await;
             assert_eq!(answer["error"]["data"]["kind"], kind, "{method}: {answer}");
@@ -87,7 +92,8 @@ async fn candidates_and_unbound_registers_refuse_the_whole_family() {
 
 #[tokio::test]
 async fn signed_in_person_searches_replaces_revokes_and_deletes_a_native_decision() {
-    let (_dir, app) = console(CompositionAuthority::Authoritative, true).await;
+    let mob = ledger_mob();
+    let (_dir, app) = console(&mob, CompositionAuthority::Authoritative, true).await;
     for invalid in [
         json!({"realm_id":"other"}),
         json!({"namespace":"not-the-default"}),
@@ -104,7 +110,7 @@ async fn signed_in_person_searches_replaces_revokes_and_deletes_a_native_decisio
     let work = &item["id"];
     let grants = json!([{
         "issuer":"https://trusted.meta.localhost","subject":"oidc-sub-7",
-        "mob_id":MOB, "work_id":work, "scope":["release"], "duration":"standing", "reference":"release-1",
+        "mob_id":mob, "work_id":work, "scope":["release"], "duration":"standing", "reference":"release-1",
         "review_at":"2100-01-01T00:00:00Z"
     }]);
     let claim = json!({"id":work,"expected_revision":item["revision"],"as_decider":true});
@@ -215,12 +221,13 @@ async fn signed_in_person_searches_replaces_revokes_and_deletes_a_native_decisio
 
 #[tokio::test]
 async fn a_configured_console_can_read_with_member_tools_disabled() {
+    let mob = ledger_mob();
     let grants = json!([{
-        "issuer":"https://trusted.meta.localhost","subject":"oidc-sub-7","mob_id":MOB,
+        "issuer":"https://trusted.meta.localhost","subject":"oidc-sub-7","mob_id":mob,
         "work_id":"work_1","scope":["release"],"duration":"standing","reference":"test"
     }]);
     with_test_grants(&grants.to_string(), async {
-        let (_dir, app) = console(CompositionAuthority::Authoritative, false).await;
+        let (_dir, app) = console(&mob, CompositionAuthority::Authoritative, false).await;
         let page = result(&app, LIST, json!({})).await;
         // A host declaration for absent work exposes neither its id nor
         // the grant through the preflight list.
@@ -267,12 +274,13 @@ fn a_queued_commit_is_denied_if_the_live_access_policy_changed() {
 #[tokio::test]
 async fn signed_in_decider_records_one_use_with_current_terms_and_can_retry() {
     const SPEND: &str = "meta/workgraph/decisions/spend";
-    let (_dir, app) = console(CompositionAuthority::Authoritative, true).await;
+    let mob = ledger_mob();
+    let (_dir, app) = console(&mob, CompositionAuthority::Authoritative, true).await;
     let created = result(&app, "meta/workgraph/create", json!({"title":"Transfer"})).await;
     let item = &created["item"];
     let grants = json!([{
         "issuer":"https://trusted.meta.localhost","subject":"oidc-sub-7",
-        "mob_id":MOB,"work_id":item["id"],"scope":["transfer"],"duration":"once","reference":"transfer-1"
+        "mob_id":mob,"work_id":item["id"],"scope":["transfer"],"duration":"once","reference":"transfer-1"
     }]);
     with_test_grants(&grants.to_string(), async {
         result(

@@ -3025,7 +3025,7 @@ async fn a_register_request_for_a_mob_the_host_does_not_hold_is_not_found_and_lo
 /// The config of a mob whose workers have the WorkGraph tools.
 fn workers_with_workgraph_tools(mob_id: &str) -> String {
     format!(
-        "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n[profiles.worker.tools]\ncomms = true\nworkgraph = true\n"
+        "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n[profiles.worker.tools]\ncomms = true\nworkgraph = true\n\n[profiles.worker.tools.discovery]\nmode = \"deferred\"\n"
     )
 }
 
@@ -3937,7 +3937,7 @@ async fn the_register_tools_are_offered_only_where_the_launch_has_the_register_s
     };
     let load = model
         .made("load-liaison-opens-asked")
-        .expect("load the deferred tool");
+        .unwrap_or_else(|| panic!("load the deferred tool before the call: {called:?}"));
     assert!(
         load.register_tools().is_empty(),
         "no register schema before load"

@@ -1649,6 +1649,11 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          # Keep the full release source above. Only the workflow helpers live here.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/release-candidate.py
+            /meta/scripts/verify-release-assets.py
       # stage also fetches Core's tag of the declared version and refuses a
       # candidate whose bound crates/ tree differs from that tag's.
       - name: Verify selected candidate
@@ -1699,6 +1704,10 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/release-candidate.py
+            /meta/scripts/verify-release-assets.py
       # The release is created as a draft and published with --latest=false
       # (meta-release-candidate patch): Core's release stays latest.
       - name: Reverify original candidate before publication
@@ -1765,6 +1774,10 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/release-candidate.py
+            /meta/scripts/verify-release-assets.py
       # A limit of the step's own, under the job's. A step cut at its limit
       # is a failed step, and a failed step is what the job's
       # `continue-on-error` covers; a job that reaches its own limit is
@@ -1871,6 +1884,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/verify-published-registries.py
       # A registry accepts an upload before it serves the version (npm has
       # taken from one to more than six minutes). This job ends only when
       # PyPI and npm serve the exact packages, so the crate job's readback of
@@ -2015,6 +2031,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/verify-published-registries.py
       - name: Verify exact packages are public on every registry
         if: needs.resolve_release.outputs.dry_run == 'false'
         run: |

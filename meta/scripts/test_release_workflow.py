@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import unittest
 import uuid
@@ -2399,6 +2400,34 @@ class MetaReleaseJobGraphTests(unittest.TestCase):
             with self.subTest(mode=mode, publish=publish, dry=dry, status=status):
                 results = meta_results(meta_context(mode, publish, dry), {"require_ci_green": status})
                 self.assertEqual({job for job in self.TRACKED if results[job] == "success"}, set())
+
+    def test_publication_helpers_run_from_the_sparse_workflow_checkout(self):
+        candidate = ["/meta/scripts/release-candidate.py", "/meta/scripts/verify-release-assets.py"]
+        registry = ["/meta/scripts/verify-published-registries.py"]
+        for jobs, source_step, paths in (
+            (("verify_release_assets", "publish_github_release", "add_trailing_tier"),
+             "Checkout immutable source", candidate),
+            (("publish_sdk_packages", "publish_registries"), "Checkout", registry),
+        ):
+            for job in jobs:
+                with self.subTest(job=job):
+                    source = step_block(source_step, job, META_RELEASE_WORKFLOW)
+                    self.assertIn("ref: ${{ needs.resolve_release.outputs.sha }}", source)
+                    self.assertNotIn("sparse-checkout", source)
+                    tools = step_block("Checkout immutable workflow tools", job, META_RELEASE_WORKFLOW)
+                    self.assertIn("ref: ${{ github.workflow_sha }}", tools)
+                    self.assertIn("path: .release-tools", tools)
+                    self.assertIn("sparse-checkout-cone-mode: false", tools)
+                    listed = tools.split("sparse-checkout: |", 1)[1].splitlines()
+                    self.assertEqual([line.strip() for line in listed if line.startswith(" " * 12)], paths)
+            # Catch a new sibling import missing from the workflow checkout.
+            with tempfile.TemporaryDirectory() as tmp:
+                for path in paths:
+                    dest = Path(tmp) / path[1:]
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(ROOT.parent / path[1:], dest)
+                subprocess.run([sys.executable, "-IB", paths[0][1:], "--help"],
+                               cwd=tmp, check=True, stdout=subprocess.DEVNULL)
 
     def test_promotion_stages_through_a_checkout_that_can_fetch_cores_tag(self):
         """stage fetches Core's tag of the declared version from origin and

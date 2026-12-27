@@ -3217,7 +3217,8 @@ const TOLD_APART_HERE: &[(&str, &str)] = &[
 /// log, the host's module runtime and a schedule service), the status (its
 /// row needs a second mob that does not run), the stop of a member's run
 /// (its row asks for a member only one of the two mobs has), the row of
-/// the topology methods, and the row of the work order doors (it needs a
+/// the topology methods, the decisions of a signed-in person over a paired
+/// register, and the row of the work order doors (it needs a
 /// console of people under access rules over a launch that binds the
 /// host's part of work orders).
 const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
@@ -3354,6 +3355,30 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     (
         "meta/topology/plan",
         "the_console_topology_methods_tell_two_mobs_apart",
+    ),
+    (
+        "meta/workgraph/decisions/create",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/delete",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/list",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/revoke",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/spend",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/update",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
     ),
     (
         "meta/workgraph/orders/accept",
@@ -8435,13 +8460,14 @@ async fn launch_with_a_graph(temp: &tempfile::TempDir) -> crate::UnifiedRuntime 
         "console-door-host-realm".to_string(),
         meerkat::WorkNamespace::default(),
     );
-    Box::pin(launch_with_the_graph(temp, graph)).await
+    Box::pin(launch_with_the_graph(temp, graph, None)).await
 }
 
-/// [`launch_with_a_graph`], with `graph` as the launch's WorkGraph service.
+/// [`launch_with_a_graph`], with a chosen graph and optionally its paired register.
 async fn launch_with_the_graph(
     temp: &tempfile::TempDir,
     graph: meerkat::WorkGraphService,
+    register: Option<Arc<dyn meerkat::WorkRegisterStore>>,
 ) -> crate::UnifiedRuntime {
     let store: Arc<dyn meerkat_runtime::RuntimeStore> =
         Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
@@ -8479,6 +8505,7 @@ async fn launch_with_the_graph(
     .expect("the launch adopts the runtime machine")
     .with_runtime_delivery(crate::MobRuntimeDelivery::new(store, jobs))
     .with_workgraph_service(Some(graph))
+    .with_member_work_register_tools(register)
     .with_agent_mob_tools(Arc::new(std::sync::RwLock::new(None)))
     .expect("the agent mob tools")
     .with_child_mob_storage(crate::ChildMobStorage::ProcessBound)
@@ -8568,6 +8595,120 @@ async fn the_workgraph_methods_read_and_change_the_graph_of_a_hosted_mob_a_reque
         "a WorkGraph method is not served from the graph of the hosted mob its request names:\n{}",
         wrong.join("\n")
     );
+}
+
+/// The launch and the hosted mob share a store. Give the same person
+/// grants for the same work id in both mobs, but put the item only in the
+/// hosted mob. A grant alone cannot tell the two graphs apart.
+#[tokio::test]
+async fn the_decision_methods_serve_only_the_register_of_the_mob_a_request_names() {
+    use super::console_token_lapse_tests::{console_rpc_as, human_claims, now_seconds, token};
+    use crate::console_work_grants::with_test_grants;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stores = crate::workgraph_wiring::WorkGraphStores::ephemeral();
+    let launch = Box::pin(launch_with_the_graph(
+        &temp,
+        stores.service("console-door-host-realm"),
+        Some(stores.register()),
+    ))
+    .await;
+    let hosted = hosted_mob_of(&launch, definition_of_a_hosts_mob("decisions")).await;
+    let state = ConsoleJsonState {
+        runtime: Some(launch.mob_runtime().clone()),
+        ..super::console_human_admission_tests::state()
+    };
+    let app = console_json_router_with_state(state).layer(axum::Extension(launch.mob_resolver()));
+    let person = token(human_claims(), Some(now_seconds() + 3600));
+    let work = console_rpc_as(
+        &app,
+        Some(&person),
+        "meta/workgraph/create",
+        json!({"mob_id": hosted, "title":"Release"}),
+    )
+    .await;
+    let item = &work["result"]["item"];
+    assert!(item["id"].is_string(), "{work}");
+    let grant = |mob: &str, reference: &str| {
+        json!({
+            "issuer":"https://trusted.meta.localhost", "subject":"oidc-sub-7",
+            "mob_id":mob, "work_id":item["id"], "scope":["release"],
+            "duration":"once", "reference":reference,
+        })
+    };
+    let grants = json!([
+        grant(&launch.mob_id(), "launch"),
+        grant(hosted.as_str(), "hosted")
+    ]);
+    with_test_grants(&grants.to_string(), async {
+        let claim = console_rpc_as(&app, Some(&person), "meta/workgraph/claim", json!({
+            "mob_id":hosted, "id":item["id"], "expected_revision":item["revision"], "as_decider":true,
+        })).await;
+        assert!(claim["result"].is_object(), "{claim}");
+
+        // Ask each method before it changes the hosted register. A missing
+        // selector and the launch id must both reach the launch graph.
+        let ask = |method: &'static str, mut params: Value| {
+            let (app, person, launch, hosted) = (&app, &person, &launch, &hosted);
+            Box::pin(async move {
+                let default = console_rpc_as(app, Some(person), method, params.clone()).await;
+                params["mob_id"] = json!(launch.mob_id());
+                let named = console_rpc_as(app, Some(person), method, params.clone()).await;
+                assert_eq!(named, default, "{method}");
+                if method == "meta/workgraph/decisions/list" {
+                    assert_eq!(named["result"]["decisions"], json!([]), "{named}");
+                    assert!(named["result"].get("grants").is_none(), "{named}");
+                } else if params.get("work_id").is_some() {
+                    assert_eq!(named["error"]["code"], -32030, "{method}: {named}");
+                } else {
+                    assert_eq!(named["error"]["data"]["kind"], "responsibility_not_found", "{method}: {named}");
+                }
+                params["mob_id"] = json!(hosted);
+                let reply = console_rpc_as(app, Some(person), method, params).await;
+                assert!(reply["result"].is_object(), "{method}: {reply}");
+                reply["result"].clone()
+            })
+        };
+        let list = |state: &str| ask("meta/workgraph/decisions/list", json!({"state":state}));
+        let created = ask("meta/workgraph/decisions/create", json!({
+            "work_id":item["id"], "input_key":"first", "scope":["release"],
+            "question":"Release?", "verdict":"approved", "statement":"Release today"
+        })).await;
+        let first = &created["receipt"];
+        let id = &first["responsibility_id"];
+        let updated = ask("meta/workgraph/decisions/update", json!({
+            "responsibility_id":id, "ruling_id":first["ruling_id"],
+            "expected_version":first["responsibility_version"], "input_key":"edit",
+            "verdict":"approved", "statement":"Release tomorrow"
+        })).await;
+        let replacement = &updated["receipt"];
+        let revoked = ask("meta/workgraph/decisions/revoke", json!({
+            "responsibility":id, "ruling":replacement["ruling_id"],
+            "expected_version":replacement["responsibility_version"], "reason":"Postponed"
+        })).await;
+        assert_eq!(revoked["revoked"], true);
+        let page = list("revoked").await;
+        let row = &page["decisions"][0];
+        assert_eq!(row["id"], replacement["ruling_id"], "{page}");
+        let deleted = ask("meta/workgraph/decisions/delete", json!({
+            "responsibility_id":id, "ruling_id":row["id"], "expected_version":row["version"],
+            "input_key":"archive", "reason":"Archived"
+        })).await;
+        let approved = ask("meta/workgraph/decisions/create", json!({
+            "responsibility_id":id, "expected_version":deleted["receipt"]["responsibility_version"],
+            "input_key":"second", "scope":["release"], "question":"Retry?",
+            "verdict":"approved", "statement":"Retry once"
+        })).await;
+        let retry = &approved["receipt"];
+        let spent = ask("meta/workgraph/decisions/spend", json!({
+            "responsibility_id":id, "ruling_id":retry["ruling_id"],
+            "expected_version":retry["responsibility_version"], "input_key":"use", "action_id":"release-1"
+        })).await;
+        assert_eq!(spent["outcome"], "committed");
+        assert_eq!(list("spent").await["decisions"][0]["spent_action_id"], "release-1");
+    }).await;
+    drop(app);
+    shut_down_with_its_hosted_mob(&launch, &hosted).await;
 }
 
 /// A goal confirmation is made in the graph of a hosted mob its request
@@ -13945,7 +14086,7 @@ async fn an_attention_record_is_reconciled_through_the_door_by_an_access_admin_a
         &opted_in,
     )
     .expect("the store of the host that opted in");
-    let launch = Box::pin(launch_with_the_graph(&temp, graph)).await;
+    let launch = Box::pin(launch_with_the_graph(&temp, graph, None)).await;
 
     let sign_in = || {
         crate::console_auth_config::parse_console_auth_config(&json!({

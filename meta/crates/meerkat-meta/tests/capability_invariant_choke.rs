@@ -29,6 +29,9 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "support/test_items.rs"]
+mod test_items;
+
 const RUNTIME_SOURCE: &str = include_str!("../src/mob_handle_runtime.rs");
 const BUILDER_SOURCE: &str = include_str!("../src/unified_runtime/builder.rs");
 const META_GATEWAY_SOURCE: &str = include_str!("../src/bin/meta_gateway.rs");
@@ -58,49 +61,19 @@ fn spec_constructor_calls(source: &str) -> std::collections::BTreeMap<&str, usiz
     calls
 }
 
-/// `source` without its test modules, so a count sees production composition
-/// roots only, not test fixtures that compose a spec the same way. A test
-/// module is a `#[cfg(test)]` line, any further one-line attributes, and
-/// `mod <name> {`, all at column 0 and whatever the name. A rustfmt-formatted
-/// module indents its whole body, so its closing brace is the first later
-/// line that is exactly `}`. Taking the FIRST such line can only end a cut
-/// early (a column-0 `}` inside a raw string), which leaves test code in and
-/// fails an exact count loudly; it can never swallow production code. An
-/// out-of-line `mod name;`, or an attribute this does not recognise, keeps
-/// the text, which can only over-count.
+/// Cut only inline test modules. The shared scanner reads syntax without
+/// comments or literals, while the counts below need the original text,
+/// including comments and out-of-line module declarations.
 fn production_source(source: &str) -> String {
-    const CFG_TEST: &str = "#[cfg(test)]\n";
-    let mut production = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(start) = rest.find(CFG_TEST) {
-        let at_line_start = start == 0 || rest[..start].ends_with('\n');
-        let mut item = &rest[start + CFG_TEST.len()..];
-        while item.starts_with("#[") {
-            match item.find('\n') {
-                Some(end) if item[..end].ends_with(']') => item = &item[end + 1..],
-                _ => break,
-            }
-        }
-        let name_len = item.strip_prefix("mod ").map_or(0, |name| {
-            name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(name.len())
-        });
-        let header_len = "mod ".len() + name_len + " {".len();
-        if !at_line_start || name_len == 0 || !item["mod ".len() + name_len..].starts_with(" {\n") {
-            // Not an inline test module: keep it and look further.
-            let kept = start + CFG_TEST.len();
-            production.push_str(&rest[..kept]);
-            rest = &rest[kept..];
-            continue;
-        }
-        production.push_str(&rest[..start]);
-        // From the newline that opens the body, so an empty body closes too.
-        let body = &item[header_len..];
-        let end = body.find("\n}\n").expect("test module closes") + "\n}\n".len();
-        rest = &body[end..];
-    }
-    production.push_str(rest);
-    production
+    let code = test_items::code_only(source);
+    let keep = test_items::production_lines(&code, |item| {
+        item.starts_with("mod ") && item.ends_with(" {")
+    });
+    source
+        .split_inclusive('\n')
+        .zip(keep)
+        .filter_map(|(line, production)| production.then_some(line))
+        .collect()
 }
 
 #[test]
@@ -265,6 +238,32 @@ fn production_source_strips_every_test_module() {
     }
     assert!(!production.contains("fixture"));
     assert!(production.contains("mod declared_elsewhere;"));
+}
+
+#[test]
+fn a_split_test_module_keeps_the_next_gateway_root_visible() {
+    let source = r#"#[cfg(test)]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-2",
+    feature = "unit-voice"
+))]
+mod tests {
+    fn fixture() {
+        let _ = input.find('{');
+        MobBootstrapSpec::new(fixture);
+    }
+}
+#[cfg(any(test, feature = "voice"))]
+fn production() {
+    MobBootstrapSpec::unexpected(service);
+}
+"#;
+    let production = production_source(source);
+    assert_eq!(
+        spec_constructor_calls(&production),
+        std::collections::BTreeMap::from([("unexpected", 1)])
+    );
 }
 
 #[test]

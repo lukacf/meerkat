@@ -122,6 +122,8 @@ them.
   duration, and a deadline for review. The actor-bound register now
   exports pages of local history. A host can link an exact revision of an
   instruction, durable approval, memory or schedule to its ruling.
+  Recording the use of a one-time approval stores the action ID. The
+  caller remains responsible for executing the action.
 - Durable gateways check a separate writer witness before using the
   register. Keep the witness independent of database backups. See the
   [upgrade guide](docs/guides/upgrading.mdx) for recovery steps.

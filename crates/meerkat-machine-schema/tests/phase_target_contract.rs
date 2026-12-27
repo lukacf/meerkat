@@ -272,6 +272,12 @@ const ALLOWED: &[(&str, &str, Reason)] = &[
         "ObserveRunningFlow",
         Reason::OutcomeConvergence,
     ),
+    // Deleting a recorded ruling ends its lifecycle while retaining its history.
+    (
+        "WorkRulingLifecycleMachine",
+        "Delete",
+        Reason::LifecycleExit,
+    ),
 ];
 
 /// Multi-source transitions of one machine whose target differs from one of
@@ -318,6 +324,28 @@ fn multi_source_transitions_change_phase_only_where_allowlisted() {
         .map(|(m, t, reason)| format!("{m}::{t} ({reason:?})"))
         .collect::<Vec<_>>();
     assert!(stale.is_empty(), "stale allowlist entries: {stale:?}");
+}
+
+#[test]
+fn only_recorded_rulings_can_move_to_terminal_deleted() {
+    let ruling = canonical_machine_schemas()
+        .into_iter()
+        .find(|machine| machine.machine.as_str() == "WorkRulingLifecycleMachine")
+        .expect("WorkRulingLifecycleMachine");
+    let delete = ruling
+        .transitions
+        .iter()
+        .find(|transition| transition.name.as_str() == "Delete")
+        .expect("Delete");
+    let mut sources = delete
+        .from
+        .iter()
+        .map(|phase| phase.as_str())
+        .collect::<Vec<_>>();
+    sources.sort_unstable();
+    assert_eq!(sources, ["Revoked", "Ruled", "Spent", "Superseded"]);
+    assert_eq!(delete.to.as_str(), "Deleted");
+    assert!(ruling.state.terminal_phases.contains(&delete.to));
 }
 
 /// The MobMachine bookkeeping fix: nothing but ResumeStopped and Reset leaves

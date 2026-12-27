@@ -35,7 +35,17 @@ them.
 
 ## [Unreleased]
 
+## [0.9.34] - 2026-12-27
+
 ### Breaking
+
+- **Rust hosts replaying supervisor inputs (behavior change).** While
+  a rotation is waiting to revoke the previous supervisor, the machine
+  rejects `RevokeSupervisor` and `SupervisorTrustEdgeRevoked` for that
+  step. Retry with `ResumeSupervisorRotation` and acknowledge removal
+  with `SupervisorRotationPreviousRevoked`. Use the original operation
+  ID for both. A later binding change preserves the rotation receipt,
+  so start a new rotation with a fresh ID.
 
 - Rust hosts matching `WorkRegisterToolContract` exhaustively must handle
   `Revoke`, `Spend` and `Delete`. Hosts that opt in to register tools can
@@ -127,8 +137,22 @@ them.
   `workgraph_register_spend` and `workgraph_register_delete` on their own
   rulings through the opt-in register tools. All three are deferred in
   adaptive catalogs and require the current responsibility version.
+- A Rust host can use `PersistentRuntimeExecutor::with_decision_digest_selector`
+  to show a replacement session a summary of rulings for one input.
+  The executor checks access at dispatch. The digest excludes the
+  original message and grants no permission to act.
 
 ### Fixed
+
+- Python and TypeScript SDKs no longer fall back to running `rkat rpc`
+  when they cannot find `rkat-rpc`. The current CLI treats `rpc` as a
+  prompt. The SDKs report installation failures, reject malformed
+  contract versions and stop the child process if initialization fails.
+- A process shutting down or recovering a stale realm lease now checks
+  which file it owns before updating or removing it. A delayed heartbeat
+  or cleanup cannot overwrite a successor's lease.
+- The CLI warns when resuming a standalone session installs a replacement
+  comms identity. Peers may need to trust the new identity.
 
 - When stored settings cannot be restored, session reads and turn starts
   now return a `session_restore_rejected` error through JSON-RPC, REST and
@@ -64642,7 +64666,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.33...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.34...HEAD
+[0.9.34]: https://github.com/lukacf/meerkat/compare/v0.9.33...v0.9.34
 [0.9.33]: https://github.com/lukacf/meerkat/compare/v0.9.32...v0.9.33
 [0.9.32]: https://github.com/lukacf/meerkat/compare/v0.9.31...v0.9.32
 [0.9.31]: https://github.com/lukacf/meerkat/compare/v0.9.30...v0.9.31

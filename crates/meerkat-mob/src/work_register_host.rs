@@ -219,8 +219,6 @@ pub enum MobWorkDeclaredRowNotInForce {
     /// mob. The row stays in the record until the host withdraws it or
     /// declares in its place.
     SeatEnded,
-    /// The grant reached its delegation, review or expiry deadline.
-    Expired,
     /// The mob seats no such member now and does not know that the row's
     /// seat has ended: the member is being retired, its session binding is
     /// away, or this host cannot bind it.
@@ -235,6 +233,9 @@ pub enum MobWorkDeclaredRowNotInForce {
     /// take-over is held on it. A host that takes a succession back, used
     /// or not, withdraws it; its same declaration again makes a new row.
     Used,
+    // Append new reasons to preserve the numeric values in existing hosts.
+    /// The grant reached its delegation, review or expiry deadline.
+    Expired,
 }
 
 /// Where the table holds a row.

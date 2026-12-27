@@ -82,7 +82,58 @@ email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
 
-## Responsibility register changes after 0.9.33
+## Upgrading to 0.9.34
+
+Upgrade Core and Meta together using the [usual steps](#steps). Pin the
+Rust crates to `=0.9.34` and pair each SDK with its matching executable.
+The responsibility register can add storage domains and enroll a writer
+on first use. Review [register recovery](#register-storage-and-recovery)
+before starting a gateway that uses it.
+
+### Check SDK startup and session recovery
+
+For the Core Python and TypeScript SDKs, check that `MEERKAT_BIN_PATH`
+and any explicit client path point to `rkat-rpc` if set. The SDKs no
+longer fall back to the CLI on `PATH`. With no local RPC executable or
+override, they try to obtain a verified copy. On an offline host, install
+`rkat-rpc` first.
+
+If `session/read` or `turn/start` returns JSON-RPC error `-32603`, check
+`error.data.kind`. For `session_restore_rejected`, record the session ID
+and `error.data.record` (`metadata`, `build_state`, `deferred_turn` or
+`lifecycle_terminal`). Stop automatic retries. Preserve the stored session
+and resolve the rejected settings before starting a turn. Do not replace
+them with defaults.
+
+### Update Rust hosts
+
+- Handle `SurfaceSessionRecoveryError::RestoreRejected(record)` and
+  `BuildAgentError::SessionRestore(record)`. Return
+  `SessionError::restore_rejected(record)` to preserve the category.
+- In `WorkGraphRestRoute`, authorize `RegisterInput` separately for
+  each request. In `WorkRegisterToolContract`, handle `Revoke`, `Spend`
+  and `Delete`. Review the new `Withdraw` input and the `Revoked`,
+  `Spent` and `Deleted` phases in the ruling lifecycle. Rebuild tables
+  indexed by `TransitionId` because the numeric values have changed.
+- If you drive supervisor rotation directly, retry the previous
+  supervisor's removal with `ResumeSupervisorRotation` and confirm it
+  with `SupervisorRotationPreviousRevoked`, both using the rotation ID.
+
+### Verify new standing instructions in Meta
+
+Ordinary edits need no migration. Existing instructions remain
+unattributed. A trusted Python or TypeScript stdio host can supply a
+private archive callback to verify a new instruction. Reserve submits
+the edit. If the response is lost or the pending link is missing, check
+the operation by request ID and the host archive before saving again.
+
+The authenticated Console has a separate, optional archive. To enable
+it, set both `--instruction-archive-dir` and
+`--instruction-archive-ttl-seconds` on `rpc_gateway --persistent`.
+Use a private directory outside the member file root. Withdrawing the
+original ends private reads and leaves the instruction in effect.
+
+### Prepare the responsibility register
 
 If you use the [responsibility register](/reference/workgraph-reference#responsibility-register),
 stop every writer before upgrading. Back up the complete realm, including

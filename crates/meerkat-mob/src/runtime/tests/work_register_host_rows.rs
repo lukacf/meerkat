@@ -4399,3 +4399,12 @@ async fn work_register_door_the_host_let_go_is_asked_nothing_and_the_use_is_not_
     assert_eq!(mob.standing(&row), MobWorkDeclaredRowStanding::InForce);
     assert_eq!(mob.host.row_in(&slot), Some(row), "the record is as it was");
 }
+
+#[test]
+fn declared_row_reasons_keep_their_published_discriminants() {
+    use MobWorkDeclaredRowNotInForce as Reason;
+    assert_eq!(Reason::SeatEnded as isize, 0);
+    assert_eq!(Reason::MemberNotSeated as isize, 1);
+    assert_eq!(Reason::CandidateLaunch as isize, 2);
+    assert_eq!(Reason::Used as isize, 3);
+}

@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.34
+
 ### Added
 
 - With a matching 0.9.34 stdio gateway, `runtime.identities` offers
@@ -14,6 +16,15 @@ All notable changes to the Python SDK are documented here.
   and archive before considering another save. Complete only after the
   instruction takes effect. Verify checks access for one named reader
   and returns no message text.
+
+### Upgrade
+
+- Existing 0.9.33 clients can keep using ordinary instruction edits.
+  To opt in, obtain consent to replace the instruction with one whole
+  message, including forks (`include_forks=True`). Save the request ID
+  before submitting. After a timeout, compare the archive with
+  `await runtime.identities.operation(request_id=request_id)`
+  before retrying.
 
 ## 0.9.33
 

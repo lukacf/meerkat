@@ -370,6 +370,34 @@ class DecoratorConformanceGate(unittest.TestCase):
             ["defaulted_refusal", "plain_default"],
         )
 
+    def test_multiline_unit_partition_keeps_only_the_double_in_the_test_region(self) -> None:
+        source = '''
+#[cfg(test)]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-2",
+    feature = "unit-voice"
+))]
+mod tests {
+    impl RuntimeStore for CensusDouble {
+        fn fixture() { let _bad_json = "{"; }
+    }
+}
+#[cfg(any(
+    feature = "persistent",
+    feature = "memory"
+))]
+pub mod production {
+    impl RuntimeStore for ForgetfulStore {
+        fn read() {}
+    }
+}
+'''
+        lines = source.splitlines()
+        for scanner in (gate, authority):
+            self.assertEqual(scanner.test_regions(lines), [(1, lines.index("}") + 1)])
+        self.assertEqual(gate.production_impls(source, "RuntimeStore"), [("ForgetfulStore", {"read"})])
+
     def test_one_line_test_module_does_not_swallow_the_production_code_after_it(self) -> None:
         # A module that closes on its declaration line ends its test region
         # there. Otherwise the incomplete wrapper and the public module right

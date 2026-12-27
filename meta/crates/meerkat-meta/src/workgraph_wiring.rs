@@ -16,7 +16,7 @@
 //! `owner_id` choice. Meerkat hosts refuse to invent a realm, so callers must
 //! always pass a real one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use meerkat::{
@@ -433,7 +433,13 @@ impl WorkGraphAttentionLedgerStart {
 #[non_exhaustive]
 pub struct WorkGraphStores {
     graph: Arc<dyn WorkGraphStore>,
-    register: Arc<dyn meerkat::WorkRegisterStore>,
+    register: RegisterBackend,
+}
+
+#[derive(Clone)]
+enum RegisterBackend {
+    Durable(Arc<SqliteWorkGraphStore>),
+    Ephemeral(Arc<meerkat::MemoryWorkRegisterStore>),
 }
 
 impl WorkGraphStores {
@@ -448,7 +454,7 @@ impl WorkGraphStores {
                 let store = Arc::new(store);
                 Ok(Self {
                     graph: Arc::clone(&store) as Arc<dyn WorkGraphStore>,
-                    register: store,
+                    register: RegisterBackend::Durable(store),
                 })
             }
             Err(error) => {
@@ -468,7 +474,9 @@ impl WorkGraphStores {
     pub fn ephemeral() -> Self {
         let graph = Arc::new(MemoryWorkGraphStore::new());
         Self {
-            register: Arc::new(meerkat::MemoryWorkRegisterStore::beside(Arc::clone(&graph))),
+            register: RegisterBackend::Ephemeral(Arc::new(
+                meerkat::MemoryWorkRegisterStore::beside(Arc::clone(&graph)),
+            )),
             graph,
         }
     }
@@ -520,8 +528,86 @@ impl WorkGraphStores {
     /// The store of the register kept in this graph.
     #[must_use]
     pub fn register(&self) -> Arc<dyn meerkat::WorkRegisterStore> {
-        Arc::clone(&self.register)
+        match &self.register {
+            RegisterBackend::Durable(store) => store.clone(),
+            RegisterBackend::Ephemeral(store) => store.clone(),
+        }
     }
+
+    /// Take the register for one gateway launch. Only an authoritative
+    /// launch with an enabled register surface may enroll a durable writer.
+    /// A copy may have lost a withdrawal or spend. Withhold current reads
+    /// too if the independent witness cannot establish continuity.
+    #[must_use]
+    pub fn gateway_register(
+        &self,
+        authority: crate::mob_composition_manifest::CompositionAuthority,
+        member_tools: bool,
+        state_dir: &Path,
+    ) -> Option<Arc<dyn meerkat::WorkRegisterStore>> {
+        self.gateway_register_in(authority, member_tools, state_dir, || {
+            std::env::var_os("META_WORK_REGISTER_WITNESS_DIR")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    crate::storage_layout::default_gateway_home()
+                        .ok()
+                        .map(|home| home.join("work-register-witnesses"))
+                })
+        })
+    }
+
+    fn gateway_register_in(
+        &self,
+        authority: crate::mob_composition_manifest::CompositionAuthority,
+        member_tools: bool,
+        state_dir: &Path,
+        directory: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<Arc<dyn meerkat::WorkRegisterStore>> {
+        if !authority.speaks_for_composition()
+            || !(member_tools || crate::console_work_grants::configured())
+        {
+            return None;
+        }
+        if let RegisterBackend::Durable(store) = &self.register
+            && !directory()
+                .and_then(|dir| register_witness_path(store.path(), state_dir, &dir))
+                .is_some_and(|path| store.claim_register_writer(path).is_ok())
+        {
+            tracing::warn!(
+                "work register unavailable: cannot establish continuity with its independent \
+                 witness; check META_WORK_REGISTER_WITNESS_DIR and the active writer"
+            );
+            return None;
+        }
+        Some(self.register())
+    }
+}
+
+/// Keep one file per physical database across gateway restarts. An explicit
+/// WorkGraph directory can be outside the gateway's own state directory.
+/// The witness must survive a restore of either directory.
+fn register_witness_path(database: &Path, state: &Path, directory: &Path) -> Option<PathBuf> {
+    use crate::storage_layout::canonicalize_storage_root;
+    use sha2::{Digest, Sha256};
+
+    if !directory.is_absolute() {
+        return None;
+    }
+    let database = database.canonicalize().ok()?;
+    let graph_dir = database.parent()?;
+    let state = canonicalize_storage_root(state).ok()?;
+    let independent = |dir: &Path| !dir.starts_with(&state) && !dir.starts_with(graph_dir);
+    let directory = canonicalize_storage_root(directory).ok()?;
+    if !independent(&directory) {
+        return None;
+    }
+    std::fs::create_dir_all(&directory).ok()?;
+    let directory = directory.canonicalize().ok()?;
+    if !independent(&directory) {
+        return None;
+    }
+    let id = Sha256::digest(database.as_os_str().as_encoded_bytes());
+    Some(directory.join(format!("{id:x}.witness")))
 }
 
 /// The register store a launch hands on for its members' register tools
@@ -1703,6 +1789,157 @@ mod tests {
         assert!(member_work_register_store(false, Some(stores.register())).is_none());
         assert!(member_work_register_store(true, None).is_none());
         assert!(member_work_register_store(false, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_register_requires_an_enabled_authoritative_launch_and_an_external_directory() {
+        use crate::mob_composition_manifest::CompositionAuthority::{
+            Authoritative, NonAuthoritative,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let graph = root.path().join("graph");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&graph).unwrap();
+        let stores = WorkGraphStores::open(&graph).unwrap();
+        let disabled = || panic!("a disabled register must not resolve its witness");
+        assert!(
+            stores
+                .gateway_register_in(NonAuthoritative, true, &state, disabled)
+                .is_none()
+        );
+        crate::console_work_grants::with_test_grants("[]", async {
+            assert!(
+                stores
+                    .gateway_register_in(Authoritative, false, &state, disabled)
+                    .is_none()
+            );
+        })
+        .await;
+        let misplaced = [
+            state.join("witness"),
+            graph.join("witness"),
+            PathBuf::from("relative"),
+        ];
+        for directory in misplaced {
+            assert!(
+                stores
+                    .gateway_register_in(Authoritative, true, &state, || Some(directory))
+                    .is_none()
+            );
+        }
+        assert!(!state.join("witness").exists());
+        assert!(!graph.join("witness").exists());
+        let external = root.path().join("witness");
+        let enabled = || Some(external.clone());
+        let writer = stores
+            .gateway_register_in(Authoritative, true, &state, enabled)
+            .unwrap();
+        let second = WorkGraphStores::open(&graph).unwrap();
+        assert!(
+            second
+                .gateway_register_in(Authoritative, true, &state, enabled)
+                .is_none()
+        );
+        let separate = WorkGraphStores::open(&state).unwrap();
+        assert!(
+            separate
+                .gateway_register_in(Authoritative, true, &state, enabled)
+                .is_some()
+        );
+        drop(stores);
+        assert!(
+            second
+                .gateway_register_in(Authoritative, true, &state, enabled)
+                .is_none()
+        );
+        drop(writer);
+        assert!(
+            second
+                .gateway_register_in(Authoritative, true, &state, enabled)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_register_refuses_a_copy_and_a_stale_restore_at_the_same_path() {
+        use crate::mob_composition_manifest::CompositionAuthority::Authoritative;
+        use meerkat::{
+            WorkActor, WorkAdmissionKey, WorkOwnerKey, WorkRegisterInput, WorkRegisterRequest,
+            WorkRegisterService,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let backup = root.path().join("backup");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        let database = state.join(WORKGRAPH_STORE_FILE);
+        let old = backup.join(WORKGRAPH_STORE_FILE);
+        let claim = |stores: &WorkGraphStores, state: &Path| {
+            stores.gateway_register_in(Authoritative, true, state, || {
+                Some(root.path().join("witness"))
+            })
+        };
+        {
+            let stores = WorkGraphStores::open(&state).unwrap();
+            let register = claim(&stores, &state).unwrap();
+            let graph = stores.service("office");
+            let item = graph
+                .create(CreateWorkItemRequest {
+                    title: "Check totals".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let holder = WorkOwnerKey::principal("editor").unwrap();
+            graph
+                .claim(meerkat::ClaimWorkItemRequest {
+                    id: item.id.clone(),
+                    expected_revision: item.revision,
+                    realm_id: None,
+                    namespace: None,
+                    owner: meerkat::WorkOwner::new(holder.clone()),
+                    lease_seconds: None,
+                    lease_expires_at: None,
+                })
+                .await
+                .unwrap();
+            rusqlite::Connection::open(&database)
+                .unwrap()
+                .execute("VACUUM INTO ?1", [old.to_str().unwrap()])
+                .unwrap();
+            let actor = WorkActor::host_principal(holder).unwrap();
+            let result = WorkRegisterService::new(graph, register)
+                .bound_to(actor)
+                .input(WorkRegisterRequest::new(
+                    WorkAdmissionKey::new("check").unwrap(),
+                    WorkRegisterInput::open(item.id),
+                ))
+                .await
+                .unwrap();
+            assert!(result.receipt().is_some());
+        }
+        let current = WorkGraphStores::open(&state).unwrap();
+        assert!(claim(&current, &state).is_some());
+        drop(current);
+        let copy = WorkGraphStores::open(&backup).unwrap();
+        assert!(claim(&copy, &backup).is_none());
+        drop(copy);
+        std::fs::copy(old, &database).unwrap();
+        let stale = WorkGraphStores::open(&state).unwrap();
+        assert!(claim(&stale, &state).is_none());
+        assert!(
+            stale
+                .service("office")
+                .create(CreateWorkItemRequest {
+                    title: "Unrelated graph work".into(),
+                    ..Default::default()
+                })
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

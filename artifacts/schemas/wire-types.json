@@ -248655,8 +248655,128 @@
   },
   "WorkRegisterCitation": {
     "$defs": {
+      "PrincipalId": {
+        "description": "Stable, caller-visible principal id.\n\nLegacy deserialization preserves previously persisted strings, including\nthose rejected by [`Self::new`]. Qualified [`PrincipalRef`] deserialization\nvalidates the id; migrating unqualified persisted ids is a separate step.",
+        "type": "string"
+      },
+      "PrincipalKind": {
+        "description": "Generic principal categories. Product-specific role names belong outside\ncore and may be mapped to these typed categories by clients.",
+        "enum": [
+          "human",
+          "personal_agent",
+          "shared_agent",
+          "runtime_host",
+          "service_account"
+        ],
+        "type": "string"
+      },
+      "PrincipalQualification": {
+        "description": "Whether an identity has an explicit trust-domain namespace.\n\nUnqualified identity preserves trusted-embedded and legacy wire contracts;\nit must not be silently assigned a domain for governed use. Qualification\nis identity vocabulary, not proof of authentication or authorization.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unqualified",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "qualified",
+                "type": "string"
+              },
+              "trust_domain_id": {
+                "$ref": "#/$defs/TrustDomainId"
+              }
+            },
+            "required": [
+              "kind",
+              "trust_domain_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PrincipalRef": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "qualification": {
+                  "properties": {
+                    "kind": {
+                      "const": "qualified"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                }
+              },
+              "required": [
+                "qualification"
+              ]
+            },
+            "then": {
+              "properties": {
+                "id": {
+                  "allOf": [
+                    {
+                      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+                    },
+                    {
+                      "not": {
+                        "pattern": "[\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008a\\u008b\\u008c\\u008d\\u008e\\u008f\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009a\\u009b\\u009c\\u009d\\u009e\\u009f]"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ],
+        "description": "Typed principal reference.\n\nPublic fields preserve the existing data contract, so an in-memory value\nis not proof of valid or authenticated identity. Governed admission must\ncall [`Self::validate_qualified`] and separately establish caller authority.",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "kind": {
+            "$ref": "#/$defs/PrincipalKind"
+          },
+          "qualification": {
+            "$ref": "#/$defs/PrincipalQualification"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
       "SessionId": {
         "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "TrustDomainId": {
+        "allOf": [
+          {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+          },
+          {
+            "not": {
+              "pattern": "[\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008a\\u008b\\u008c\\u008d\\u008e\\u008f\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009a\\u009b\\u009c\\u009d\\u009e\\u009f]"
+            }
+          }
+        ],
+        "description": "Exact, opaque trust-domain namespace for a qualified principal id.\n\nDomain ids are not inferred from hostnames or normalized. Constructing one\nvalidates its syntax, not the caller's authority to assert that domain.",
         "type": "string"
       },
       "WorkActorRecord": {
@@ -248701,6 +248821,112 @@
         "description": "The other side's party in a declared exchange, as an opaque reference.\n\nCore never resolves it, never treats it as a local owner and never\nderives a permission from it. The host supplies it from its\ndeclaration.",
         "type": "string"
       },
+      "WorkDecisionAuthority": {
+        "description": "How the host establishes the decision maker's authority. A grant\nissuer and a quoted speaker can both differ from the decision maker.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A person acting through the host's authenticated principal.",
+            "properties": {
+              "identity": {
+                "$ref": "#/$defs/WorkDecisionIdentity",
+                "description": "The canonical person the host authenticated."
+              },
+              "kind": {
+                "const": "person",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "identity"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A standing operator or host declaration, without personal attribution.",
+            "properties": {
+              "kind": {
+                "const": "host_declaration",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A seated agent acting on a time-limited delegation.",
+            "properties": {
+              "grant_ends_at": {
+                "description": "Exclusive end of the delegation.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "kind": {
+                "const": "delegated_agent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "grant_ends_at"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "An agent's provisional convention. A finite deadline is mandatory.",
+            "properties": {
+              "kind": {
+                "const": "agent_convention",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Evidence only. This cannot establish a right to rule.",
+            "properties": {
+              "kind": {
+                "const": "non_deciding_source",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkDecisionDuration": {
+        "description": "How long a decision applies. On an interpretation this is the\nparticipant's reading only. A host grant must specify once or standing.",
+        "oneOf": [
+          {
+            "const": "once",
+            "description": "For this occasion only.",
+            "type": "string"
+          },
+          {
+            "const": "standing",
+            "description": "For this and future occasions.",
+            "type": "string"
+          },
+          {
+            "const": "unspecified",
+            "description": "The duration is unclear or unstated.",
+            "type": "string"
+          }
+        ]
+      },
       "WorkDecisionGrant": {
         "description": "The grant a decision right rests on, with its source. Only a host\nanswer produces one ([`WorkDecisionGrantAnswer::Granted`]); no request\ncarries it.",
         "properties": {
@@ -248719,12 +248945,164 @@
         ],
         "type": "object"
       },
+      "WorkDecisionIdentity": {
+        "additionalProperties": false,
+        "description": "A host's qualified decision maker. An identity identifies a person\nonly. It grants neither a role nor access to a private original.",
+        "properties": {
+          "principal": {
+            "$ref": "#/$defs/PrincipalRef"
+          }
+        },
+        "required": [
+          "principal"
+        ],
+        "type": "object"
+      },
       "WorkDecisionScope": {
         "description": "What a decision may be about: a set of topics.\n\nA decider is bound with a scope and a proposal states one; the decider\nmay rule on a proposal only where its bound scope covers the proposal's,\nwhich is set inclusion and nothing else.",
         "items": {
           "$ref": "#/$defs/WorkDecisionTopic"
         },
         "type": "array"
+      },
+      "WorkDecisionSubject": {
+        "description": "An additional, stable subject within this responsibility's namespace.\nHost IDs identify the enduring subject, never a session or seat token.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A roster identity qualified by its mob.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionSubjectId"
+              },
+              "kind": {
+                "const": "agent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A profile in the host's catalog.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionSubjectId"
+              },
+              "kind": {
+                "const": "profile",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A named mob.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionSubjectId"
+              },
+              "kind": {
+                "const": "mob",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A host-defined household.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionSubjectId"
+              },
+              "kind": {
+                "const": "household",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A lasting topic within the host's namespace.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionTopic"
+              },
+              "kind": {
+                "const": "topic",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkDecisionSubjectId": {
+        "description": "A lasting host identity within the register's realm and namespace.",
+        "type": "string"
+      },
+      "WorkDecisionTerms": {
+        "additionalProperties": false,
+        "description": "Host-owned, operative terms. The earliest deadline ends applicability.\nRatification requires a fresh ruling with its own held grant.",
+        "properties": {
+          "authority": {
+            "$ref": "#/$defs/WorkDecisionAuthority",
+            "description": "Origin of decision authority."
+          },
+          "duration": {
+            "$ref": "#/$defs/WorkDecisionDuration",
+            "description": "The host must choose once or standing."
+          },
+          "expires_at": {
+            "description": "Exclusive end of applicability.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_at": {
+            "description": "A review becomes mandatory at this instant.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "$ref": "#/$defs/WorkDecisionSubject",
+            "description": "The durable subject in addition to the affected work and topics."
+          }
+        },
+        "required": [
+          "authority",
+          "subject",
+          "duration"
+        ],
+        "type": "object"
       },
       "WorkDecisionTopic": {
         "description": "One topic a decision can be about, as the host names it. Core\ncompares topics for equality and never reads a meaning from one.",
@@ -248774,6 +249152,52 @@
             "required": [
               "kind",
               "key"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A host declaration carrying mandatory decision terms. A distinct\ntag prevents older readers from silently discarding the limits.",
+            "properties": {
+              "kind": {
+                "const": "host_declaration_with_terms",
+                "type": "string"
+              },
+              "reference": {
+                "description": "The host's opaque reference.",
+                "type": "string"
+              },
+              "terms": {
+                "$ref": "#/$defs/WorkDecisionTerms",
+                "description": "Terms for the party, work and scope of this grant."
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "terms"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A principal's grant carrying mandatory decision terms.",
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/WorkOwnerKey",
+                "description": "The grant issuer, independent of the decider."
+              },
+              "kind": {
+                "const": "principal_with_terms",
+                "type": "string"
+              },
+              "terms": {
+                "$ref": "#/$defs/WorkDecisionTerms",
+                "description": "Terms for the party, work and scope of this grant."
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "terms"
             ],
             "type": "object"
           }
@@ -248905,6 +249329,17 @@
             "$ref": "#/$defs/WorkActorRecord",
             "description": "The decider that ruled."
           },
+          "deletion": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkRulingRevocation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present exactly when the ruling has been soft-deleted."
+          },
           "exceptions": {
             "description": "What the ruling does not cover.",
             "items": {
@@ -248935,6 +249370,17 @@
             "$ref": "#/$defs/WorkResponsibilityId",
             "description": "The responsibility it was made on."
           },
+          "revocation": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkRulingRevocation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Original revocation, retained after soft deletion."
+          },
           "ruled_at": {
             "description": "When it was ruled.",
             "format": "date-time",
@@ -248943,6 +249389,17 @@
           "scope": {
             "$ref": "#/$defs/WorkDecisionScope",
             "description": "What the ruling is about: the proposal's scope."
+          },
+          "spend": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkRulingSpend"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Original spend, retained after soft deletion."
           },
           "state": {
             "$ref": "#/$defs/WorkRulingState",
@@ -249018,6 +249475,78 @@
         "description": "Identity of one ruling within its realm and namespace. Minted by the\nservice when the ruling commits.",
         "type": "string"
       },
+      "WorkRulingRevocation": {
+        "description": "Revocation of a ruling, separate from the original decision.",
+        "properties": {
+          "actor": {
+            "$ref": "#/$defs/WorkActorRecord",
+            "description": "The original decider, bound again by the host."
+          },
+          "at": {
+            "description": "Time of the commit.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "grant": {
+            "$ref": "#/$defs/WorkDecisionGrant",
+            "description": "The grant the host held across this commit."
+          },
+          "reason": {
+            "description": "The decider’s reason for withdrawing this ruling.",
+            "type": "string"
+          },
+          "responsibility_version": {
+            "description": "Responsibility version after this step.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actor",
+          "grant",
+          "reason",
+          "at",
+          "responsibility_version"
+        ],
+        "type": "object"
+      },
+      "WorkRulingSpend": {
+        "description": "The single recorded use of a one-time approval.",
+        "properties": {
+          "action_id": {
+            "description": "The host’s identifier for the action that used the approval.",
+            "type": "string"
+          },
+          "actor": {
+            "$ref": "#/$defs/WorkActorRecord",
+            "description": "The original decider, bound again by the host."
+          },
+          "at": {
+            "description": "Time of the commit.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "grant": {
+            "$ref": "#/$defs/WorkDecisionGrant",
+            "description": "The grant the host held across this commit."
+          },
+          "responsibility_version": {
+            "description": "Responsibility version after this step.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actor",
+          "grant",
+          "action_id",
+          "at",
+          "responsibility_version"
+        ],
+        "type": "object"
+      },
       "WorkRulingState": {
         "description": "The state of a ruling.",
         "oneOf": [
@@ -249029,6 +249558,21 @@
           {
             "const": "superseded",
             "description": "A later ruling replaced it. It is kept as it was ruled.",
+            "type": "string"
+          },
+          {
+            "const": "revoked",
+            "description": "Its original decider revoked it.",
+            "type": "string"
+          },
+          {
+            "const": "spent",
+            "description": "The host recorded the one use of this approval.",
+            "type": "string"
+          },
+          {
+            "const": "deleted",
+            "description": "Soft-deleted. The audit record and earlier history are retained.",
             "type": "string"
           }
         ]
@@ -249383,8 +249927,368 @@
     "title": "WorkRegisterErrorData",
     "type": "object"
   },
+  "WorkRegisterOutcome": {
+    "$defs": {
+      "WorkAdmission": {
+        "description": "The exact identity of one keyed admission: its key and the canonical digest\nof the complete scope-resolved creation request.\n\n[`crate::WorkGraphService::admission_identity`] computes it without touching\nthe store, and a [`crate::WorkGraphAdmissionFence`] receives it so the host\ncan bind its current authority to this exact admission. Holding it grants no\ncreation, replay or namespace permission.",
+        "properties": {
+          "key": {
+            "$ref": "#/$defs/WorkAdmissionKey"
+          },
+          "request_digest": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "request_digest"
+        ],
+        "type": "object"
+      },
+      "WorkAdmissionKey": {
+        "description": "Caller-owned key that makes one work item admission exact and durable.\n\nWithin a realm and namespace the key admits at most one item. Repeating a\nkeyed create with the same request returns that item\n([`WorkAdmissionOutcome::Replayed`]); the same key with a different request\nis a typed [`WorkAdmissionOutcome::Conflict`], never a silent duplicate or an\noverwrite. The key is admission identity only: it grants no authority and is\nnot a display or provenance reference (use [`ExternalWorkRef`] for those).\n\nUnlike [`WorkItemId`], the value must already be canonical: surrounding\nwhitespace is rejected rather than trimmed, so two distinct caller strings\ncan never collapse onto one admission.",
+        "type": "string"
+      },
+      "WorkProposalId": {
+        "description": "Identity of one proposal within its realm and namespace. Minted by\nthe service when the proposal commits.",
+        "type": "string"
+      },
+      "WorkRegisterReceipt": {
+        "description": "What a committed register input wrote.",
+        "properties": {
+          "at": {
+            "description": "When the commit happened.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "child_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkResponsibilityId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a delegation: the child responsibility it created."
+          },
+          "identity": {
+            "$ref": "#/$defs/WorkAdmission",
+            "description": "The input's key and digest."
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkProposalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a proposal, an answer and a ruling: the proposal."
+          },
+          "responsibility_id": {
+            "$ref": "#/$defs/WorkResponsibilityId",
+            "description": "The responsibility the input acted on (for an open, the one it\ncreated)."
+          },
+          "responsibility_version": {
+            "description": "That responsibility's version after the commit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ruling_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkRulingId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ruling made, revoked, deleted or spent."
+          },
+          "step": {
+            "$ref": "#/$defs/WorkRegisterStep",
+            "description": "The step the input took."
+          },
+          "supersedes": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkRulingId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a ruling that replaced an earlier one: that ruling."
+          }
+        },
+        "required": [
+          "responsibility_id",
+          "responsibility_version",
+          "step",
+          "identity",
+          "at"
+        ],
+        "type": "object"
+      },
+      "WorkRegisterStep": {
+        "description": "The step a register input takes.",
+        "oneOf": [
+          {
+            "const": "open",
+            "description": "A responsibility was opened.",
+            "type": "string"
+          },
+          {
+            "const": "delegate",
+            "description": "A child was delegated.",
+            "type": "string"
+          },
+          {
+            "const": "name",
+            "description": "A participant was named.",
+            "type": "string"
+          },
+          {
+            "const": "bind_decider",
+            "description": "The decider was recorded.",
+            "type": "string"
+          },
+          {
+            "const": "propose",
+            "description": "A proposal was made.",
+            "type": "string"
+          },
+          {
+            "const": "answer",
+            "description": "A proposal was answered.",
+            "type": "string"
+          },
+          {
+            "const": "rule",
+            "description": "A proposal was ruled on.",
+            "type": "string"
+          },
+          {
+            "const": "take_over",
+            "description": "The responsibility was taken over.",
+            "type": "string"
+          },
+          {
+            "const": "revoke",
+            "description": "Revoke an operative ruling without replacing it.",
+            "type": "string"
+          },
+          {
+            "const": "delete",
+            "description": "Soft-delete a ruling, retaining its entire audit history.",
+            "type": "string"
+          },
+          {
+            "const": "spend",
+            "description": "Record the single use of an operative one-time approval.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkResponsibilityId": {
+        "description": "Identity of one responsibility within its realm and namespace.\nMinted by the service when the responsibility is opened or\ndelegated; a caller never chooses it.",
+        "type": "string"
+      },
+      "WorkRulingId": {
+        "description": "Identity of one ruling within its realm and namespace. Minted by the\nservice when the ruling commits.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Result of a keyed register input that was not refused.",
+    "oneOf": [
+      {
+        "description": "The key was new and the input committed.",
+        "properties": {
+          "outcome": {
+            "const": "committed",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/$defs/WorkRegisterReceipt",
+            "description": "The receipt of the commit."
+          }
+        },
+        "required": [
+          "outcome",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The key was already recorded with the same input. Nothing was\nwritten; this is the first receipt.",
+        "properties": {
+          "outcome": {
+            "const": "replayed",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/$defs/WorkRegisterReceipt",
+            "description": "The receipt of the original commit."
+          }
+        },
+        "required": [
+          "outcome",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The key was already recorded with another input. Nothing was\nwritten.",
+        "properties": {
+          "input_key": {
+            "$ref": "#/$defs/WorkAdmissionKey",
+            "description": "The key both inputs used."
+          },
+          "outcome": {
+            "const": "conflict",
+            "type": "string"
+          },
+          "step": {
+            "$ref": "#/$defs/WorkRegisterStep",
+            "description": "The step that owns the key."
+          }
+        },
+        "required": [
+          "outcome",
+          "input_key",
+          "step"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WorkRegisterOutcome"
+  },
   "WorkRegisterReadback": {
     "$defs": {
+      "PrincipalId": {
+        "description": "Stable, caller-visible principal id.\n\nLegacy deserialization preserves previously persisted strings, including\nthose rejected by [`Self::new`]. Qualified [`PrincipalRef`] deserialization\nvalidates the id; migrating unqualified persisted ids is a separate step.",
+        "type": "string"
+      },
+      "PrincipalKind": {
+        "description": "Generic principal categories. Product-specific role names belong outside\ncore and may be mapped to these typed categories by clients.",
+        "enum": [
+          "human",
+          "personal_agent",
+          "shared_agent",
+          "runtime_host",
+          "service_account"
+        ],
+        "type": "string"
+      },
+      "PrincipalQualification": {
+        "description": "Whether an identity has an explicit trust-domain namespace.\n\nUnqualified identity preserves trusted-embedded and legacy wire contracts;\nit must not be silently assigned a domain for governed use. Qualification\nis identity vocabulary, not proof of authentication or authorization.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unqualified",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "qualified",
+                "type": "string"
+              },
+              "trust_domain_id": {
+                "$ref": "#/$defs/TrustDomainId"
+              }
+            },
+            "required": [
+              "kind",
+              "trust_domain_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PrincipalRef": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "qualification": {
+                  "properties": {
+                    "kind": {
+                      "const": "qualified"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                }
+              },
+              "required": [
+                "qualification"
+              ]
+            },
+            "then": {
+              "properties": {
+                "id": {
+                  "allOf": [
+                    {
+                      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+                    },
+                    {
+                      "not": {
+                        "pattern": "[\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008a\\u008b\\u008c\\u008d\\u008e\\u008f\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009a\\u009b\\u009c\\u009d\\u009e\\u009f]"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ],
+        "description": "Typed principal reference.\n\nPublic fields preserve the existing data contract, so an in-memory value\nis not proof of valid or authenticated identity. Governed admission must\ncall [`Self::validate_qualified`] and separately establish caller authority.",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "kind": {
+            "$ref": "#/$defs/PrincipalKind"
+          },
+          "qualification": {
+            "$ref": "#/$defs/PrincipalQualification"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "TrustDomainId": {
+        "allOf": [
+          {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+          },
+          {
+            "not": {
+              "pattern": "[\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008a\\u008b\\u008c\\u008d\\u008e\\u008f\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009a\\u009b\\u009c\\u009d\\u009e\\u009f]"
+            }
+          }
+        ],
+        "description": "Exact, opaque trust-domain namespace for a qualified principal id.\n\nDomain ids are not inferred from hostnames or normalized. Constructing one\nvalidates its syntax, not the caller's authority to assert that domain.",
+        "type": "string"
+      },
       "WorkActorRecord": {
         "description": "What a record keeps of the actor that made a decision.\n\nProvenance only: it grants nothing, and no constructor turns it back into\na [`WorkActor`].",
         "properties": {
@@ -249461,6 +250365,92 @@
         ],
         "type": "object"
       },
+      "WorkDecisionAuthority": {
+        "description": "How the host establishes the decision maker's authority. A grant\nissuer and a quoted speaker can both differ from the decision maker.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A person acting through the host's authenticated principal.",
+            "properties": {
+              "identity": {
+                "$ref": "#/$defs/WorkDecisionIdentity",
+                "description": "The canonical person the host authenticated."
+              },
+              "kind": {
+                "const": "person",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "identity"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A standing operator or host declaration, without personal attribution.",
+            "properties": {
+              "kind": {
+                "const": "host_declaration",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A seated agent acting on a time-limited delegation.",
+            "properties": {
+              "grant_ends_at": {
+                "description": "Exclusive end of the delegation.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "kind": {
+                "const": "delegated_agent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "grant_ends_at"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "An agent's provisional convention. A finite deadline is mandatory.",
+            "properties": {
+              "kind": {
+                "const": "agent_convention",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Evidence only. This cannot establish a right to rule.",
+            "properties": {
+              "kind": {
+                "const": "non_deciding_source",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WorkDecisionCertainty": {
         "description": "The participant's confidence in this interpretation.",
         "oneOf": [
@@ -249482,7 +250472,7 @@
         ]
       },
       "WorkDecisionDuration": {
-        "description": "How long the participant understands the quoted words to apply.",
+        "description": "How long a decision applies. On an interpretation this is the\nparticipant's reading only. A host grant must specify once or standing.",
         "oneOf": [
           {
             "const": "once",
@@ -249516,6 +250506,19 @@
         "required": [
           "reference",
           "source"
+        ],
+        "type": "object"
+      },
+      "WorkDecisionIdentity": {
+        "additionalProperties": false,
+        "description": "A host's qualified decision maker. An identity identifies a person\nonly. It grants neither a role nor access to a private original.",
+        "properties": {
+          "principal": {
+            "$ref": "#/$defs/PrincipalRef"
+          }
+        },
+        "required": [
+          "principal"
         ],
         "type": "object"
       },
@@ -249595,6 +250598,145 @@
           }
         ]
       },
+      "WorkDecisionSubject": {
+        "description": "An additional, stable subject within this responsibility's namespace.\nHost IDs identify the enduring subject, never a session or seat token.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A roster identity qualified by its mob.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionSubjectId"
+              },
+              "kind": {
+                "const": "agent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A profile in the host's catalog.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionSubjectId"
+              },
+              "kind": {
+                "const": "profile",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A named mob.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionSubjectId"
+              },
+              "kind": {
+                "const": "mob",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A host-defined household.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionSubjectId"
+              },
+              "kind": {
+                "const": "household",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A lasting topic within the host's namespace.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/WorkDecisionTopic"
+              },
+              "kind": {
+                "const": "topic",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkDecisionSubjectId": {
+        "description": "A lasting host identity within the register's realm and namespace.",
+        "type": "string"
+      },
+      "WorkDecisionTerms": {
+        "additionalProperties": false,
+        "description": "Host-owned, operative terms. The earliest deadline ends applicability.\nRatification requires a fresh ruling with its own held grant.",
+        "properties": {
+          "authority": {
+            "$ref": "#/$defs/WorkDecisionAuthority",
+            "description": "Origin of decision authority."
+          },
+          "duration": {
+            "$ref": "#/$defs/WorkDecisionDuration",
+            "description": "The host must choose once or standing."
+          },
+          "expires_at": {
+            "description": "Exclusive end of applicability.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_at": {
+            "description": "A review becomes mandatory at this instant.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "$ref": "#/$defs/WorkDecisionSubject",
+            "description": "The durable subject in addition to the affected work and topics."
+          }
+        },
+        "required": [
+          "authority",
+          "subject",
+          "duration"
+        ],
+        "type": "object"
+      },
       "WorkDecisionTopic": {
         "description": "One topic a decision can be about, as the host names it. Core\ncompares topics for equality and never reads a meaning from one.",
         "type": "string"
@@ -249666,6 +250808,52 @@
             "required": [
               "kind",
               "key"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A host declaration carrying mandatory decision terms. A distinct\ntag prevents older readers from silently discarding the limits.",
+            "properties": {
+              "kind": {
+                "const": "host_declaration_with_terms",
+                "type": "string"
+              },
+              "reference": {
+                "description": "The host's opaque reference.",
+                "type": "string"
+              },
+              "terms": {
+                "$ref": "#/$defs/WorkDecisionTerms",
+                "description": "Terms for the party, work and scope of this grant."
+              }
+            },
+            "required": [
+              "kind",
+              "reference",
+              "terms"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A principal's grant carrying mandatory decision terms.",
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/WorkOwnerKey",
+                "description": "The grant issuer, independent of the decider."
+              },
+              "kind": {
+                "const": "principal_with_terms",
+                "type": "string"
+              },
+              "terms": {
+                "$ref": "#/$defs/WorkDecisionTerms",
+                "description": "Terms for the party, work and scope of this grant."
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "terms"
             ],
             "type": "object"
           }
@@ -250138,6 +251326,17 @@
             "$ref": "#/$defs/WorkActorRecord",
             "description": "The decider that ruled."
           },
+          "deletion": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkRulingRevocation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present exactly when the ruling has been soft-deleted."
+          },
           "exceptions": {
             "description": "What the ruling does not cover.",
             "items": {
@@ -250168,6 +251367,17 @@
             "$ref": "#/$defs/WorkResponsibilityId",
             "description": "The responsibility it was made on."
           },
+          "revocation": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkRulingRevocation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Original revocation, retained after soft deletion."
+          },
           "ruled_at": {
             "description": "When it was ruled.",
             "format": "date-time",
@@ -250176,6 +251386,17 @@
           "scope": {
             "$ref": "#/$defs/WorkDecisionScope",
             "description": "What the ruling is about: the proposal's scope."
+          },
+          "spend": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkRulingSpend"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Original spend, retained after soft deletion."
           },
           "state": {
             "$ref": "#/$defs/WorkRulingState",
@@ -250275,6 +251496,78 @@
         ],
         "type": "object"
       },
+      "WorkRulingRevocation": {
+        "description": "Revocation of a ruling, separate from the original decision.",
+        "properties": {
+          "actor": {
+            "$ref": "#/$defs/WorkActorRecord",
+            "description": "The original decider, bound again by the host."
+          },
+          "at": {
+            "description": "Time of the commit.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "grant": {
+            "$ref": "#/$defs/WorkDecisionGrant",
+            "description": "The grant the host held across this commit."
+          },
+          "reason": {
+            "description": "The decider’s reason for withdrawing this ruling.",
+            "type": "string"
+          },
+          "responsibility_version": {
+            "description": "Responsibility version after this step.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actor",
+          "grant",
+          "reason",
+          "at",
+          "responsibility_version"
+        ],
+        "type": "object"
+      },
+      "WorkRulingSpend": {
+        "description": "The single recorded use of a one-time approval.",
+        "properties": {
+          "action_id": {
+            "description": "The host’s identifier for the action that used the approval.",
+            "type": "string"
+          },
+          "actor": {
+            "$ref": "#/$defs/WorkActorRecord",
+            "description": "The original decider, bound again by the host."
+          },
+          "at": {
+            "description": "Time of the commit.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "grant": {
+            "$ref": "#/$defs/WorkDecisionGrant",
+            "description": "The grant the host held across this commit."
+          },
+          "responsibility_version": {
+            "description": "Responsibility version after this step.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actor",
+          "grant",
+          "action_id",
+          "at",
+          "responsibility_version"
+        ],
+        "type": "object"
+      },
       "WorkRulingState": {
         "description": "The state of a ruling.",
         "oneOf": [
@@ -250286,6 +251579,21 @@
           {
             "const": "superseded",
             "description": "A later ruling replaced it. It is kept as it was ruled.",
+            "type": "string"
+          },
+          {
+            "const": "revoked",
+            "description": "Its original decider revoked it.",
+            "type": "string"
+          },
+          {
+            "const": "spent",
+            "description": "The host recorded the one use of this approval.",
+            "type": "string"
+          },
+          {
+            "const": "deleted",
+            "description": "Soft-deleted. The audit record and earlier history are retained.",
             "type": "string"
           }
         ]
@@ -250316,6 +251624,20 @@
         },
         "type": "array"
       },
+      "deleted": {
+        "description": "Decisions removed from active use but retained for audit.",
+        "items": {
+          "$ref": "#/$defs/WorkRulingRead"
+        },
+        "type": "array"
+      },
+      "lapsed": {
+        "description": "Decisions past a host deadline at the time of this read. Their\noriginal records remain intact for historical citation.",
+        "items": {
+          "$ref": "#/$defs/WorkRulingRead"
+        },
+        "type": "array"
+      },
       "operative": {
         "description": "The rulings that stand, oldest first: its own, and those of the\nresponsibilities it was delegated under that affect its work.",
         "items": {
@@ -250337,6 +251659,20 @@
       "responsibility": {
         "$ref": "#/$defs/WorkResponsibility",
         "description": "The responsibility, with its parties."
+      },
+      "revoked": {
+        "description": "Decisions the decider withdrew.",
+        "items": {
+          "$ref": "#/$defs/WorkRulingRead"
+        },
+        "type": "array"
+      },
+      "spent": {
+        "description": "One-time decisions already used.",
+        "items": {
+          "$ref": "#/$defs/WorkRulingRead"
+        },
+        "type": "array"
       },
       "superseded": {
         "description": "The rulings a later ruling replaced, oldest first, each as it was\nruled.",

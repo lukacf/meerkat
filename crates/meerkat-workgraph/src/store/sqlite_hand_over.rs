@@ -51,8 +51,9 @@
 //!   [`WorkGraphStore::reconcile_attention_ledger_record_for_host`]);
 //! - [`WorkGraphStore::get_store_time_utc`], which reads no store.
 //!
-//! The responsibility register's store and the attention weighing ledger
-//! are other faces of this store and are not handed over here.
+//! The register also uses this runner for reads, unheld writes and writes
+//! under owned holds. Borrowed register holds stay on the caller’s thread.
+//! The attention weighing ledger is a separate face of this store.
 
 use std::future::Future;
 use std::pin::pin;
@@ -78,6 +79,7 @@ impl SqliteWorkGraphStore {
     fn for_a_blocking_thread(&self) -> Self {
         Self {
             path: self.path.clone(),
+            register_writer: Arc::clone(&self.register_writer),
             attention_continuity_witness: Arc::clone(&self.attention_continuity_witness),
             built_for_an_opted_in_host: Arc::clone(&self.built_for_an_opted_in_host),
             wait_timer: self.wait_timer.clone(),
@@ -89,7 +91,7 @@ impl SqliteWorkGraphStore {
 
 /// What a call answers when the runtime did not run its operation: it was
 /// shutting down before a blocking thread took the work. Nothing ran.
-pub(super) trait NotRun {
+pub(crate) trait NotRun {
     fn not_run() -> Self;
 }
 
@@ -157,7 +159,7 @@ fn not_answered_at_once() {
 ///
 /// The blocking thread writes its log lines where the caller's are written:
 /// to the caller's dispatcher, inside the caller's span.
-pub(super) async fn hand_over<T, W>(store: &SqliteWorkGraphStore, work: W) -> T
+pub(crate) async fn hand_over<T, W>(store: &SqliteWorkGraphStore, work: W) -> T
 where
     T: NotRun + Send + 'static,
     W: for<'a> FnOnce(OnThisThread<'a>) -> T + Send + 'static,

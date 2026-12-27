@@ -865,6 +865,9 @@ impl crate::WorkInstructionSource for Source<'_> {
 
 /// A principal participates as a consultant, not the chair. Keep no service
 /// or store handle outside the rig so a reopen really drops the old handle.
+#[path = "member_instruction_tests.rs"]
+mod member_instruction_tests;
+
 struct OperatorRow {
     seated: Seated,
     host: WorkActor,

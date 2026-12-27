@@ -144,7 +144,7 @@ The stock SDK gateway (`rpc_gateway`) consumes the `runtime_options` object of `
 | `native_realm` | Object `{realm_id, context_root, state_root, user_config_root}` | A realm a native host keeps, whose whole effective configuration every agent the gateway builds starts from, in place of `meerkat_config_path`: the two are refused together (`native_realm_config_conflict`). `realm_id` is the realm's id under `state_root`, the realms root it lives under; `user_config_root` is the home-like root whose `.rkat/config.toml` is the `global` realm's document; `context_root` is the native host's context root, which selects no document. Every field is required, each root is an absolute path, and no other field is accepted (`native_realm_invalid`). Read once at init with Meerkat's own native reader (`StorageLayout`, `FilesystemRealmConfigSource`, `EffectiveConfigReader`, the environment overrides, then `Config::validate`), copying and writing nothing. A realm the state root does not hold refuses init with `-32014` (`native_realm_unknown`), and so does one whose storage cannot be resolved (`native_realm_unreadable`); documents that cannot be read or do not validate refuse it with `-32602` (`native_realm_config_invalid`), as a bad `meerkat_config_path` file does. None falls back to the default configuration. Requires `member_auth_binding` (`member_auth_binding_required`). Refused at the top level of the init params. Python `.native_realm(realm_id, *, context_root, state_root, user_config_root)`, TypeScript `.nativeRealm({realmId, contextRoot, stateRoot, userConfigRoot})`. See [Native realm and member auth binding](#native-realm-and-member-auth-binding). |
 | `member_auth_binding` | Object `{realm, binding, profile?, origin?}` | The configured auth binding every member the gateway builds uses, exactly, or its build is refused: Meerkat's `AuthBindingRef`. `origin`, when present, must be `"configured"` (`member_auth_binding_origin`); a malformed value is `member_auth_binding_invalid`. Checked at init against the members' configuration (the native realm's, or the `meerkat_config_path` file's): a binding it does not define is `member_auth_binding_unknown`, a definition profile whose model or provider the binding does not serve is `member_auth_binding_mismatch`, and an automatic `[spawn_policy]`, an enabled model fallback target that names another binding or none, image generation, or the agent memory engines are `member_auth_binding_uncarried`. A spawn that names another binding is refused, and so are an agent's `mob_create` of a child mob that would make provider calls off the binding, `mob/adopt_member_identity_declaration` and `mob/apply_member_tool_declaration`. Every init refusal answers `-32602` before any agent factory is built and never falls back to a default binding. Refused at the top level of the init params. Python `.member_auth_binding(AuthBindingRef(...))`, TypeScript `.memberAuthBinding({...})`. See [Native realm and member auth binding](#native-realm-and-member-auth-binding). |
 | `workgraph` | Boolean or directory string | WorkGraph construction switch, default `true`. `false` disables the store, the member `workgraph_*` tools, the attention overlays and the `meta/workgraph/*` RPCs; a non-empty string is an explicit directory for the durable store (`workgraph.sqlite3` is created inside it); any other value fails initialization. Python `.workgraph(enabled)` and TypeScript `.workgraph(enabled)` take `true`, `false` or the directory string; an unused setter sends nothing and the gateway default applies. Store placement per launch mode, the auto-issued namespace grant and the memory-backed fallback are in [WorkGraph](#workgraph). For automatic attention turns, see [Idle pursuit](#idle-pursuit). |
-| `work_register_tools` | Boolean | Whether the gateway offers its mobs' members the ten tools of the responsibility register (`workgraph_register_*`; unstable, as the register is in Meerkat). Default `false`: a member's tool list holds no register tool, as in every release before. `true` offers them, beside the WorkGraph's item tools, to every member whose profile has `workgraph = true`, in the launch mob and in every mob the gateway hosts beside it; the register is kept in the gateway's own WorkGraph store. It is the choice of each launch and is stored nowhere. It needs the WorkGraph: `true` with `workgraph: false` fails initialization, and so does a value that is no boolean. The tools give a member no right by themselves: who may decide is what an operator [declares on the host's door](/api/rpc#responsibility-register-what-the-host-declares-host-door-only). Neither SDK has a setter for it yet; a host that starts the gateway itself passes it in `runtime_options`. `meta_gateway` takes the same switch as the `meta/init` param `work_register_tools`; it has no `workgraph` switch and refuses nothing for it, and where the switch is on it joins the resume key, so a launch with `--resume-from-registry` is answered only by a live runtime whose launch made the same choice. On either gateway a launch whose WorkGraph store does not open starts all the same, offers no register tool and logs one warning that names the option. |
+| `work_register_tools` | Boolean | Enables thirteen `workgraph_register_*` tools for members with `workgraph = true` in the launch mob and all hosted mobs. Defaults to `false`. Both tools and register are unstable. A member needs a [separate grant](/api/rpc#responsibility-register-what-the-host-declares-host-door-only) to decide. The [Console Decision Ledger](#console-decision-grants) can use the register with member tools disabled. Set this per launch. Neither SDK exposes a setter. Pass it in `runtime_options` when starting the gateway directly. A non-boolean or `true` with `workgraph: false` fails initialization. `meta_gateway` accepts `work_register_tools` in `meta/init`, has no `workgraph` switch and requires matching tool settings for `--resume-from-registry`. Both gateways keep the register in their WorkGraph store. If that store fails to open, startup continues with a warning and no register tools. |
 
 Unsupported nested fields fail initialization with `-32602` instead of being silently ignored.
 
@@ -2280,6 +2280,143 @@ wakes it owes and how an owed wake ends are Meerkat's, see
 [Waits](https://docs.rkat.ai/reference/workgraph-reference#waits); the two
 schedules a wait uses are under
 [Scheduling](/concepts/scheduling#work-item-waits).
+
+### Console decision grants
+
+The [Decision Ledger](/guides/console#decision-ledger) uses the mob's
+WorkGraph responsibility register. On an authoritative gateway, a valid,
+nonempty `META_CONSOLE_WORK_GRANTS` declaration enables the Console
+register with `work_register_tools` left at its default of `false`.
+Members receive no register tools from this declaration.
+
+Set `work_register_tools: true` only if members with WorkGraph tools should
+also have register tools. Use the top-level `meta/init` parameter on
+`meta_gateway` or `runtime_options.work_register_tools` on `rpc_gateway`.
+This switch independently enables the register and gives people no grant.
+Review member tool restrictions before enabling it. The deferred catalog
+includes `workgraph_register_revoke`, `workgraph_register_spend` and
+`workgraph_register_delete`.
+Use a durable [WorkGraph](#workgraph) to retain decisions across restarts.
+Before the first launch, check the [writer and witness](#register-writer-and-recovery).
+
+Configure [personal sign-in](/guides/authentication) and allow
+`workgraph.view` in the [access policy](/concepts/access-control).
+For changes, the person also needs `workgraph.manage`, a writable Console
+and an explicit decision grant. Administrator access, a work claim, member
+tools and the approval inbox's `approvers` mapping confer no decision
+authority in this register.
+
+Start with an existing work item in the target mob. If necessary, create
+one with `meta/workgraph/create` and copy `result.item.id`. Set
+`META_CONSOLE_WORK_GRANTS` in the environment of the process serving the
+Console. Replace the example's mob, work ID and sign-in details with the
+actual values.
+
+```bash
+export META_CONSOLE_WORK_GRANTS='[
+  {
+    "mob_id": "team",
+    "work_id": "work_1",
+    "issuer": "https://idp.example",
+    "subject": "alice",
+    "scope": ["release"],
+    "reference": "pilot-release-1",
+    "duration": "standing"
+  }
+]'
+```
+
+- `issuer` and `subject` identify the person by the verified issuer and
+  token `sub`. An email allowlist or a display name can't supply this pair.
+- One row must cover the exact mob, work item and every requested topic.
+  `scope` holds 1–32 distinct topics. Use a unique `reference` per row
+  and disjoint scopes for the same person, mob and item.
+- `decision_subject` identifies what the decision concerns. It defaults
+  to the sole topic. For multiple topics supply an object such as
+  `{"kind":"mob","id":"team"}`. Kinds are `agent`, `profile`, `mob`,
+  `household` and `topic`.
+- Set `duration` to `once` for a single occasion or `standing` for a
+  continuing decision. To spend an unconditional one-time approval, the
+  original decider must [record its use](/guides/console#record-use-of-a-one-time-approval)
+  explicitly. Reading the decision leaves it unchanged.
+  Optional `expires_at` and `review_at` are RFC 3339
+  timestamps. The earlier deadline ends applicability at that instant.
+  The Console presents these host-defined terms for review. The person
+  choosing a work item cannot extend the duration or edit the subject.
+
+An unset variable grants nothing. An invalid row, unknown field, duplicate
+reference or overlapping scope makes the entire declaration unavailable.
+Check the gateway warning for `META_CONSOLE_WORK_GRANTS`. Stop the serving
+process and restart it on the same store to change or withdraw grants.
+`meta_gateway --resume-from-registry` includes the declaration in its resume
+key. A different value cannot select the old process and does not stop it.
+
+Expired declarations still enable the register. A participant can read
+history and release their own decider claim with the usual WorkGraph
+permissions after their grant ends. Removing a row leaves history intact.
+If you remove the last row with member tools off, the register becomes
+unavailable, including for reads and decider releases. Release outstanding
+claims first. An empty array enables nothing.
+
+Check `meta/capabilities` as the intended person on `POST /console/rpc`,
+passing the target `mob_id` for a hosted team. Look for
+`meta/workgraph/decisions/list` and, for a writer,
+`meta/workgraph/decisions/create`. Each write checks the specific work
+and scope again. See [Record the first decision](/guides/console#record-the-first-decision).
+
+### Register writer and recovery
+
+On an authoritative launch with either register option enabled, a durable
+gateway claims one writer for the SQLite register. It checks the database
+against a separate file called a witness. The witness records the latest
+register generation and a unique token. Together they prevent an old
+database from silently bringing back a revoked decision or making a
+spent approval reusable.
+
+- The default directory is `$XDG_STATE_HOME/meerkat-meta/work-register-witnesses`
+  or, without `XDG_STATE_HOME`, `$HOME/.local/state/meerkat-meta/work-register-witnesses`.
+  To override it, set `META_WORK_REGISTER_WITNESS_DIR` to an absolute,
+  operator-controlled directory outside both the gateway state directory
+  and the WorkGraph directory. On persistent `meta_gateway` launches the
+  override also affects the resume key.
+- The gateway derives the `.witness` filename from the SHA-256 digest of
+  the canonical database path. It holds the adjacent `.witness.lock` until
+  the last store handle and worker close. Keep this directory independent
+  of database backups, restores and copies. Protect it against changes by
+  agents or other applications. Restoring both files together defeats the
+  check.
+- An embedded Rust host must enroll its own durable store separately with
+  `SqliteWorkGraphStore::claim_register_writer` before serving the register.
+  Pass an independent witness **file** in an existing directory. An
+  unenrolled embedded store retains its previous behavior. In-memory
+  registers have no durable witness.
+
+**Upgrade.** Stop the old writer. Verify that the database is current
+before the first authoritative launch with the register enabled. This
+launch enrolls an unmarked legacy database when no witness exists. It
+cannot detect a rollback that preceded enrollment. Keep register writes
+disabled on older binaries, including during a downgrade. They cannot
+enforce the new ownership check.
+
+**Recovery.** A candidate launch, a second writer or an enrolled database
+with a missing or mismatched witness cannot serve current register reads
+or writes. Ordinary WorkGraph items can remain available. If the gateway
+logs a register continuity warning, check the active writer and configured
+paths before changing storage.
+
+1. Stop the writers and preserve the database and independent witness.
+2. Recover the current database at its original path from independent
+   history, including later spends and withdrawals. It must match the
+   witness's latest generation. A match to the previous generation alone
+   is insufficient, even after a crash.
+3. Restart one authoritative gateway with the original witness. Check the
+   mob's capabilities and read a known ruling to verify its latest state.
+
+If the latest match cannot be established, keep the register offline.
+Never delete, copy or reset the witness to promote an older snapshot.
+`meta_gateway storage-declare-restore` applies only to the separate
+attention ledger.
+
 ### Idle pursuit
 
 Starting in Meerkat Meta 0.9.20, `rpc_gateway` and `meta_gateway` can start a turn

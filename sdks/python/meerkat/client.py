@@ -33,7 +33,7 @@ import time
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
@@ -406,11 +406,19 @@ from .types import (
     WorkOrdersResult,
     WorkRegisterCitation,
     WorkRegisterCiteParams,
+    WorkRegisterInput,
+    WorkRegisterInputParams,
+    WorkRegisterOutcome,
     WorkRegisterReadback,
     WorkRegisterReadParams,
 )
 from .work_orders import parse_work_order, parse_work_orders_result
-from .work_register import parse_work_register_citation, parse_work_register_readback
+from .work_register import (
+    check_work_register_input,
+    parse_work_register_citation,
+    parse_work_register_outcome,
+    parse_work_register_readback,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -1058,7 +1066,126 @@ _PEER_DELIVERY_UNIT_OUTCOMES = _literal_values(PeerDeliveryOutcome)
 _PEER_INGRESS_TERMINAL_OUTCOMES = _literal_values(PeerIngressTerminalOutcomeKind)
 
 
-class MeerkatClient:
+WorkRegisterTransport = Callable[
+    [
+        Literal[
+            "workgraph/register/read", "workgraph/register/input", "workgraph/register/cite"
+        ],
+        dict[str, Any],
+    ],
+    Awaitable[Any],
+]
+
+
+class _WorkRegisterMethods:
+    """Both clients use identical request and response checks."""
+
+    _request: Callable[..., Awaitable[Any]]
+
+    async def submit_workgraph_register_input(
+        self, *, input_key: str, input: WorkRegisterInput
+    ) -> WorkRegisterOutcome:
+        """Submit one keyed register step for the party bound by the host.
+
+        For writes use ``MeerkatClient.for_work_register`` with a participant
+        connection. The stock stdio server refuses writes with ``actor_required``.
+
+        Use the responsibility's current ``expected_version`` for every step
+        except ``open``. Retry an uncertain write with the same key and input.
+        ``committed`` and ``replayed`` carry the original receipt. A ``conflict``
+        reports the step already using that key. For a refused call, inspect
+        :func:`meerkat.work_register_refusal` on the raised error.
+        """
+        params = _wire_params(WorkRegisterInputParams(input_key=input_key, input=input))
+        check_work_register_input(input_key, params.get("input"))
+        raw = await self._request("workgraph/register/input", params)
+        return parse_work_register_outcome(raw, input_key, params["input"])
+
+    async def read_workgraph_register(
+        self,
+        *,
+        responsibility_id: str | None = None,
+        work_id: str | None = None,
+    ) -> WorkRegisterReadback:
+        """Read one responsibility of the responsibility register, as the
+        party the host bound takes part in it.
+
+        Name the responsibility by its id or by the work item it stands
+        for: exactly one of ``responsibility_id`` and ``work_id``
+        (``ValueError`` otherwise, and nothing is sent). The readback is the
+        whole of what stands: the responsibility with its parties, the role
+        the reader has (``reader_role``), what was delegated, every
+        operative ruling with its exceptions, the proposals and the history
+        of superseded, lapsed, revoked, spent and soft-deleted rulings.
+
+        The RPC makes both register reads for the party the
+        HOST bound on the server; no request names the party. It is served
+        where a host binds one: a plain ``rkat-rpc`` binds none and refuses
+        ``actor_required``. A responsibility the party takes no part in is
+        refused ``responsibility_not_found``, exactly as one that does not
+        exist. :func:`meerkat.work_register_refusal` reads the typed refusal
+        from the raised :class:`MeerkatError`. The register is unstable: its
+        names and shapes may change in any release.
+
+        The roles, the states, a ruling's verdict and each party's ``kind``
+        are closed: a value this SDK does not know fails the read
+        (``INVALID_RESPONSE``). The source of a decision grant is kept as
+        the server sent it.
+        """
+        if (responsibility_id is None) == (work_id is None):
+            raise ValueError(
+                "exactly one of responsibility_id or work_id must be provided"
+            )
+        params = WorkRegisterReadParams(
+            responsibility_id=responsibility_id, work_id=work_id
+        )
+        raw = await self._request("workgraph/register/read", _wire_params(params))
+        return parse_work_register_readback(raw)
+
+    async def cite_workgraph_instruction(
+        self,
+        *,
+        responsibility_id: str,
+        proposal_id: str,
+        ruling_id: str,
+        work_id: str,
+        topic: str,
+        namespace: str,
+        key: str,
+    ) -> WorkRegisterCitation:
+        """Recheck approved operator words with the host's current source.
+
+        The server must bind a participating principal and a source owner.
+        This snapshot conveys no permission. Recheck before relying on it.
+        """
+        params = WorkRegisterCiteParams(
+            responsibility_id=responsibility_id,
+            proposal_id=proposal_id,
+            ruling_id=ruling_id,
+            work_id=work_id,
+            topic=topic,
+            namespace=namespace,
+            key=key,
+        )
+        raw = await self._request("workgraph/register/cite", _wire_params(params))
+        return parse_work_register_citation(raw, params)
+
+
+class WorkRegisterClient(_WorkRegisterMethods):
+    """Three register operations on an authenticated, host-owned connection.
+
+    The transport accepts a method and JSON-compatible parameters. It returns
+    the JSON-RPC result or raises MeerkatError with the server's error data
+    in details. The caller owns authentication, framing and connection lifetime.
+    """
+
+    def __init__(self, request: WorkRegisterTransport) -> None:
+        if not callable(request):
+            raise TypeError("a register transport is required")
+        self._request = request
+
+
+class MeerkatClient(_WorkRegisterMethods):
     """Async client that manages a Meerkat agent runtime via rkat-rpc.
 
     Use as an async context manager for automatic cleanup::
@@ -1094,6 +1221,15 @@ class MeerkatClient:
         self._live_notification_listeners: list[Callable[[LiveNotification], None]] = []
         self._consent_notice_listeners: list[Callable[[ConsentNoticeParams], None]] = []
         self._request = cast(RpcRequest, self._request_impl)
+
+    @staticmethod
+    def for_work_register(request: WorkRegisterTransport) -> WorkRegisterClient:
+        """Use an existing host connection without starting a stdio process.
+
+        The server must bind a participant to the connection for writes.
+        Supplying a transport grants no authority.
+        """
+        return WorkRegisterClient(request)
 
     # -- Tool registration -------------------------------------------------
 
@@ -3854,75 +3990,6 @@ class MeerkatClient:
         """
         raw = await self._request("workgraph/orders/list", _wire_params(filter or {}))
         return parse_work_orders_result(raw)
-
-    async def read_workgraph_register(
-        self,
-        *,
-        responsibility_id: str | None = None,
-        work_id: str | None = None,
-    ) -> WorkRegisterReadback:
-        """Read one responsibility of the responsibility register, as the
-        party the host bound takes part in it.
-
-        Name the responsibility by its id or by the work item it stands
-        for: exactly one of ``responsibility_id`` and ``work_id``
-        (``ValueError`` otherwise, and nothing is sent). The readback is the
-        whole of what stands: the responsibility with its parties, the role
-        the reader has (``reader_role``), what was delegated, every
-        operative ruling with its exceptions, every superseded ruling with
-        the one that replaced it, and the proposals.
-
-        The RPC makes both register reads for the party the
-        HOST bound on the server; no request names the party. It is served
-        where a host binds one: a plain ``rkat-rpc`` binds none and refuses
-        ``actor_required``. A responsibility the party takes no part in is
-        refused ``responsibility_not_found``, exactly as one that does not
-        exist. :func:`meerkat.work_register_refusal` reads the typed refusal
-        from the raised :class:`MeerkatError`. The register is unstable: its
-        names and shapes may change in any release.
-
-        The roles, the states, a ruling's verdict and each party's ``kind``
-        are closed: a value this SDK does not know fails the read
-        (``INVALID_RESPONSE``). The source of a decision grant is kept as
-        the server sent it.
-        """
-        if (responsibility_id is None) == (work_id is None):
-            raise ValueError(
-                "exactly one of responsibility_id or work_id must be provided"
-            )
-        params = WorkRegisterReadParams(
-            responsibility_id=responsibility_id, work_id=work_id
-        )
-        raw = await self._request("workgraph/register/read", _wire_params(params))
-        return parse_work_register_readback(raw)
-
-    async def cite_workgraph_instruction(
-        self,
-        *,
-        responsibility_id: str,
-        proposal_id: str,
-        ruling_id: str,
-        work_id: str,
-        topic: str,
-        namespace: str,
-        key: str,
-    ) -> WorkRegisterCitation:
-        """Recheck approved operator words with the host's current source.
-
-        The server must bind a participating principal and a source owner.
-        This snapshot conveys no permission. Recheck before relying on it.
-        """
-        params = WorkRegisterCiteParams(
-            responsibility_id=responsibility_id,
-            proposal_id=proposal_id,
-            ruling_id=ruling_id,
-            work_id=work_id,
-            topic=topic,
-            namespace=namespace,
-            key=key,
-        )
-        raw = await self._request("workgraph/register/cite", _wire_params(params))
-        return parse_work_register_citation(raw, params)
 
     async def mcp_add(
         self,

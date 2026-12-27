@@ -365,6 +365,95 @@ fn party_json(party: &WorkOrderParty) -> Value {
 
 const ITEM: &str = "register-rows-item-1";
 
+#[tokio::test]
+async fn member_grant_terms_are_checked_at_the_door_and_restored_for_the_same_seat() {
+    let stored = RegisterHost::new("register-member-terms");
+    let (host, records) = stored.launch().await;
+    let mob = host.mob_handle();
+    seat(&mob, &["chair"]).await;
+    let chair = party_now(&mob, "chair").await;
+    let terms = json!({
+        "authority":{"kind":"delegated_agent","grant_ends_at":"2099-01-01T00:00:00Z"},
+        "subject":{"kind":"agent","id":"ops/chair"},
+        "duration":"once", "expires_at":null, "review_at":null,
+    });
+    let scoped = json!({
+        "name":"budget", "member":"chair", "work_id":ITEM,
+        "scope":{"topics":["budget"], "terms":terms},
+    });
+    let before = stored_record(&records).await;
+    for value in [terms.clone(), Value::Null] {
+        let mut sibling = scoped.clone();
+        sibling["terms"] = value;
+        for scope in [json!(["budget"]), scoped["scope"].clone()] {
+            sibling["scope"] = scope;
+            let refused = door(&host, REGISTER_GRANT_DECLARE_METHOD, sibling.clone()).await;
+            assert_eq!(refused["error"]["code"], -32602, "{refused}");
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .expect("error")
+                    .contains("inside scope")
+            );
+        }
+    }
+    for (field, value) in [
+        ("authority", json!({"kind":"host_declaration"})),
+        ("authority", json!({"kind":"non_deciding_source"})),
+        ("authority", json!({"kind":"agent_convention"})),
+        ("duration", json!("unspecified")),
+        ("review_at", json!("2000-01-01T00:00:00Z")),
+        ("extra", json!(true)),
+    ] {
+        let mut bad = scoped.clone();
+        bad["scope"]["terms"][field] = value;
+        let refused = door(&host, REGISTER_GRANT_DECLARE_METHOD, bad).await;
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    }
+    assert_eq!(stored_record(&records).await, before);
+
+    let declared = door(&host, REGISTER_GRANT_DECLARE_METHOD, scoped.clone()).await;
+    assert_eq!(declared["result"]["grant"]["terms"], terms, "{declared}");
+    assert_eq!(declared["result"]["grant"]["scope"], json!(["budget"]));
+    let before = stored_record(&records).await;
+    let replay = door(&host, REGISTER_GRANT_DECLARE_METHOD, scoped.clone()).await;
+    assert_eq!(replay["result"]["outcome"], "unchanged", "{replay}");
+    let mut changed = scoped;
+    changed["scope"]["terms"]["duration"] = json!("standing");
+    let refused = door(&host, REGISTER_GRANT_DECLARE_METHOD, changed).await;
+    assert!(refused_as(&refused, "name_in_use"), "{refused}");
+    let overlap = door(
+        &host,
+        REGISTER_GRANT_DECLARE_METHOD,
+        json!({
+            "name":"aaa", "member":"chair", "work_id":ITEM, "scope":["budget","headcount"],
+        }),
+    )
+    .await;
+    assert_eq!(overlap["error"]["code"], -32602, "{overlap}");
+    assert_eq!(stored_record(&records).await, before);
+    drop(mob);
+    end(host, records).await;
+
+    let (host, records) = stored.launch().await;
+    let mob = host.mob_handle();
+    let view = door(&host, REGISTER_DECLARED_GET_METHOD, json!({})).await;
+    assert_eq!(view["result"]["grants"][0]["terms"], terms, "{view}");
+    let scope =
+        WorkDecisionScope::new([WorkDecisionTopic::new("budget").expect("topic")]).expect("scope");
+    let answer = mob
+        .work_register_host_facts()
+        .decision_grant(&chair, &work(ITEM), &scope)
+        .await;
+    let WorkDecisionGrantAnswer::Granted(grant) = answer else {
+        panic!("the grant survives a restart: {answer:?}");
+    };
+    assert_eq!(json!(grant.terms()), terms);
+    assert_eq!(stored_record(&records).await, before);
+    drop(mob);
+    end(host, records).await;
+}
+
 /// A grant an operator declares on the host's door is answered by the mob
 /// for the seat the member held at the request, and after a restart, the
 /// member still in that seat, it is answered again with no request. A
@@ -1444,6 +1533,7 @@ fn budget_for(member: &str) -> GrantRequest {
         member: member.to_string(),
         work: ITEM.to_string(),
         topics: vec!["budget".to_string()],
+        terms: None,
     }
 }
 
@@ -2935,7 +3025,7 @@ async fn a_register_request_for_a_mob_the_host_does_not_hold_is_not_found_and_lo
 /// The config of a mob whose workers have the WorkGraph tools.
 fn workers_with_workgraph_tools(mob_id: &str) -> String {
     format!(
-        "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n[profiles.worker.tools]\ncomms = true\nworkgraph = true\n"
+        "[mob]\nid = \"{mob_id}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n[profiles.worker.tools]\ncomms = true\nworkgraph = true\n\n[profiles.worker.tools.discovery]\nmode = \"deferred\"\n"
     )
 }
 
@@ -3063,7 +3153,27 @@ impl LlmClient for ToolCaller {
             let asked = queued
                 .as_ref()
                 .is_some_and(|(id, _, _)| sent.contains(&make_the_call(id)));
-            if asked { queued.take() } else { None }
+            // An unoffered register tool must first be loaded through the
+            // real catalog. Try once per call. An absent tool remains
+            // unavailable even if the model attempts it after the refusal.
+            if let Some((id, name, _)) = queued.as_ref().filter(|_| asked) {
+                let load = format!("load-{id}");
+                let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+                if !offered(name)
+                    && offered("tool_catalog_load")
+                    && !made.iter().any(|call| call.id == load)
+                {
+                    Some((
+                        load,
+                        "tool_catalog_load".to_owned(),
+                        json!({"names": [name]}),
+                    ))
+                } else {
+                    queued.take()
+                }
+            } else {
+                None
+            }
         };
         let (liaison, stop_reason) = match call {
             Some((id, name, args)) => {
@@ -3825,12 +3935,21 @@ async fn the_register_tools_are_offered_only_where_the_launch_has_the_register_s
         graph: &graph,
         work: &plan,
     };
-    let mut the_ten = meerkat::work_register_tool_names();
-    the_ten.sort_unstable();
+    let load = model
+        .made("load-liaison-opens-asked")
+        .unwrap_or_else(|| panic!("load the deferred tool before the call: {called:?}"));
+    assert!(
+        load.register_tools().is_empty(),
+        "no register schema before load"
+    );
+    assert!(
+        !load.answered().0,
+        "the catalog admits the requested tool: {load:?}"
+    );
     assert_eq!(
         called.register_tools(),
-        the_ten,
-        "the launch that asked offers the same member the ten register tools: {called:?}"
+        ["workgraph_register_open"],
+        "only the loaded register tool is offered: {called:?}"
     );
     assert_eq!(
         called.refusal(),

@@ -778,14 +778,15 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     "WorkOrderIdParams",
     "WorkOrderRead",
     "WorkOrdersResult",
-    # The responsibility register's two reads (history and fresh citation):
-    # its request shape, the readback it answers and the error data of a
+    # Register history, fresh citation and keyed participant input.
+    # Their request shapes, readback, receipt and error data of a
     # refused call. Like the order reads these are outside the fail-closed
     # parser closure: the SDKs read them with hand-written parsers
     # (`work_register.py`, `work-register.ts`).
     "WorkRegisterCitation",
     "WorkRegisterCiteParams",
     "WorkRegisterErrorData",
+    "WorkRegisterInputParams",
     "WorkRegisterReadParams",
     "WorkRegisterReadback",
     "WorkWaitStatusPage",
@@ -846,6 +847,8 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkParticipantRole",
     "WorkProposalState",
     "WorkRegisterRole",
+    "WorkRegisterStep",
+    "WorkAdmissionKey",
     "WorkResponsibilityState",
     "WorkRulingState",
     "WorkVerdict",
@@ -861,6 +864,11 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkProposalId",
     "WorkResponsibilityId",
     "WorkRulingId",
+    "WorkDecisionSubjectId",
+    "WorkDecisionSubject",
+    "WorkDecisionAuthority",
+    "WorkRegisterInput",
+    "WorkRegisterOutcome",
     "WorkWaitCondition",
     "WorkWaitEndedBy",
     "WorkWaitOn",
@@ -890,7 +898,10 @@ WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
     # a proposal with its answers, a ruling as it is read with its grant and
     # exceptions, and a delegation.
     "WorkActorRecord",
+    "WorkAdmission",
     "WorkDeciderBinding",
+    "WorkDecisionIdentity",
+    "WorkDecisionTerms",
     "WorkDecisionGrant",
     "WorkDecisionInterpretation",
     "WorkDelegationRead",
@@ -904,11 +915,14 @@ WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
     "WorkParticipant",
     "WorkProposal",
     "WorkProposalAnswer",
+    "WorkRegisterReceipt",
     "WorkResponsibility",
     "WorkResponsibilityTenure",
     "WorkRuling",
     "WorkRulingException",
     "WorkRulingRead",
+    "WorkRulingRevocation",
+    "WorkRulingSpend",
 ]
 
 MOB_RPC_CONTRACT_ALIAS_TYPES = [
@@ -4085,6 +4099,10 @@ def _work_register_vocabularies(schemas: dict) -> dict[str, list[str]]:
         if not values:
             raise KeyError(f"{name} must be a string enum in wire-types.json")
         vocabularies[label] = values
+    steps = _flat_string_enum_values(wire_schema["WorkRegisterOutcome"]["$defs"]["WorkRegisterStep"])
+    if not steps:
+        raise KeyError("WorkRegisterStep must be a string enum in wire-types.json")
+    vocabularies["steps"] = steps
     vocabularies["refusal_codes"] = _refusal_code_tags(
         wire_schema, "WireWorkRegisterRefusal"
     )
@@ -5744,6 +5762,7 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
     # lists no value by hand.
     work_register_vocabularies = _work_register_vocabularies(schemas)
     for const_name, label in (
+        ("WORK_REGISTER_STEPS", "steps"),
         ("WORK_REGISTER_ROLES", "roles"),
         ("WORK_PARTICIPANT_ROLES", "participant_roles"),
         ("WORK_RESPONSIBILITY_STATES", "responsibility_states"),

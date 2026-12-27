@@ -268,8 +268,8 @@ events finds the receipt there, not the whole schedule or `item`.
 
 ### WorkGraph
 
-WorkGraph is exposed as read-only observability from the SDK. Agents mutate
-work through their WorkGraph tools; SDK callers inspect the current graph.
+SDK callers can inspect the graph. On a host that binds a party, they can
+also submit a keyed input to the responsibility register.
 
 - `await client.get_workgraph_item(item_id, realm_id=None, namespace=None)`
 - `await client.list_workgraph_items(filter=None)`
@@ -281,6 +281,7 @@ work through their WorkGraph tools; SDK callers inspect the current graph.
 - `await client.get_workgraph_order(order_id)`
 - `await client.list_workgraph_orders(filter=None)`
 - `await client.read_workgraph_register(responsibility_id=None, work_id=None)`
+- `await client.submit_workgraph_register_input(input_key=key, input=step)`
 
 The two work order methods read the orders of the party the host bound on the
 server's WorkGraph service (`WorkOrderRead`); a plain `rkat-rpc` binds none
@@ -292,11 +293,59 @@ order's `carried` (a value the SDK does not know reads as `not_known`).
 
 `read_workgraph_register` reads one responsibility of the responsibility
 register (`WorkRegisterReadback`), named by exactly one of its id and its
-work item, for the party the host bound; a plain `rkat-rpc` binds none and
-refuses `actor_required`, and no register input is an RPC method. The roles,
+work item, for the party the host bound. The roles,
 the states, a ruling's `verdict`, a party's `kind` and a refusal's `code` are
-closed (`work_register_refusal(error)` reads the typed refusal); the source
-of a decision grant is kept as sent. The register is unstable.
+closed. The SDK retains the source of a decision grant. The register is unstable.
+
+#### Connect to the responsibility register
+
+`MeerkatClient.connect()` starts a stdio subprocess. A plain `rkat-rpc` binds
+no party and refuses register calls with `actor_required`. Register writes
+need an authenticated connection on which the server binds a participant.
+For a Rust host, `serve_tcp_connection_with_register` accepts the host's
+resolver for that connection. A read-only binding cannot submit inputs.
+
+Pass your host's async `request(method, params)` function to
+`MeerkatClient.for_work_register`. The returned `WorkRegisterClient` exposes
+only the read, input and citation methods. Your transport owns authentication,
+JSON-RPC framing, response IDs, timeouts and connection cleanup. Return the
+decoded `result` on success. For a JSON-RPC error, raise
+`MeerkatError(str(error["code"]), error["message"], details=error.get("data"))`
+so `work_register_refusal` can read the refusal. The host resolves the caller
+on each request. Do not add credentials or actor fields to the parameters.
+
+Use the version from a fresh read for every step except `open`. The host binds
+the actor and checks authority for each change. For example, a participant
+can propose a decision using a stable key for this one request.
+
+```python
+from meerkat import MeerkatClient
+
+# authenticated_rpc is your host's existing JSON-RPC connection.
+client = MeerkatClient.for_work_register(authenticated_rpc.request)
+snapshot = await client.read_workgraph_register(work_id=work_id)
+result = await client.submit_workgraph_register_input(
+    input_key="release-2026-12-28/proposal-1",
+    input={
+        "step": "propose",
+        "responsibility_id": snapshot.responsibility.id,
+        "expected_version": snapshot.responsibility.version,
+        "scope": ["release.cut"],
+        "question": "Cut the release on Monday?",
+    },
+)
+if result["outcome"] == "conflict":
+    print("Key already used by", result["step"])
+else:
+    print(result["outcome"], result["receipt"].proposal_id)
+```
+
+If the answer is lost, repeat the exact input and key. A `replayed` result
+returns the original receipt. A `conflict` writes nothing. For a refusal,
+inspect `work_register_refusal(error)`. A fresh read keeps lapsed, superseded,
+revoked, spent and soft-deleted decisions in separate history lists.
+Lapsed rulings keep their recorded state. Check `trace.lapsed` when you
+use `decision_trace_by_id` to look up a decision across those lists.
 
 On a host with a bound principal and an instruction reader,
 `cite_workgraph_instruction` rechecks the operator words behind a ruling.
@@ -445,6 +494,13 @@ pip install -e "sdks/python[dev]"
 
 pytest sdks/python/tests/test_types.py -v
 pytest sdks/python/tests/test_audit_parity.py -v
+pytest sdks/python/tests/test_work_register*.py -v
 pytest sdks/python/tests/test_e2e.py -v
 pytest sdks/python/tests/test_e2e_smoke.py -v
 ```
+
+The register tests include a scripted TCP peer. Set
+`MEERKAT_REGISTER_RPC_FIXTURE` to the absolute path of the
+`meerkat-rpc` Rust test executable built with the `workgraph` feature
+to also exercise the authenticated loopback host. Its reviewer can submit
+a proposal and retry it, but the host refuses the reviewer's attempt to rule.

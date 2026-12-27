@@ -22,7 +22,8 @@
 //!   decider, the grant it rests on and that grant's source, its scope, the
 //!   work it affects, its exceptions, and the ruling it supersedes. A
 //!   superseded ruling stays in the register as it was ruled, marked with
-//!   the ruling that replaced it.
+//!   the ruling that replaced it. Revocation and one-time spend keep the
+//!   original verdict together with the actor and grant of the final step.
 //!
 //! Decided once (the simplest sound choices):
 //!
@@ -174,6 +175,13 @@ impl WorkResponsibilityId {
 }
 
 register_text_newtype!(
+    /// An opaque selector issued by a host for an instruction nomination.
+    /// Possession of a handle conveys no right to read or publish anything.
+    WorkInstructionSourceHandle,
+    "instruction source handle"
+);
+
+register_text_newtype!(
     /// Identity of one proposal within its realm and namespace. Minted by
     /// the service when the proposal commits.
     WorkProposalId,
@@ -269,6 +277,12 @@ impl From<WorkDecisionScope> for Vec<WorkDecisionTopic> {
     }
 }
 
+register_text_newtype!(
+    /// A lasting host identity within the register's realm and namespace.
+    WorkDecisionSubjectId,
+    "decision subject id"
+);
+
 /// Where a decision grant comes from, as the host states it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -287,6 +301,23 @@ pub enum WorkGrantSource {
     Principal {
         /// The principal's owner key.
         key: WorkOwnerKey,
+    },
+    /// A host declaration carrying mandatory decision terms. A distinct
+    /// tag prevents older readers from silently discarding the limits.
+    #[non_exhaustive]
+    HostDeclarationWithTerms {
+        /// The host's opaque reference.
+        reference: String,
+        /// Terms for the party, work and scope of this grant.
+        terms: Box<crate::WorkDecisionTerms>,
+    },
+    /// A principal's grant carrying mandatory decision terms.
+    #[non_exhaustive]
+    PrincipalWithTerms {
+        /// The grant issuer, independent of the decider.
+        key: WorkOwnerKey,
+        /// Terms for the party, work and scope of this grant.
+        terms: Box<crate::WorkDecisionTerms>,
     },
 }
 
@@ -719,7 +750,8 @@ impl WorkDecisionCertainty {
     }
 }
 
-/// How long the participant understands the quoted words to apply.
+/// How long a decision applies. On an interpretation this is the
+/// participant's reading only. A host grant must specify once or standing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -875,6 +907,12 @@ pub enum WorkRulingState {
     Operative,
     /// A later ruling replaced it. It is kept as it was ruled.
     Superseded,
+    /// Its original decider revoked it.
+    Revoked,
+    /// The host recorded the one use of this approval.
+    Spent,
+    /// Soft-deleted. The audit record and earlier history are retained.
+    Deleted,
 }
 
 impl WorkRulingState {
@@ -883,8 +921,48 @@ impl WorkRulingState {
         match self {
             Self::Operative => "operative",
             Self::Superseded => "superseded",
+            Self::Revoked => "revoked",
+            Self::Spent => "spent",
+            Self::Deleted => "deleted",
         }
     }
+}
+
+/// Revocation of a ruling, separate from the original decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WorkRulingRevocation {
+    /// The original decider, bound again by the host.
+    pub actor: WorkActorRecord,
+    /// The grant the host held across this commit.
+    pub grant: WorkDecisionGrant,
+    /// The decider’s reason for withdrawing this ruling.
+    pub reason: String,
+    /// Time of the commit.
+    pub at: DateTime<Utc>,
+    /// Responsibility version after this step.
+    pub responsibility_version: u64,
+}
+
+/// A soft deletion has the same audit fields as a revocation.
+pub type WorkRulingDeletion = WorkRulingRevocation;
+
+/// The single recorded use of a one-time approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WorkRulingSpend {
+    /// The original decider, bound again by the host.
+    pub actor: WorkActorRecord,
+    /// The grant the host held across this commit.
+    pub grant: WorkDecisionGrant,
+    /// The host’s identifier for the action that used the approval.
+    pub action_id: String,
+    /// Time of the commit.
+    pub at: DateTime<Utc>,
+    /// Responsibility version after this step.
+    pub responsibility_version: u64,
 }
 
 /// The decider's verdict on one proposal.
@@ -927,20 +1005,32 @@ pub struct WorkRuling {
     pub state: WorkRulingState,
     /// When it was ruled.
     pub ruled_at: DateTime<Utc>,
+    /// Original revocation, retained after soft deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation: Option<WorkRulingRevocation>,
+    /// Original spend, retained after soft deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<WorkRulingSpend>,
+    /// Present exactly when the ruling has been soft-deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion: Option<WorkRulingDeletion>,
 }
 
 /// One input to the register.
 ///
-/// Every input but [`Self::Open`] names the responsibility and the version
+/// Every input but `open` names the responsibility or its work and the version
 /// it was made on. A request names parties by designation; the commit pins
 /// them from the host's answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum WorkRegisterInput {
     /// Open the responsibility for a piece of work the caller holds.
     #[non_exhaustive]
     Open {
         /// The piece of work: an item the caller holds.
+        #[serde(rename = "work_id")]
         work: WorkItemId,
     },
     /// Record that the responsible party delegated a child piece of work.
@@ -949,10 +1039,12 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Delegate {
         /// The parent responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
         /// The child piece of work.
+        #[serde(rename = "child_work_id")]
         child_work: WorkItemId,
         /// Who it was delegated to.
         to: WorkOrderDesignation,
@@ -961,6 +1053,7 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Name {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
@@ -974,6 +1067,7 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     BindDecider {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
@@ -986,6 +1080,7 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Propose {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
@@ -993,6 +1088,7 @@ pub enum WorkRegisterInput {
         scope: WorkDecisionScope,
         /// The work a ruling on it affects; empty for the responsibility's
         /// own work.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         affects: Vec<WorkItemId>,
         /// The question, for a reader.
         question: String,
@@ -1001,14 +1097,17 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Answer {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
         /// The proposal.
+        #[serde(rename = "proposal_id")]
         proposal: WorkProposalId,
         /// The answer, for a reader.
         text: String,
         /// The answering participant's reading of the proposal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         interpretation: Option<WorkDecisionInterpretation>,
     },
     /// Rule on an open proposal. Only the decider the host bound may, and
@@ -1016,21 +1115,26 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Rule {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
         /// The proposal.
+        #[serde(rename = "proposal_id")]
         proposal: WorkProposalId,
         /// The verdict.
         verdict: WorkVerdict,
         /// The ruling's statement, for a reader.
         statement: String,
         /// Why the decider reached this verdict.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         /// What the ruling does not cover.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exceptions: Vec<WorkRulingException>,
         /// An operative ruling of this responsibility that this one
         /// replaces.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         supersedes: Option<WorkRulingId>,
     },
     /// Take over the responsibility for a piece of work as the member the
@@ -1038,9 +1142,52 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     TakeOver {
         /// The piece of work.
+        #[serde(rename = "work_id")]
         work: WorkItemId,
         /// The version of its responsibility the input was made on.
         expected_version: u64,
+    },
+    /// Revoke an operative ruling without replacing it.
+    #[non_exhaustive]
+    Revoke {
+        /// The ruling's responsibility.
+        #[serde(rename = "responsibility_id")]
+        responsibility: WorkResponsibilityId,
+        /// The version the input was made on.
+        expected_version: u64,
+        /// The ruling to revoke.
+        #[serde(rename = "ruling_id")]
+        ruling: WorkRulingId,
+        /// Why the decider withdrew the ruling.
+        reason: String,
+    },
+    /// Soft-delete a ruling, retaining its entire audit history.
+    #[non_exhaustive]
+    Delete {
+        /// The ruling's responsibility.
+        #[serde(rename = "responsibility_id")]
+        responsibility: WorkResponsibilityId,
+        /// The version the input was made on.
+        expected_version: u64,
+        /// The ruling to delete.
+        #[serde(rename = "ruling_id")]
+        ruling: WorkRulingId,
+        /// Why the decider deleted the ruling.
+        reason: String,
+    },
+    /// Record the single use of an operative one-time approval.
+    #[non_exhaustive]
+    Spend {
+        /// The ruling's responsibility.
+        #[serde(rename = "responsibility_id")]
+        responsibility: WorkResponsibilityId,
+        /// The version the input was made on.
+        expected_version: u64,
+        /// The ruling to spend.
+        #[serde(rename = "ruling_id")]
+        ruling: WorkRulingId,
+        /// Canonical identifier of the action using this approval.
+        action_id: String,
     },
 }
 
@@ -1202,6 +1349,51 @@ impl WorkRegisterInput {
         self
     }
 
+    /// Revoke an operative ruling without replacing it.
+    pub fn revoke(
+        responsibility: WorkResponsibilityId,
+        expected_version: u64,
+        ruling: WorkRulingId,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::Revoke {
+            responsibility,
+            expected_version,
+            ruling,
+            reason: reason.into(),
+        }
+    }
+
+    /// Soft-delete a ruling, retaining its entire audit history.
+    pub fn delete(
+        responsibility: WorkResponsibilityId,
+        expected_version: u64,
+        ruling: WorkRulingId,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::Delete {
+            responsibility,
+            expected_version,
+            ruling,
+            reason: reason.into(),
+        }
+    }
+
+    /// Record the single use of an operative one-time approval.
+    pub fn spend(
+        responsibility: WorkResponsibilityId,
+        expected_version: u64,
+        ruling: WorkRulingId,
+        action_id: impl Into<String>,
+    ) -> Self {
+        Self::Spend {
+            responsibility,
+            expected_version,
+            ruling,
+            action_id: action_id.into(),
+        }
+    }
+
     /// Take over the responsibility for `work`.
     pub const fn take_over(work: WorkItemId, expected_version: u64) -> Self {
         Self::TakeOver {
@@ -1220,6 +1412,9 @@ impl WorkRegisterInput {
             Self::Propose { .. } => WorkRegisterStep::Propose,
             Self::Answer { .. } => WorkRegisterStep::Answer,
             Self::Rule { .. } => WorkRegisterStep::Rule,
+            Self::Revoke { .. } => WorkRegisterStep::Revoke,
+            Self::Delete { .. } => WorkRegisterStep::Delete,
+            Self::Spend { .. } => WorkRegisterStep::Spend,
             Self::TakeOver { .. } => WorkRegisterStep::TakeOver,
         }
     }
@@ -1233,6 +1428,20 @@ impl WorkRegisterInput {
             | Self::Name { .. }
             | Self::BindDecider { .. }
             | Self::TakeOver { .. } => Ok(()),
+            Self::Delete { reason, .. } => {
+                reader_text("a deletion's reason", reason, WORK_REGISTER_NOTE_MAX_BYTES)
+            }
+            Self::Revoke { reason, .. } => reader_text(
+                "a revocation's reason",
+                reason,
+                WORK_REGISTER_NOTE_MAX_BYTES,
+            ),
+            Self::Spend { action_id, .. } => canonical_text(
+                "a spend's action id",
+                action_id.clone(),
+                WORK_REGISTER_REF_MAX_BYTES,
+            )
+            .map(drop),
             Self::Propose {
                 affects, question, ..
             } => {
@@ -1413,6 +1622,39 @@ impl WorkRegisterInput {
                     parts.push(("supersedes", ruling.to_string()));
                 }
             }
+            Self::Revoke {
+                responsibility,
+                expected_version,
+                ruling,
+                reason,
+            } => {
+                parts.push(("responsibility", responsibility.to_string()));
+                parts.push(("version", expected_version.to_string()));
+                parts.push(("ruling", ruling.to_string()));
+                parts.push(("reason", reason.clone()));
+            }
+            Self::Delete {
+                responsibility,
+                expected_version,
+                ruling,
+                reason,
+            } => {
+                parts.push(("responsibility", responsibility.to_string()));
+                parts.push(("version", expected_version.to_string()));
+                parts.push(("ruling", ruling.to_string()));
+                parts.push(("reason", reason.clone()));
+            }
+            Self::Spend {
+                responsibility,
+                expected_version,
+                ruling,
+                action_id,
+            } => {
+                parts.push(("responsibility", responsibility.to_string()));
+                parts.push(("version", expected_version.to_string()));
+                parts.push(("ruling", ruling.to_string()));
+                parts.push(("action_id", action_id.clone()));
+            }
             Self::TakeOver {
                 work,
                 expected_version,
@@ -1538,6 +1780,12 @@ pub enum WorkRegisterStep {
     Rule,
     /// The responsibility was taken over.
     TakeOver,
+    /// Revoke an operative ruling without replacing it.
+    Revoke,
+    /// Soft-delete a ruling, retaining its entire audit history.
+    Delete,
+    /// Record the single use of an operative one-time approval.
+    Spend,
 }
 
 impl WorkRegisterStep {
@@ -1551,6 +1799,9 @@ impl WorkRegisterStep {
             Self::Propose => "propose",
             Self::Answer => "answer",
             Self::Rule => "rule",
+            Self::Revoke => "revoke",
+            Self::Delete => "delete",
+            Self::Spend => "spend",
             Self::TakeOver => "take_over",
         }
     }
@@ -1574,7 +1825,7 @@ pub struct WorkRegisterReceipt {
     /// For a proposal, an answer and a ruling: the proposal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<WorkProposalId>,
-    /// For a ruling: the ruling.
+    /// The ruling made, revoked, deleted or spent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruling_id: Option<WorkRulingId>,
     /// For a ruling that replaced an earlier one: that ruling.
@@ -1648,7 +1899,7 @@ pub struct WorkRegisterEvent {
     /// The proposal it concerns, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<WorkProposalId>,
-    /// The ruling it made, if any.
+    /// The ruling made, revoked, deleted or spent, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruling_id: Option<WorkRulingId>,
     /// When.
@@ -1726,9 +1977,8 @@ pub enum WorkRegisterRefusal {
     /// delegated under it.
     #[error("the work is not under this responsibility")]
     WorkNotUnderResponsibility,
-    /// The ruling to replace is not an operative ruling of this
-    /// responsibility.
-    #[error("the ruling to replace is not operative on this responsibility")]
+    /// The named ruling is unavailable for this step on this responsibility.
+    #[error("the ruling is not operative for this step on this responsibility")]
     RulingNotOperative,
     /// The responsibility moved since the version the input was made on.
     #[error("the responsibility is at version {current}, the input was made on {expected}")]
@@ -1819,8 +2069,12 @@ pub struct WorkRulingRead {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct WorkDecisionTrace<'a> {
-    /// The exact ruling requested, including its inheritance and current state.
+    /// The exact ruling requested, including its inheritance and recorded state.
     pub decision: &'a WorkRulingRead,
+    /// True where the recorded ruling has lapsed at the time of this read.
+    /// A lapsed ruling retains its original state for audit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lapsed: bool,
     /// Only a uniquely linked proposal of this responsibility. Inherited
     /// rulings do not expose the parent responsibility's deliberations.
     pub proposal: Option<&'a WorkProposal>,
@@ -1878,6 +2132,19 @@ pub struct WorkRegisterReadback {
     /// ruled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<WorkRulingRead>,
+    /// Decisions past a host deadline at the time of this read. Their
+    /// original records remain intact for historical citation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lapsed: Vec<WorkRulingRead>,
+    /// Decisions the decider withdrew.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked: Vec<WorkRulingRead>,
+    /// One-time decisions already used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spent: Vec<WorkRulingRead>,
+    /// Decisions removed from active use but retained for audit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<WorkRulingRead>,
     /// The proposals, oldest first, with their answers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposals: Vec<WorkProposal>,
@@ -1886,7 +2153,7 @@ pub struct WorkRegisterReadback {
 impl WorkRegisterReadback {
     /// The exact ruling visible in this snapshot, including inherited,
     /// rejected and superseded rulings. Returns `None` if the id is missing
-    /// or appears more than once across the two lists.
+    /// or appears more than once across the lists.
     ///
     /// This never follows a replacement. The recorded decider and grant
     /// describe the commit and confer no permission to act.
@@ -1895,6 +2162,10 @@ impl WorkRegisterReadback {
             .operative
             .iter()
             .chain(&self.superseded)
+            .chain(&self.lapsed)
+            .chain(&self.revoked)
+            .chain(&self.spent)
+            .chain(&self.deleted)
             .filter(|row| &row.ruling.id == id);
         let ruling = matches.next()?;
         matches.next().is_none().then_some(ruling)
@@ -1916,7 +2187,11 @@ impl WorkRegisterReadback {
                 && p.ruling.as_ref() == Some(id)
                 && candidates.next().is_none()
         });
-        Some(WorkDecisionTrace { decision, proposal })
+        Some(WorkDecisionTrace {
+            decision,
+            lapsed: self.lapsed.iter().any(|row| &row.ruling.id == id),
+            proposal,
+        })
     }
 
     /// The operative rulings that explicitly affect `work` and name `topic`,

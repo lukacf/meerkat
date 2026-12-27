@@ -307,6 +307,7 @@ pub use rest::{
     RestMobForkHelperRequest, RestMobHelperRequest, RestMobWaitRequest,
     RestMobWireMembersBatchRequest, RestPatchConfigRequest, RestPeerResponseTerminalRequest,
     RestResolveIdentityConvergenceBlockRequest, RestSessionDetailsResponse, RestSetConfigRequest,
+    RestWorkRegisterError, RestWorkRegisterErrorDetails,
 };
 pub use result::{
     WireCallbackPending, WireCallbackPendingStatus, WirePendingToolCall, WireRunAnswer,
@@ -402,6 +403,6 @@ pub use usage::{WireTurnUsage, WireUsage};
 pub use workgraph::{
     WireWorkOrderRefusal, WireWorkRegisterRefusal, WorkEventsResult, WorkItemsResult,
     WorkOrderErrorData, WorkOrderIdParams, WorkOrderRefusalNotOnWire, WorkOrdersResult,
-    WorkRegisterCitation, WorkRegisterCiteParams, WorkRegisterErrorData, WorkRegisterReadParams,
-    WorkRegisterRefusalNotOnWire,
+    WorkRegisterCitation, WorkRegisterCiteParams, WorkRegisterErrorData, WorkRegisterInputParams,
+    WorkRegisterReadParams, WorkRegisterRefusalNotOnWire,
 };

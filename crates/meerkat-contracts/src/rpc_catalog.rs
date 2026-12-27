@@ -1446,9 +1446,7 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
                 "WorkOrdersResult",
             ),
             // The responsibility register: history, made for the party the
-            // host bound on the server's register service. No register
-            // input, no list and no succession read is advertised here:
-            // those go through the agent tools.
+            // host bound on the server's register service.
             RpcMethodDescriptor::typed(
                 "workgraph/register/read",
                 "Read one responsibility as the bound party",
@@ -1472,6 +1470,12 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "Recheck approved operator words against their source, work and topic",
             "WorkRegisterCiteParams",
             "WorkRegisterCitation",
+        ));
+        methods.push(RpcMethodDescriptor::typed(
+            "workgraph/register/input",
+            "Submit one keyed input as the participant the host authorized on this connection",
+            "WorkRegisterInputParams",
+            "WorkRegisterOutcome",
         ));
     }
 
@@ -1754,6 +1758,7 @@ mod tests {
             "workgraph/orders/list",
             "workgraph/register/read",
             "workgraph/register/cite",
+            "workgraph/register/input",
         ] {
             assert!(
                 methods.iter().any(|m| m == supported),
@@ -1807,8 +1812,7 @@ mod tests {
             ["workgraph/orders/get", "workgraph/orders/list"],
             "the public RPC advertises the work order reads and nothing else of orders"
         );
-        // The register has two reads, history and citation: no input, no list
-        // and no succession read is advertised, whatever its name.
+        // A single keyed input. No host grant or succession management.
         let register_methods = methods
             .iter()
             .filter(|method| method.starts_with("workgraph/register/"))
@@ -1816,14 +1820,18 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             register_methods,
-            ["workgraph/register/read", "workgraph/register/cite"],
-            "the public RPC advertises only the two register reads"
+            [
+                "workgraph/register/read",
+                "workgraph/register/cite",
+                "workgraph/register/input"
+            ],
+            "two register reads and one participant input"
         );
     }
 
-    /// Both register reads name their contracts and require WorkGraph.
+    /// Register methods name their contracts and require WorkGraph.
     #[test]
-    fn the_register_reads_are_typed_and_follow_the_workgraph_switch() {
+    fn the_register_methods_are_typed_and_follow_the_workgraph_switch() {
         let catalog = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
         for (name, params, result) in [
             (
@@ -1835,6 +1843,11 @@ mod tests {
                 "workgraph/register/cite",
                 "WorkRegisterCiteParams",
                 "WorkRegisterCitation",
+            ),
+            (
+                "workgraph/register/input",
+                "WorkRegisterInputParams",
+                "WorkRegisterOutcome",
             ),
         ] {
             let Some(method) = catalog.iter().find(|method| method.name == name) else {
@@ -3110,6 +3123,7 @@ mod tests {
         "workgraph/register/read",
         "session/guidance_status",
         "workgraph/register/cite",
+        "workgraph/register/input",
     ];
 
     /// The catalog's order is held. The methods of the last release are an

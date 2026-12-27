@@ -519,8 +519,9 @@ export type {
   WorkOrderState,
   WorkOrdersResult,
 } from "./types.js";
-// The responsibility register: the read's types, the closed vocabularies
-// and the checked readers.
+// The responsibility register's keyed inputs, history and citations.
+export { WorkRegisterClient, type WorkRegisterTransport } from "./work-register-client.js";
+export { parseWorkRegisterOutcome } from "./work-register-input.js";
 export {
   WORK_DECISION_CERTAINTIES,
   WORK_DECISION_DURATIONS,
@@ -529,6 +530,7 @@ export {
   WORK_PROPOSAL_STATES,
   WORK_REGISTER_REFUSAL_CODES,
   WORK_REGISTER_ROLES,
+  WORK_REGISTER_STEPS,
   WORK_RESPONSIBILITY_STATES,
   WORK_RULING_STATES,
   WORK_VERDICTS,
@@ -551,8 +553,13 @@ export type {
   WireWorkRegisterRefusal,
   WorkActorRecord,
   WorkActorSource,
+  WorkAdmission,
   WorkDeciderBinding,
+  WorkDecisionAuthority,
   WorkDecisionGrant,
+  WorkDecisionIdentity,
+  WorkDecisionSubject,
+  WorkDecisionTerms,
   WorkDelegationRead,
   WorkGrantSource,
   WorkParticipant,
@@ -561,6 +568,11 @@ export type {
   WorkProposalAnswer,
   WorkProposalState,
   WorkRegisterErrorData,
+  WorkRegisterInput,
+  WorkRegisterInputParams,
+  WorkRegisterOutcome,
+  WorkRegisterReceipt,
+  WorkRegisterStep,
   WorkRegisterReadParams,
   WorkRegisterCitation,
   WorkRegisterCiteParams,
@@ -573,6 +585,8 @@ export type {
   WorkRuling,
   WorkRulingException,
   WorkRulingRead,
+  WorkRulingRevocation,
+  WorkRulingSpend,
   WorkRulingState,
   WorkVerdict,
 } from "./types.js";

@@ -6961,6 +6961,9 @@ impl SessionRuntime {
     /// a party. The binding is the server's, not a connection's: every
     /// request this server answers reads as that party, so a host binds a
     /// service only on a server whose every caller is that one party.
+    /// This binding never admits register inputs. A host using
+    /// `serve_tcp_connection_with_register` supplies a separate resolver
+    /// for that connection, which replaces this binding for reads too.
     /// A binding for a mob member is for the seat the service is bound in
     /// and does not outlive it: each read judges that seat against the
     /// seat the host answers now, and once the host has moved the member

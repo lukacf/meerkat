@@ -87,7 +87,7 @@ pub(crate) use attention_weighing::AttentionWitnessHoldRefusal;
 #[cfg(not(target_arch = "wasm32"))]
 mod sqlite_hand_over;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use sqlite_hand_over::OnThisThread;
+pub(crate) use sqlite_hand_over::{OnThisThread, hand_over};
 // The line the SQLite store writes when one of its calls was slow.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod slow_call;
@@ -7023,6 +7023,9 @@ fn is_internal_execution_event(kind: WorkGraphEventKind) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SqliteWorkGraphStore {
     path: PathBuf,
+    // Register service, attributed views and workers all retain one writer lease.
+    pub(crate) register_writer:
+        Arc<std::sync::OnceLock<crate::register_store_sqlite::RegisterWriter>>,
     // The host's continuity witness of this file's attention weighing
     // ledger, when the host gave this store one. Set at most once.
     // The store stays unwind safe with it: the witness trait requires the
@@ -7059,6 +7062,7 @@ impl SqliteWorkGraphStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, WorkGraphError> {
         let store = Self {
             path: path.into(),
+            register_writer: Default::default(),
             attention_continuity_witness: Arc::new(std::sync::OnceLock::new()),
             built_for_an_opted_in_host: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wait_timer: WorkWaitTimerSlot::new(),
@@ -10001,6 +10005,7 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
     fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore> {
         Arc::new(Self {
             path: self.path.clone(),
+            register_writer: Arc::clone(&self.register_writer),
             attention_continuity_witness: Arc::clone(&self.attention_continuity_witness),
             built_for_an_opted_in_host: Arc::clone(&self.built_for_an_opted_in_host),
             // The view shares the timer slot of the store handle it is a

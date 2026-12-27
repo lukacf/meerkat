@@ -175,6 +175,7 @@ This overview follows the generated OpenAPI artifact at
 | `GET` | `/workgraph/events` | Read WorkGraph event history |
 | `POST` | `/workgraph/goal/status` | Read goal and attention status |
 | `POST` | `/workgraph/attention/list` | List attention bindings |
+| `POST` | `/workgraph/register/input` | Submit one keyed register input with host authorization |
 | `POST` | `/sessions/{id}/mcp/add` | Stage live MCP server addition (mcp feature) |
 | `POST` | `/sessions/{id}/mcp/remove` | Stage live MCP server removal (mcp feature) |
 | `POST` | `/sessions/{id}/mcp/reload` | Reload MCP server(s) (mcp feature) |
@@ -280,6 +281,19 @@ live; the delivery gives the answer above.
 WorkGraph goal and attention mutation routes require trusted in-process
 host/session authority and are not part of the public REST catalog.
 
+`POST /workgraph/register/input` accepts the same `WorkRegisterInputParams`
+JSON object and returns the same `WorkRegisterOutcome` as
+[`workgraph/register/input`](/api/rpc#workgraph/register/input).
+Send the parameters directly, without a JSON-RPC envelope. Stock REST
+returns HTTP 403 with `actor_required`. A Rust host enables the operation
+for individual requests by calling
+`meerkat_rest::authorize_work_register_input(&mut request, service)` in
+middleware after authenticating the caller and authorizing this operation.
+Bind the service to that participant and supply host facts that hold
+the authorization through commit. Register refusals include
+`details.work_register_refusal`. A stale version returns HTTP 409.
+Grant declarations and succession records stay with the host.
+
 Approvals, durable jobs and monitors, stable artifact record/download methods,
 and low-latency live channels are not REST routes. Those operator surfaces are
 available through JSON-RPC and the generated SDKs. REST history can carry blob
@@ -313,8 +327,8 @@ reserved for callback and MCP-backed dispatchers.
 </Note>
 
 <Note>
-WorkGraph REST endpoints are observability/operator lookup, including
-goal-status and attention-list reads. Agents create, claim, update, link,
+WorkGraph item, goal and attention endpoints support observation and
+operator lookup. Agents create, claim, update, link,
 evidence, close, reassign attention, and escalate policy through WorkGraph tools
 inside sessions; goal and attention mutators stay on trusted in-process host
 authority.

@@ -6930,8 +6930,17 @@ pub fn work_ruling_lifecycle_schema_metadata() -> MachineSchemaMetadata {
         vec![
             NamedTypeBinding::string_enum(
                 "WorkRulingLifecyclePhase",
-                &["Absent", "Proposed", "Ruled", "Superseded"],
+                &[
+                    "Absent",
+                    "Proposed",
+                    "Ruled",
+                    "Superseded",
+                    "Revoked",
+                    "Spent",
+                    "Deleted",
+                ],
             ),
+            NamedTypeBinding::string_enum("WorkRulingWithdrawal", &["Revoke", "Spend", "Delete"]),
             NamedTypeBinding::string_enum(
                 "WorkRulingActorRelation",
                 &[
@@ -6980,10 +6989,9 @@ pub fn work_ruling_lifecycle_schema_metadata() -> MachineSchemaMetadata {
 /// an input states (the one it was made on and the responsibility's) range
 /// over the default `0..2`, so every input meets its own version and
 /// another one in every phase. The machine names no opaque key. The deepest
-/// arm takes three steps (a proposal, its ruling, the ruling's replacement)
-/// and a fourth meets the superseded record, so the CI run requires every
-/// arm, each refusal of the superseded phase included, to generate a state
-/// within four steps.
+/// path takes four steps (propose, rule, revoke, delete). Each arm,
+/// including each refusal of a deleted record, is reachable within four
+/// steps because a ruling may also be deleted directly.
 fn work_ruling_lifecycle_tlc_model() -> crate::MachineTlcModel {
     let no_named_values = || crate::MachineTlcProfile {
         named_values: std::collections::BTreeMap::new(),

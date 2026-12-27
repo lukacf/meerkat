@@ -23,10 +23,10 @@
 //! well: the store begins it, hands the whole step to the hold, and the
 //! step, its `COMMIT` included, runs while the host's answers are held. A
 //! hold that does not run the step leaves the transaction to roll back.
-//! Nothing here awaits.
+//! No transaction crosses an await.
 //!
-//! As in the Memory store, nothing here judges: no digest is compared, no
-//! party is checked, no lifecycle rule runs.
+//! As in the Memory store, the service owns the lifecycle and digest.
+//! The store checks the step's authority deadline at the write boundary.
 //!
 //! # A domain of its own, created by the first step that reaches the store
 //!
@@ -49,9 +49,19 @@
 //! record written again (a responsibility at its next version, a proposal
 //! with an answer, a ruling that was replaced) stays where it was.
 
+#[path = "revision_bindings_sqlite.rs"]
+mod bindings;
+#[path = "register_writer.rs"]
+mod writer;
+pub(crate) use writer::RegisterWriter;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::value::RawValue;
 
 use crate::WorkGraphError;
 use crate::order::WorkOrderParty;
@@ -62,9 +72,9 @@ use crate::register::{
 };
 use crate::register_store::{
     WorkProposalCommitment, WorkRegisterCommitHold, WorkRegisterHeldStepOutcome,
-    WorkRegisterStepCommit, WorkRegisterStepOutcome, WorkRegisterStore,
+    WorkRegisterStepCommit, WorkRegisterStepOutcome, WorkRegisterStore, validate_page_limit,
 };
-use crate::store::{SqliteWorkGraphStore, row_json, select_item};
+use crate::store::{SqliteWorkGraphStore, hand_over, row_json, select_item};
 use crate::types::{WorkAdmissionKey, WorkItemId, WorkNamespace};
 
 fn store_error(error: impl std::fmt::Display) -> WorkGraphError {
@@ -375,6 +385,82 @@ fn list_json<T: serde::de::DeserializeOwned>(
     Ok(values)
 }
 
+/// Preserve extensions written by newer hosts without copying them to a
+/// different decider or seat. Compare the old and new *typed* projections
+/// and apply their changes to the original JSON. Unchanged fields and the
+/// existing prefix of append-only lists retain even nested, opaque values.
+/// Changing a whole object that carries unknown fields is unsafe: refuse
+/// this transaction instead of dropping fields or transferring authority.
+fn updated_json<T>(
+    tx: &Transaction<'_>,
+    select: &str,
+    key: impl rusqlite::Params,
+    record: &T,
+) -> Result<String, WorkGraphError>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let next = serde_json::to_string(record).map_err(store_error)?;
+    let Some(stored) = tx
+        .query_row(select, key, |row| row.get::<_, String>(0))
+        .optional()
+        .map_err(store_error)?
+    else {
+        return Ok(next);
+    };
+    let previous = serde_json::from_str::<T>(&stored).map_err(store_error)?;
+    let known = serde_json::to_string(&previous).map_err(store_error)?;
+    if stored == known {
+        return Ok(next);
+    }
+    type Fields = BTreeMap<String, Box<RawValue>>;
+    let mut raw: Fields = serde_json::from_str(&stored).map_err(store_error)?;
+    let before: Fields = serde_json::from_str(&known).map_err(store_error)?;
+    let mut after: Fields = serde_json::from_str(&next).map_err(store_error)?;
+    for (name, old) in before {
+        let Some(current) = raw.get(&name) else {
+            continue;
+        };
+        let changed = after.get(&name).map(|value| value.get());
+        if changed == Some(old.get()) {
+            after.remove(&name);
+            continue;
+        }
+        if current.get() != old.get()
+            && old.get().starts_with('[')
+            && let Some(value) = changed
+        {
+            let prior: Vec<&RawValue> = serde_json::from_str(old.get()).map_err(store_error)?;
+            let mut original: Vec<&RawValue> =
+                serde_json::from_str(current.get()).map_err(store_error)?;
+            let following: Vec<&RawValue> = serde_json::from_str(value).map_err(store_error)?;
+            if original.len() == prior.len()
+                && following.len() >= prior.len()
+                && prior
+                    .iter()
+                    .zip(&following)
+                    .all(|(l, r)| l.get() == r.get())
+            {
+                original.extend_from_slice(&following[prior.len()..]);
+                let merged = serde_json::value::to_raw_value(&original).map_err(store_error)?;
+                after.insert(name, merged);
+                continue;
+            }
+        }
+        if current.get() != old.get()
+            && serde_json::from_str::<serde_json::Value>(current.get()).map_err(store_error)?
+                != serde_json::from_str::<serde_json::Value>(old.get()).map_err(store_error)?
+        {
+            return Err(store_error(
+                "cannot replace a register field carrying unknown data",
+            ));
+        }
+        raw.remove(&name);
+    }
+    raw.extend(after);
+    serde_json::to_string(&raw).map_err(store_error)
+}
+
 /// Write one responsibility row: inserted when the step expects none
 /// (`expected_version` is `None`), else written over the row at exactly
 /// `expected_version`. The version was checked; a row that is not there is
@@ -384,7 +470,17 @@ fn write_responsibility_tx(
     responsibility: &WorkResponsibility,
     expected_version: Option<u64>,
 ) -> Result<(), WorkGraphError> {
-    let json = serde_json::to_string(responsibility).map_err(store_error)?;
+    let json = updated_json(
+        tx,
+        "SELECT responsibility_json FROM workgraph_register_responsibilities
+         WHERE realm_id = ?1 AND namespace = ?2 AND responsibility_id = ?3",
+        params![
+            responsibility.realm_id,
+            responsibility.namespace.as_str(),
+            responsibility.id.as_str()
+        ],
+        responsibility,
+    )?;
     let parent = responsibility
         .parent
         .as_ref()
@@ -442,7 +538,13 @@ fn write_proposal_tx(
     namespace: &WorkNamespace,
     proposal: &WorkProposal,
 ) -> Result<(), WorkGraphError> {
-    let json = serde_json::to_string(proposal).map_err(store_error)?;
+    let json = updated_json(
+        tx,
+        "SELECT proposal_json FROM workgraph_register_proposals
+         WHERE realm_id = ?1 AND namespace = ?2 AND proposal_id = ?3",
+        params![realm_id, namespace.as_str(), proposal.id.as_str()],
+        proposal,
+    )?;
     tx.execute(
         "INSERT INTO workgraph_register_proposals
             (realm_id, namespace, proposal_id, responsibility_id, state, proposal_json)
@@ -471,7 +573,13 @@ fn write_ruling_tx(
     namespace: &WorkNamespace,
     ruling: &WorkRuling,
 ) -> Result<(), WorkGraphError> {
-    let json = serde_json::to_string(ruling).map_err(store_error)?;
+    let json = updated_json(
+        tx,
+        "SELECT ruling_json FROM workgraph_register_rulings
+         WHERE realm_id = ?1 AND namespace = ?2 AND ruling_id = ?3",
+        params![realm_id, namespace.as_str(), ruling.id.as_str()],
+        ruling,
+    )?;
     tx.execute(
         "INSERT INTO workgraph_register_rulings
             (realm_id, namespace, ruling_id, responsibility_id, proposal_id, state, ruling_json)
@@ -505,12 +613,15 @@ fn write_ruling_tx(
 /// ran out while the step waited for the file's write lock or for its
 /// hold is not held.
 fn commit_register_step_tx(
+    store: &SqliteWorkGraphStore,
     tx: Transaction<'_>,
-    step: WorkRegisterStepCommit,
-) -> Result<WorkRegisterStepOutcome, WorkGraphError> {
+    mut step: WorkRegisterStepCommit,
+) -> Result<WorkRegisterHeldStepOutcome, WorkGraphError> {
+    use WorkRegisterHeldStepOutcome::Step;
     let now = Utc::now();
     let realm_id = step.responsibility.realm_id.clone();
     let namespace = step.responsibility.namespace.clone();
+    step.check_event_scope()?;
     step.check_item_reader(|id, reader| {
         crate::store::sqlite_gives_item(&tx, &realm_id, &namespace, id, reader)
     })?;
@@ -521,32 +632,36 @@ fn commit_register_step_tx(
         &step.caller,
         &step.receipt.identity.key,
     )? {
-        return Ok(WorkRegisterStepOutcome::KeyRecorded(recorded));
+        return Ok(Step(WorkRegisterStepOutcome::KeyRecorded(recorded)));
     }
     let stored = select_responsibility(&tx, &realm_id, &namespace, &step.responsibility.id)?;
     match (step.expected_version, &stored) {
         (None, None) => {}
         (Some(expected), Some(stored)) if stored.version == expected => {}
-        _ => return Ok(WorkRegisterStepOutcome::VersionMoved(stored)),
+        _ => return Ok(Step(WorkRegisterStepOutcome::VersionMoved(stored))),
     }
     for held in &step.held_work {
         let holds = select_item(&tx, &realm_id, &namespace, &held.work)?
             .is_some_and(|item| holds_item(&item, &held.holder, now));
         if !holds {
-            return Ok(WorkRegisterStepOutcome::WorkNotHeld(held.work.clone()));
+            return Ok(Step(WorkRegisterStepOutcome::WorkNotHeld(
+                held.work.clone(),
+            )));
         }
     }
     if step.expected_version.is_none()
         && select_standing(&tx, &realm_id, &namespace, &step.responsibility.work)?.is_some()
     {
-        return Ok(WorkRegisterStepOutcome::WorkTaken(step.responsibility.work));
+        return Ok(Step(WorkRegisterStepOutcome::WorkTaken(
+            step.responsibility.work,
+        )));
     }
     if let Some(child) = &step.child
         && (child.work == step.responsibility.work
             || select_responsibility(&tx, &realm_id, &namespace, &child.id)?.is_some()
             || select_standing(&tx, &realm_id, &namespace, &child.work)?.is_some())
     {
-        return Ok(WorkRegisterStepOutcome::WorkTaken(child.work.clone()));
+        return Ok(Step(WorkRegisterStepOutcome::WorkTaken(child.work.clone())));
     }
     write_responsibility_tx(&tx, &step.responsibility, step.expected_version)?;
     if let Some(child) = &step.child {
@@ -578,9 +693,9 @@ fn commit_register_step_tx(
     .map_err(store_error)?;
     // The row's `seq` is the entry's position; the stored JSON carries
     // none.
-    let mut event = step.event;
+    let event = &mut step.event;
     event.seq = 0;
-    let event_json = serde_json::to_string(&event).map_err(store_error)?;
+    let event_json = serde_json::to_string(event).map_err(store_error)?;
     tx.execute(
         "INSERT INTO workgraph_register_events
             (realm_id, namespace, responsibility_id, step, at_utc, event_json)
@@ -595,23 +710,127 @@ fn commit_register_step_tx(
         ],
     )
     .map_err(store_error)?;
-    tx.commit().map_err(store_error)?;
-    Ok(WorkRegisterStepOutcome::Committed)
+    // All rows are still private. A term that ended while waiting for
+    // the writer or during the write rolls back the receipt and event too.
+    if !store.commit_register_write(tx, || step.within_decision_term(Utc::now()))? {
+        return Ok(WorkRegisterHeldStepOutcome::NotCurrent);
+    }
+    Ok(Step(WorkRegisterStepOutcome::Committed))
 }
 
 impl SqliteWorkGraphStore {
-    /// A register read: "none" for a file without the register's storage.
-    fn read_register<T>(
+    /// Carry the whole scoped observation to a worker. No register tables
+    /// means no matching records. An unknown schema remains an error.
+    async fn read_register<K, T>(
         &self,
-        none: T,
-        read: impl FnOnce(&Connection) -> Result<T, WorkGraphError>,
-    ) -> Result<T, WorkGraphError> {
-        self.with_observation(|conn| {
-            if !register_storage_exists(conn)? {
-                return Ok(none);
-            }
-            read(conn)
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        key: K,
+        read: impl FnOnce(&Connection, &str, &WorkNamespace, &K) -> Result<T, WorkGraphError>
+        + Send
+        + 'static,
+    ) -> Result<T, WorkGraphError>
+    where
+        K: Send + 'static,
+        T: Default + Send + 'static,
+    {
+        let realm_id = realm_id.to_owned();
+        let namespace = namespace.clone();
+        hand_over(self, move |store| {
+            store.observe_register(|conn| {
+                if !register_storage_exists(conn)? {
+                    return Ok(T::default());
+                }
+                read(conn, &realm_id, &namespace, &key)
+            })
         })
+        .await
+    }
+
+    fn commit_register_on_this_thread(
+        &self,
+        step: WorkRegisterStepCommit,
+        hold: Option<&dyn WorkRegisterCommitHold>,
+    ) -> Result<WorkRegisterHeldStepOutcome, WorkGraphError> {
+        self.mutate_register(|conn| {
+            provision_register_storage(conn)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(store_error)?;
+            self.verify_register_writer(&tx)?;
+            let Some(hold) = hold else {
+                return commit_register_step_tx(self, tx, step);
+            };
+            let mut pending = Some((tx, step));
+            let mut result = None;
+            let held = hold.commit_while_current(&mut || {
+                if let Some((tx, step)) = pending.take() {
+                    result = Some(commit_register_step_tx(self, tx, step));
+                }
+            });
+            // A step the hold did not run is still pending: dropping its
+            // transaction here rolls it back, with nothing written.
+            drop(pending);
+            // The write is the fact, whatever the hold answered after it.
+            match (result, held) {
+                (Some(outcome), _) => outcome,
+                (None, WorkOrderHoldAnswer::CouldNotHold) => {
+                    Ok(WorkRegisterHeldStepOutcome::CouldNotHold)
+                }
+                (None, _) => Ok(WorkRegisterHeldStepOutcome::NotCurrent),
+            }
+        })
+    }
+
+    async fn read_register_events(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after_seq: u64,
+        limit: i64,
+        within: Option<(&WorkResponsibilityId, u64)>,
+    ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
+        let after = i64::try_from(after_seq).unwrap_or(i64::MAX);
+        let local =
+            within.map(|(id, offset)| (id.clone(), i64::try_from(offset).unwrap_or(i64::MAX)));
+        self.read_register(
+            realm_id,
+            namespace,
+            (after, limit, local),
+            |conn, realm_id, namespace, (after, limit, local)| {
+                let (owner, offset) = local.as_ref().map_or((None, 0), |(id, skip)| (Some(id.as_str()), *skip));
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, event_json, responsibility_id
+                     FROM workgraph_register_events
+                     WHERE realm_id = ?1 AND namespace = ?2 AND seq > ?3
+                     AND (?5 IS NULL OR responsibility_id = ?5) ORDER BY seq ASC LIMIT ?4 OFFSET ?6",
+                    )
+                    .map_err(store_error)?;
+                let rows = stmt
+                    .query_map(params![realm_id, namespace.as_str(), after, limit, owner, offset], |row| {
+                        let mut event = row_json::<WorkRegisterEvent>(row, 1)?;
+                        event.seq = row.get(0)?;
+                        Ok((event, row.get::<_, String>(2)?))
+                    })
+                    .map_err(store_error)?;
+                let mut events = Vec::new();
+                for row in rows {
+                    let (event, owner) = row.map_err(store_error)?;
+                    if event.realm_id != realm_id
+                        || event.namespace != *namespace
+                        || event.responsibility_id.as_str() != owner
+                    {
+                        return Err(store_error(
+                            "register event disagrees with its stored scope",
+                        ));
+                    }
+                    events.push(event);
+                }
+                Ok(events)
+            },
+        )
+        .await
     }
 }
 
@@ -626,35 +845,94 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         step: WorkRegisterStepCommit,
         hold: Option<&dyn WorkRegisterCommitHold>,
     ) -> Result<WorkRegisterHeldStepOutcome, WorkGraphError> {
-        self.with_connection(|conn| {
-            provision_register_storage(conn)?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(store_error)?;
-            let Some(hold) = hold else {
-                return Ok(WorkRegisterHeldStepOutcome::Step(commit_register_step_tx(
-                    tx, step,
-                )?));
-            };
-            let mut pending = Some((tx, step));
-            let mut result = None;
-            let held = hold.commit_while_current(&mut || {
-                if let Some((tx, step)) = pending.take() {
-                    result = Some(commit_register_step_tx(tx, step));
-                }
-            });
-            // A step the hold did not run is still pending: dropping its
-            // transaction here rolls it back, with nothing written.
-            drop(pending);
-            // The write is the fact, whatever the hold answered after it.
-            match (result, held) {
-                (Some(outcome), _) => Ok(WorkRegisterHeldStepOutcome::Step(outcome?)),
-                (None, WorkOrderHoldAnswer::CouldNotHold) => {
-                    Ok(WorkRegisterHeldStepOutcome::CouldNotHold)
-                }
-                (None, _) => Ok(WorkRegisterHeldStepOutcome::NotCurrent),
-            }
+        match hold {
+            // A borrowed callback cannot outlive this future.
+            Some(hold) => self.commit_register_on_this_thread(step, Some(hold)),
+            None => self.commit_step_held(step, None).await,
+        }
+    }
+
+    async fn commit_step_held(
+        &self,
+        step: WorkRegisterStepCommit,
+        hold: Option<Arc<dyn WorkRegisterCommitHold>>,
+    ) -> Result<WorkRegisterHeldStepOutcome, WorkGraphError> {
+        hand_over(self, move |store| {
+            store.commit_register_on_this_thread(step, hold.as_deref())
         })
+        .await
+    }
+
+    async fn responsibility_page(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after: Option<&WorkResponsibilityId>,
+        limit: usize,
+    ) -> Result<Vec<WorkResponsibilityId>, WorkGraphError> {
+        validate_page_limit(limit)?;
+        self.read_register(
+            realm_id,
+            namespace,
+            after.cloned(),
+            move |conn, realm, ns, after| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT responsibility_id FROM workgraph_register_responsibilities
+                         WHERE realm_id = ?1 AND namespace = ?2 AND responsibility_id > ?3
+                         ORDER BY responsibility_id ASC LIMIT ?4",
+                    )
+                    .map_err(store_error)?;
+                let cursor = after.as_ref().map_or("", WorkResponsibilityId::as_str);
+                let ids = stmt
+                    .query_map(params![realm, ns.as_str(), cursor, limit], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(store_error)?;
+                ids.map(|id| {
+                    WorkResponsibilityId::new(id.map_err(store_error)?).map_err(store_error)
+                })
+                .collect()
+            },
+        )
+        .await
+    }
+
+    async fn responsibility_events(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkResponsibilityId,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
+        validate_page_limit(limit)?;
+        self.read_register_events(
+            realm_id,
+            namespace,
+            0,
+            i64::try_from(limit).map_err(store_error)?,
+            Some((id, offset)),
+        )
+        .await
+    }
+
+    async fn register_events_page(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
+        validate_page_limit(limit)?;
+        self.read_register_events(
+            realm_id,
+            namespace,
+            after_seq,
+            i64::try_from(limit).map_err(store_error)?,
+            None,
+        )
+        .await
     }
 
     async fn responsibility(
@@ -663,9 +941,8 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         id: &WorkResponsibilityId,
     ) -> Result<Option<WorkResponsibility>, WorkGraphError> {
-        self.read_register(None, |conn| {
-            select_responsibility(conn, realm_id, namespace, id)
-        })
+        self.read_register(realm_id, namespace, id.clone(), select_responsibility)
+            .await
     }
 
     async fn responsibility_for_work(
@@ -674,9 +951,8 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         work: &WorkItemId,
     ) -> Result<Option<WorkResponsibility>, WorkGraphError> {
-        self.read_register(None, |conn| {
-            select_standing(conn, realm_id, namespace, work)
-        })
+        self.read_register(realm_id, namespace, work.clone(), select_standing)
+            .await
     }
 
     async fn delegated_under(
@@ -685,15 +961,21 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         parent: &WorkResponsibilityId,
     ) -> Result<Vec<WorkResponsibility>, WorkGraphError> {
-        self.read_register(Vec::new(), |conn| {
-            list_json(
-                conn,
-                "SELECT responsibility_json FROM workgraph_register_responsibilities
+        self.read_register(
+            realm_id,
+            namespace,
+            parent.clone(),
+            |conn, realm_id, namespace, parent| {
+                list_json(
+                    conn,
+                    "SELECT responsibility_json FROM workgraph_register_responsibilities
                   WHERE realm_id = ?1 AND namespace = ?2 AND parent_id = ?3
                   ORDER BY ord ASC",
-                params![realm_id, namespace.as_str(), parent.as_str()],
-            )
-        })
+                    params![realm_id, namespace.as_str(), parent.as_str()],
+                )
+            },
+        )
+        .await
     }
 
     async fn proposal(
@@ -702,7 +984,8 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         id: &WorkProposalId,
     ) -> Result<Option<WorkProposal>, WorkGraphError> {
-        self.read_register(None, |conn| select_proposal(conn, realm_id, namespace, id))
+        self.read_register(realm_id, namespace, id.clone(), select_proposal)
+            .await
     }
 
     async fn proposals_of(
@@ -711,15 +994,21 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         responsibility: &WorkResponsibilityId,
     ) -> Result<Vec<WorkProposal>, WorkGraphError> {
-        self.read_register(Vec::new(), |conn| {
-            list_json(
-                conn,
-                "SELECT proposal_json FROM workgraph_register_proposals
+        self.read_register(
+            realm_id,
+            namespace,
+            responsibility.clone(),
+            |conn, realm_id, namespace, responsibility| {
+                list_json(
+                    conn,
+                    "SELECT proposal_json FROM workgraph_register_proposals
                   WHERE realm_id = ?1 AND namespace = ?2 AND responsibility_id = ?3
                   ORDER BY ord ASC",
-                params![realm_id, namespace.as_str(), responsibility.as_str()],
-            )
-        })
+                    params![realm_id, namespace.as_str(), responsibility.as_str()],
+                )
+            },
+        )
+        .await
     }
 
     async fn ruling(
@@ -728,7 +1017,8 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         id: &WorkRulingId,
     ) -> Result<Option<WorkRuling>, WorkGraphError> {
-        self.read_register(None, |conn| select_ruling(conn, realm_id, namespace, id))
+        self.read_register(realm_id, namespace, id.clone(), select_ruling)
+            .await
     }
 
     async fn rulings_of(
@@ -737,15 +1027,21 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         responsibility: &WorkResponsibilityId,
     ) -> Result<Vec<WorkRuling>, WorkGraphError> {
-        self.read_register(Vec::new(), |conn| {
-            list_json(
-                conn,
-                "SELECT ruling_json FROM workgraph_register_rulings
+        self.read_register(
+            realm_id,
+            namespace,
+            responsibility.clone(),
+            |conn, realm_id, namespace, responsibility| {
+                list_json(
+                    conn,
+                    "SELECT ruling_json FROM workgraph_register_rulings
                   WHERE realm_id = ?1 AND namespace = ?2 AND responsibility_id = ?3
                   ORDER BY ord ASC",
-                params![realm_id, namespace.as_str(), responsibility.as_str()],
-            )
-        })
+                    params![realm_id, namespace.as_str(), responsibility.as_str()],
+                )
+            },
+        )
+        .await
     }
 
     async fn register_input(
@@ -755,9 +1051,15 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         caller: &WorkOrderParty,
         key: &WorkAdmissionKey,
     ) -> Result<Option<WorkRegisterReceipt>, WorkGraphError> {
-        self.read_register(None, |conn| {
-            select_register_input(conn, realm_id, namespace, caller, key)
-        })
+        self.read_register(
+            realm_id,
+            namespace,
+            (caller.clone(), key.clone()),
+            |conn, realm_id, namespace, (caller, key)| {
+                select_register_input(conn, realm_id, namespace, caller, key)
+            },
+        )
+        .await
     }
 
     async fn proposal_commitment(
@@ -768,40 +1070,70 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         responsibility: &WorkResponsibilityId,
         proposal: &WorkProposalId,
     ) -> Result<Option<WorkProposalCommitment>, WorkGraphError> {
-        self.read_register(None, |conn| {
-            // Only the existing admission carries the input digest. Two hits
-            // suffice to reject ambiguity; never prefer one key over another.
-            let mut stmt = conn
-                .prepare(
-                    "SELECT receipt_json FROM workgraph_register_keys
+        self.read_register(
+            realm_id,
+            namespace,
+            (proposer.clone(), responsibility.clone(), proposal.clone()),
+            |conn, realm_id, namespace, (proposer, responsibility, proposal)| {
+                // Only the existing admission carries the input digest. Two hits
+                // suffice to reject ambiguity; never prefer one key over another.
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT receipt_json FROM workgraph_register_keys
                   WHERE realm_id = ?1 AND namespace = ?2 AND caller_key = ?3
                     AND responsibility_id = ?4 AND step = ?5
                     AND json_extract(receipt_json, '$.proposal_id') = ?6 LIMIT 2",
-                )
-                .map_err(store_error)?;
-            let mut rows = stmt
-                .query_map(
-                    params![
-                        realm_id,
-                        namespace.as_str(),
-                        proposer.canonical(),
-                        responsibility.as_str(),
-                        crate::WorkRegisterStep::Propose.as_str(),
-                        proposal.as_str()
-                    ],
-                    |row| row_json::<WorkRegisterReceipt>(row, 0),
-                )
-                .map_err(store_error)?;
-            let Some(receipt) = rows.next().transpose().map_err(store_error)? else {
-                return Ok(None);
-            };
-            if rows.next().transpose().map_err(store_error)?.is_some() {
-                return Err(WorkProposalCommitment::ambiguous());
-            }
-            WorkProposalCommitment::from_receipt(&receipt, responsibility, proposal)
-                .map(Some)
-                .ok_or_else(|| store_error("proposal admission disagrees with its stored subject"))
+                    )
+                    .map_err(store_error)?;
+                let mut rows = stmt
+                    .query_map(
+                        params![
+                            realm_id,
+                            namespace.as_str(),
+                            proposer.canonical(),
+                            responsibility.as_str(),
+                            crate::WorkRegisterStep::Propose.as_str(),
+                            proposal.as_str()
+                        ],
+                        |row| row_json::<WorkRegisterReceipt>(row, 0),
+                    )
+                    .map_err(store_error)?;
+                let Some(receipt) = rows.next().transpose().map_err(store_error)? else {
+                    return Ok(None);
+                };
+                if rows.next().transpose().map_err(store_error)?.is_some() {
+                    return Err(WorkProposalCommitment::ambiguous());
+                }
+                WorkProposalCommitment::from_receipt(&receipt, responsibility, proposal)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        store_error("proposal admission disagrees with its stored subject")
+                    })
+            },
+        )
+        .await
+    }
+
+    async fn record_decision_binding(
+        &self,
+        binding: crate::WorkDecisionBinding,
+        audience: crate::WorkGraphAudienceGrant,
+        hold: Arc<dyn WorkRegisterCommitHold>,
+    ) -> Result<crate::WorkDecisionBinding, WorkGraphError> {
+        hand_over(self, move |store| {
+            store.mutate_register(|conn| bindings::record(&store, conn, binding, audience, hold))
         })
+        .await
+    }
+
+    async fn decision_bindings(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        lookup: crate::WorkBindingLookup,
+    ) -> Result<Vec<crate::WorkDecisionBinding>, WorkGraphError> {
+        self.read_register(realm_id, namespace, lookup, bindings::select)
+            .await
     }
 
     async fn register_events(
@@ -809,26 +1141,7 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
     ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
-        self.read_register(Vec::new(), |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT seq, event_json FROM workgraph_register_events
-                      WHERE realm_id = ?1 AND namespace = ?2 ORDER BY seq ASC",
-                )
-                .map_err(store_error)?;
-            let rows = stmt
-                .query_map(params![realm_id, namespace.as_str()], |row| {
-                    let seq = row.get::<_, i64>(0)?;
-                    let mut event = row_json::<WorkRegisterEvent>(row, 1)?;
-                    event.seq = u64::try_from(seq).unwrap_or_default();
-                    Ok(event)
-                })
-                .map_err(store_error)?;
-            let mut events = Vec::new();
-            for row in rows {
-                events.push(row.map_err(store_error)?);
-            }
-            Ok(events)
-        })
+        self.read_register_events(realm_id, namespace, 0, -1, None)
+            .await
     }
 }

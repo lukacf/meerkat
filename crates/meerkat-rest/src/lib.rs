@@ -28,6 +28,9 @@
 
 pub mod allowed_origins;
 pub mod auth_endpoints;
+#[cfg(all(test, feature = "workgraph"))]
+#[allow(clippy::unwrap_used)]
+mod register_input_tests;
 mod reserved_json_keys;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -3038,7 +3041,7 @@ pub struct ErrorResponse {
     pub details: Option<Value>,
 }
 
-fn workgraph_observability_router() -> Router<AppState> {
+fn workgraph_router() -> Router<AppState> {
     meerkat::workgraph_rest_path_catalog()
         .iter()
         .fold(Router::new(), |router, descriptor| match descriptor.route {
@@ -3062,6 +3065,9 @@ fn workgraph_observability_router() -> Router<AppState> {
             }
             meerkat::WorkGraphRestRoute::AttentionList => {
                 router.route(descriptor.path, post(workgraph_attention_list))
+            }
+            meerkat::WorkGraphRestRoute::RegisterInput => {
+                router.route(descriptor.path, post(workgraph_register_input))
             }
         })
 }
@@ -3093,7 +3099,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/events", get(session_events))
         .route("/schedule/tools", get(schedule_tools))
         .route("/schedule/call", post(schedule_call))
-        .merge(workgraph_observability_router())
+        .merge(workgraph_router())
         .route("/schedules", get(list_schedules).post(create_schedule))
         .route(
             "/schedules/{id}",
@@ -7253,6 +7259,77 @@ async fn workgraph_events(
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
+}
+
+// Private so an unrelated Extension<WorkRegisterService> or AppState
+// shared by every caller cannot confer register write access.
+#[derive(Clone)]
+struct RegisterInputAuthority(meerkat::WorkRegisterService);
+
+/// Called by trusted host middleware after authenticating and authorizing
+/// this individual request. Supply the participant's bound service with
+/// host facts that fence this caller's authorization through commit.
+/// Never derive the binding from the request body. No stock route or
+/// shared application state installs this authority.
+#[cfg(feature = "workgraph")]
+pub fn authorize_work_register_input(
+    request: &mut axum::extract::Request,
+    service: meerkat::WorkRegisterService,
+) {
+    request
+        .extensions_mut()
+        .insert(RegisterInputAuthority(service.with_commit_fence()));
+}
+
+fn register_refusal(refusal: meerkat::WorkRegisterRefusal) -> Response {
+    use meerkat_contracts::wire::{RestWorkRegisterError, RestWorkRegisterErrorDetails};
+    use meerkat_contracts::{WireWorkRegisterRefusal, WorkRegisterErrorData};
+
+    let message = refusal.to_string();
+    let Ok(wire) = WireWorkRegisterRefusal::try_from(refusal) else {
+        return ApiError::Internal("register refusal unavailable".into()).into_response();
+    };
+    let status = match wire {
+        WireWorkRegisterRefusal::ResponsibilityNotFound => StatusCode::NOT_FOUND,
+        WireWorkRegisterRefusal::StaleRegisterVersion { .. }
+        | WireWorkRegisterRefusal::ResponsibilityExists
+        | WireWorkRegisterRefusal::ParticipantExists
+        | WireWorkRegisterRefusal::ProposalNotOpen
+        | WireWorkRegisterRefusal::RulingNotOperative => StatusCode::CONFLICT,
+        WireWorkRegisterRefusal::AuthorityNotKnown => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    };
+    let code = wire.code().to_string();
+    let details = RestWorkRegisterErrorDetails::Refusal(WorkRegisterErrorData::new(wire));
+    (
+        status,
+        Json(RestWorkRegisterError {
+            error: message,
+            code,
+            details: Some(details),
+        }),
+    )
+        .into_response()
+}
+
+async fn workgraph_register_input(mut request: axum::extract::Request) -> Response {
+    use axum::extract::FromRequest;
+    use meerkat_contracts::WorkRegisterInputParams;
+
+    let Some(RegisterInputAuthority(service)) = request.extensions_mut().remove() else {
+        return register_refusal(meerkat::WorkRegisterRefusal::ActorRequired);
+    };
+    let Ok(Json(params)) = Json::<WorkRegisterInputParams>::from_request(request, &()).await else {
+        return ApiError::BadRequest("invalid register input".into()).into_response();
+    };
+    match service.input(params.into()).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(meerkat::WorkRegisterError::Refused(reason)) => register_refusal(reason),
+        Err(meerkat::WorkRegisterError::Graph(error)) => {
+            workgraph_error_to_api(error).into_response()
+        }
+        Err(_) => ApiError::Internal("register input unavailable".into()).into_response(),
+    }
 }
 
 async fn workgraph_goal_status(

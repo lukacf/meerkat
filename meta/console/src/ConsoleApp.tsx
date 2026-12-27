@@ -297,6 +297,8 @@ import { SchedulesPanel } from "./panels/SchedulesPanel";
 import { WorkOrderObservations } from "./lib/work-order-observations";
 import { trendFrames } from "./lib/trend-frames";
 import { FilesPanel } from "./panels/FilesPanel";
+import { DecisionLedgerPanel } from "./panels/DecisionLedgerPanel";
+import { decisionLedgerOffer, useDecisionLedger, type DecisionLedgerSource } from "./lib/decision-ledger";
 import { WorkOrdersPanel, type WorkOrderActKeys } from "./panels/WorkOrdersPanel";
 import { createWorkOrderItemTitles, type WorkOrderItemTitles } from "./lib/work-order-item-titles";
 import {
@@ -1090,6 +1092,10 @@ interface ConsoleGatewayScope {
 /** The name of the page's own gateway in the strip when its host gave it none. */
 const HOME_GATEWAY_NAME = "This gateway";
 
+function DecisionLedgerView(source: DecisionLedgerSource) {
+  return <DecisionLedgerPanel {...useDecisionLedger(source)} />;
+}
+
 export function ConsoleApp(props: ConsoleAppProps): React.JSX.Element {
   // The list of gateways, the one shown and the page's look are one host
   // authority's: the gateway the host gave this console named them. A keyed
@@ -1581,7 +1587,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       const scoped: MetaConsoleTransport = {
         loadExperience: () => call(() => source.loadExperience()),
         loadModules: source.loadModules ? () => call(() => source.loadModules!()) : undefined,
-        capabilities: () => call(() => source.capabilities()),
+        capabilities: mobId => call(() => source.capabilities(mobId)),
         queryTimeline: input => call(() => source.queryTimeline(input)),
         send: input => change(expectedCallerScope => source.send({ ...input, expectedCallerScope })),
         executeCommand: source.executeCommand
@@ -1868,6 +1874,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const [dispositionOffered, setDispositionOffered] = React.useState(false);
   const [workUpdateOffered, setWorkUpdateOffered] = React.useState(false);
   const [workUnblockOffered, setWorkUnblockOffered] = React.useState(false);
+  const [launchLedgerOffer, setLedgerOffer] = React.useState<ReturnType<typeof decisionLedgerOffer> | null>(null);
   const [workOrdersOffer, setWorkOrdersOffer] = React.useState<ConsoleWorkOrdersOffer>(NO_CONSOLE_WORK_ORDERS);
   // Whether the gateway serves the reads of the agents' records: the
   // details pane then shows who asked for an agent and when, and the roster
@@ -4158,6 +4165,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         setPersonalMcp(mcpAvailability(capabilities.featureCapabilities));
         setInboxOffered(memberInboxOffered(capabilities.methods));
         setWorkOrdersOffer(consoleWorkOrdersOffer(capabilities));
+        setLedgerOffer(decisionLedgerOffer(capabilities));
         setStandingOffered(capabilities.featureCapabilities?.includes("mob_standing") === true &&
           capabilities.methods.includes("meta/mobs/standing"));
         setWorkSnapshotOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphSnapshot)));
@@ -4184,6 +4192,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         setPersonalMcp("unknown");
         setInboxOffered(false);
         setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
+        setLedgerOffer(decisionLedgerOffer());
         setStandingOffered(false);
         setWorkSnapshotOffered(false);
         setDispositionOffered(false);
@@ -4449,6 +4458,32 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       return node ? mobFullName(node) : null;
     },
   });
+  // The launch experience describes only the launch WorkGraph. A loaded
+  // hosted team can have its own register and different grants.
+  const addressing = consoleTransport.mobAddressing;
+  const ledgerDoor = chosenMobId && addressing?.enabled ? addressing.table.doors.get(chosenMobId) : null;
+  const ledgerTeam = workOrderTeamList.find(candidate => candidate.mobId === ledgerDoor);
+  const ledgerReady = ledgerTeam?.standing === "loaded" && (!storedMobChoice || mobListLoaded);
+  const hostedLedgerMob = ledgerReady && !experience?.panel_runtimes && caller?.actorKind === "person"
+    ? ledgerTeam?.mobId : null;
+  const ledgerVisit = JSON.stringify([sendScope, teamVisit, ledgerTeam?.key]);
+  const [hostedLedger, setHostedLedger] = React.useState<{
+    visit: string; offer: ReturnType<typeof decisionLedgerOffer>;
+  } | null>(null);
+  React.useEffect(() => {
+    setHostedLedger(null);
+    if (!hostedLedgerMob) return;
+    let current = true;
+    void consoleTransport.capabilities(hostedLedgerMob).then(
+      capabilities => { if (current) setHostedLedger({ visit: ledgerVisit, offer: decisionLedgerOffer(capabilities) }); },
+      () => { if (current) setHostedLedger({ visit: ledgerVisit, offer: decisionLedgerOffer() }); },
+    );
+    return () => { current = false; };
+  }, [consoleTransport, hostedLedgerMob, ledgerVisit]);
+  const ledgerOffer = hostedLedgerMob
+    ? (hostedLedger?.visit === ledgerVisit ? hostedLedger.offer : null)
+    : ledgerReady ? launchLedgerOffer : decisionLedgerOffer();
+
   const workOrderTeam = chosenWorkOrderTeam(workOrderTeamList, experience?.panel_runtimes ? `runtime:${panelRuntimeKey}` : workOrderTeamKey, workOrderTeamAct);
   const chooseWorkOrderTeam = (key: string) => {
     const chosen = choosableWorkOrderTeam(workOrderTeamList, key);
@@ -4795,6 +4830,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     emptyPanelRegistry,
     schedulesListed: scheduleOffer.list,
     workOrdersOffered: workOrdersShown,
+    decisionLedgerOffered: !experience?.panel_runtimes && caller?.actorKind === "person" && ledgerOffer?.list,
+    decisionLedgerHosted: Boolean(hostedLedgerMob),
     filesOffered,
   }), [
     experience?.console_config?.sidebar,
@@ -4805,6 +4842,10 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     hasMobControlSurface,
     scheduleOffer.list,
     workOrdersShown,
+    experience?.panel_runtimes,
+    ledgerOffer?.list,
+    hostedLedgerMob,
+    caller?.actorKind,
     filesOffered,
   ]);
 
@@ -4825,6 +4866,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     const layoutConfig = experience.console_config?.layout;
     let target: MetaDockTarget | null = null;
     const configuredControl = normalizeNavKind(layoutConfig?.initial_control);
+    if (configuredControl === "decisions" && (!ledgerOffer || caller === undefined)) return;
     if (configuredControl && visibleControls.includes(configuredControl)) {
       target = buildControlTarget(
         configuredControl as Parameters<typeof buildControlTarget>[0],
@@ -4852,7 +4894,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     if (preset) dock.applyPreset(preset);
     dock.openTarget(target, "replace_focused");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, dock, experience, visibleControls]);
+  }, [agents, dock, experience, visibleControls, ledgerOffer, caller]);
 
   React.useEffect(() => {
     const target = dock.focusedTarget;
@@ -8994,6 +9036,32 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           onAttentionResume={workGraphPanelHandlers.onAttentionResume}
           onAttentionReassign={workGraphPanelHandlers.onAttentionReassign}
           reassignChoices={workGraphAssignees}
+        />
+      );
+    }
+    if (target.kind === "decisions") {
+      const team = ledgerTeam;
+      if (ledgerReady && !ledgerOffer) return <LoadingState label="Checking decision access" />;
+      if (!team || !ledgerReady || !ledgerOffer?.list || !visibleControls.includes("decisions")) return (
+        <PanelShell>
+          <PanelHeader title="Decision Ledger" />
+          <EmptyState kind="unavailable" title="This team isn’t available" body="Open a running team with access to the Decision Ledger." />
+        </PanelShell>
+      );
+      const canManage = caller?.actorKind === "person" && (team.mobId ? !consoleReadOnly : canManageWorkGraph);
+      return (
+        <DecisionLedgerView
+          key={JSON.stringify([teamVisit, sendScope, team.key, canManage, ledgerOffer])}
+          teamName={team.mobId ? team.label : launchMobName || team.label}
+          canManage={canManage}
+          offer={ledgerOffer}
+          run={async (command, params, signal) => {
+            if (team.mobId && addressing?.table.notLoaded.has(team.mobId)) throw new ConsoleMobNotLoadedError(team.mobId);
+            return (await consoleController.commands.execute({
+              command, target: controlWorkbenchTarget("workgraph"), signal,
+              params: { ...params, ...workOrderTeamParams(team) }, launchDoor: true,
+            })).result;
+          }}
         />
       );
     }

@@ -61,6 +61,10 @@ pub mod session_executor;
 pub mod session_runtime;
 pub mod transport;
 
+#[cfg(feature = "workgraph")]
+pub use router::{WorkRegisterAccess, WorkRegisterResolver};
+#[cfg(feature = "workgraph")]
+pub use server::serve_tcp_connection_with_register;
 pub use server::{
     LiveConfig, LiveWsConfig, serve_stdio, serve_stdio_with_options,
     serve_stdio_with_options_until, serve_stdio_with_skill_runtime, serve_tcp,

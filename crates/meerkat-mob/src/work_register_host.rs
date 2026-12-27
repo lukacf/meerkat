@@ -219,6 +219,8 @@ pub enum MobWorkDeclaredRowNotInForce {
     /// mob. The row stays in the record until the host withdraws it or
     /// declares in its place.
     SeatEnded,
+    /// The grant reached its delegation, review or expiry deadline.
+    Expired,
     /// The mob seats no such member now and does not know that the row's
     /// seat has ended: the member is being retired, its session binding is
     /// away, or this host cannot bind it.
@@ -254,7 +256,11 @@ enum Placed {
 fn answered_grant(grant: &WorkDeclaredGrant, generation: u64) -> Option<WorkDecisionGrant> {
     let reference = grant.reference_at(generation).ok()?;
     let source = WorkGrantSource::host_declaration(grant.name().as_str()).ok()?;
-    Some(WorkDecisionGrant::new(reference, source))
+    let answer = WorkDecisionGrant::new(reference, source);
+    Some(match grant.terms() {
+        Some(terms) => answer.with_terms(terms.clone()),
+        None => answer,
+    })
 }
 
 /// The table of one load: the image of the host's record for this mob.
@@ -758,8 +764,43 @@ impl MobWorkRegisterHostFacts {
         if row.content.mob() != self.members.mob_id().as_str() {
             return MobWorkDeclaredRowStanding::NotKnown;
         }
-        let placed = self.records.read().place(row);
-        self.standing_of(row.content.member(), placed)
+        let table = self.records.read();
+        let placed = table.place(row);
+        match &row.content {
+            WorkDeclaredContent::Grant(grant) => self.grant_standing(&table, grant, placed),
+            _ => self.standing_of(row.content.member(), placed),
+        }
+    }
+
+    /// Use the same seat, grant and deadline checks for reads, answers and
+    /// holds. An overlapping restricted declaration is ambiguous even if a
+    /// broader legacy grant sorts first or the other row is in a write.
+    fn grant_standing(
+        &self,
+        table: &Table,
+        grant: &WorkDeclaredGrant,
+        placed: Placed,
+    ) -> MobWorkDeclaredRowStanding {
+        use MobWorkDeclaredRowStanding as Standing;
+        let seat = self.standing_of(grant.holder(), placed);
+        if seat != Standing::InForce {
+            return seat;
+        }
+        if table.named().is_some_and(|mut rows| {
+            rows.any(|(row, _)| {
+            matches!(&row.content, WorkDeclaredContent::Grant(other) if grant.conflicts_with(other))
+        })
+        }) {
+            return Standing::NotKnown;
+        }
+        if grant
+            .terms()
+            .and_then(meerkat::WorkDecisionTerms::deadline)
+            .is_some_and(|end| chrono::Utc::now() >= end)
+        {
+            return Standing::NotInForce(MobWorkDeclaredRowNotInForce::Expired);
+        }
+        Standing::InForce
     }
 
     /// The grant that answers the question, by the one standing: the
@@ -781,7 +822,7 @@ impl MobWorkRegisterHostFacts {
             };
         };
         for (grant, generation, placed) in grants {
-            match self.standing_of(party, placed) {
+            match self.grant_standing(table, grant, placed) {
                 MobWorkDeclaredRowStanding::InForce => {
                     return match answered_grant(grant, generation) {
                         Some(grant) => Held::Yes(grant),
@@ -1197,10 +1238,23 @@ pub(crate) fn supplied_host_facts(
     }
 }
 
-/// What the register tools of a member surface are built from: the store
-/// of the register the host serves, and the answers its inputs ask.
+#[cfg(feature = "runtime-adapter")]
+pub(crate) type MemberDecisionSelector = Arc<
+    dyn Fn(
+            &WorkOwnerKey,
+            &meerkat_core::SessionId,
+            &meerkat_core::lifecycle::InputId,
+        ) -> Option<(WorkItemId, meerkat::WorkDecisionTopic)>
+        + Send
+        + Sync,
+>;
+
+/// A member's register and the two independent ways to make it available.
 #[derive(Clone)]
 pub(crate) struct MemberWorkRegisterTools {
+    pub(crate) offer_tools: bool,
+    #[cfg(feature = "runtime-adapter")]
+    pub(crate) select: Option<MemberDecisionSelector>,
     pub(crate) store: Arc<dyn meerkat::WorkRegisterStore>,
     pub(crate) facts: Arc<dyn WorkRegisterHostFacts>,
 }
@@ -1221,6 +1275,66 @@ impl MemberWorkRegisterTools {
             Some(actor) => service.bound_to(actor.clone()),
             None => service,
         }
+    }
+}
+
+/// Pinned to the member seat this executor was built for. Never resolve a
+/// new seat from the name of a member whose session has gone away.
+#[cfg(feature = "runtime-adapter")]
+pub(crate) struct MemberDecisionDigest {
+    pub(crate) actor: meerkat::WorkActor,
+    pub(crate) register: MemberWorkRegisterTools,
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl MemberDecisionDigest {
+    pub(crate) async fn current(
+        &self,
+        graph: &meerkat::WorkGraphService,
+        session: &meerkat_core::SessionId,
+        input: &meerkat_core::lifecycle::InputId,
+    ) -> Option<meerkat_core::lifecycle::TurnRequestContext> {
+        let member = self.actor.owner_key()?;
+        let seat = self.actor.party().seat()?;
+        let select = self.register.select.as_ref()?;
+        let action = select(member, session, input)?;
+        // Resolve audiences as this member, even if the host built the
+        // executor with a graph which has broader access.
+        let reader = graph
+            .for_caller_in_session(member.clone(), session)
+            .await
+            .ok()?
+            .bound_to(self.actor.clone());
+        if reader.audience_membership_unreadable() {
+            return None;
+        }
+        let (work, topic) = &action;
+        let snapshot = self
+            .register
+            .member_service(&reader)
+            .readback_for_work_in_seat(work)
+            .await
+            .ok()?;
+        snapshot.operative_for_action(work, topic).next()?;
+        let context = snapshot.decision_digest_for_action(work, topic).ok()?;
+        // The host or the roster may have changed while the store was read.
+        if graph.audience_membership_installed() {
+            let current = graph
+                .for_caller_in_session(member.clone(), session)
+                .await
+                .ok()?;
+            if current.audience_membership_unreadable()
+                || current.audience_grant() != reader.audience_grant()
+            {
+                return None;
+            }
+        }
+        if self.register.facts.member_seat(member).await != WorkRegisterSeatAnswer::Seated(seat)
+            || select(member, session, input)? != action
+        {
+            return None;
+        }
+        Some(context)
     }
 }
 

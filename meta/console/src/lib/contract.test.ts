@@ -120,6 +120,8 @@ test("every Console command has a documented MCP tool or an explicit boundary", 
   }
   assert.deepEqual(permissions, new Set(allPermissions));
   const boundaries = [
+    "meta/workgraph/decisions/list", "meta/workgraph/decisions/create", "meta/workgraph/decisions/update",
+    "meta/workgraph/decisions/revoke", "meta/workgraph/decisions/delete", "meta/workgraph/decisions/spend",
     "meta/capabilities", "meta/identity/settle_preparation", "meta/access/set", "meta/access/enable",
     "meta/access/rules/upsert", "meta/access/rules/delete", "meta/access/groups/set", "meta/access/groups/delete",
   ];
@@ -414,6 +416,12 @@ test("console contract route and method names stay synchronized with Rust http c
     for (const method of parseWorkGraphMethodLists(workGraphSource)) {
       dispatchedRpcMethods.add(method);
     }
+  }
+  // The Console routes Decision Ledger commands before the general WorkGraph handler.
+  if (/decisions::METHODS\.contains\(&method\)/.test(rustSource)) {
+    const source = readFileSync(resolve(process.cwd(), "../crates/meerkat-meta/src/http_console/decisions.rs"), "utf8");
+    const list = /const METHODS: &\[&str\] = &\[([^\]]+)\]/.exec(source)?.[1] ?? "";
+    for (const entry of list.matchAll(/"([^"]+)"/g)) dispatchedRpcMethods.add(entry[1]!);
   }
   // The work order doors dispatch through one guard arm of their own
   // (`method if work_order_methods::is_work_order_method(method)`), whose

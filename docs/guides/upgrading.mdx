@@ -31,8 +31,9 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 2. Record the versions and absolute paths in use. Back up the complete
    realm state root and matching configuration with all writers stopped.
    For Meta, include the [whole gateway state directory and external stores](/meta/guides/deployment#back-up-or-move-a-gateway-state-directory).
-   Keep the WorkGraph continuity witness outside the backup. Verify the
-   copy before opening the state with a new version.
+   Keep the attention ledger and responsibility register witnesses
+   outside the backup. Verify the copy before opening the state with a
+   new version.
 3. Run `rkat storage doctor` (read-only) and keep its report.
 4. Upgrade the binaries and SDKs (table below).
 5. Start the new version. It migrates durable state on first open. To
@@ -71,14 +72,103 @@ verified pre-upgrade backup intact. Restore a copy of that backup and its
 matching configuration to the original paths. Do not mix individual
 files from the two versions. Follow the release-specific instructions
 below, including the [ledger recovery steps](#roll-back-a-core-realm-or-meta-gateway-with-a-ledger)
-if you use a WorkGraph continuity witness. Never replace the current
-witness with a backup.
+if you use an attention ledger witness. For an enrolled responsibility
+register, follow [register recovery](#register-storage-and-recovery).
+Never replace a current witness with a backup.
 
 Before resuming work, compare activity since the backup with provider
 receipts and external changes. Restoring local state does not undo an
 email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
+
+## Responsibility register changes after 0.9.33
+
+If you use the [responsibility register](/reference/workgraph-reference#responsibility-register),
+stop every writer before upgrading. Back up the complete realm, including
+the WorkGraph database and any external stores. Verify which copy contains
+the latest decisions, withdrawals and uses of one-time approvals before
+enabling the new writer. Keep an independent witness outside every set
+of files you might restore together.
+
+### Register storage and recovery
+
+The five original tables remain in `workgraph-register` version 1.
+Two additional SQLite domains can appear in `workgraph.sqlite3` without
+changing the base `workgraph` version. The current `rkat storage doctor`
+recognizes both.
+
+| Domain | When it appears |
+| --- | --- |
+| `workgraph-register-writer` v1 | Writer enrollment creates `workgraph_register_writer`, even before the first register step. |
+| `workgraph-register-bindings` v1 | Recording a citation for an exact revision provisions `workgraph_register_bindings`. The first binding of that revision is permanent. It conveys no right to read the source or perform an action. |
+
+An authoritative Meta gateway enrolls a durable writer when it enables
+the register for member tools or Console grants. Its independent witness
+defaults to `work-register-witnesses` under the gateway home. Set
+`META_WORK_REGISTER_WITNESS_DIR` to an absolute directory outside the
+gateway state and WorkGraph directories to override this location. A Rust
+host using SQLite directly opts in separately with
+`SqliteWorkGraphStore::claim_register_writer` and an independent witness
+file. Unenrolled embedded stores keep their earlier behavior.
+
+Enrollment binds the canonical database and witness paths and takes an
+exclusive lock. A legacy database can enroll on first use. Once enrolled,
+register reads and writes require the current writer and an exact match
+to the latest witness. A second writer, a missing witness, an old copy,
+or a crash after the witness advanced but before the database committed
+can leave the register unavailable while ordinary work items remain readable.
+
+**On mismatch**, stop writers and preserve the database and witness
+separately. Use independent history to recover the database matching the
+latest witness at the original path. Keep the register offline if you
+cannot establish that match. Never delete, copy, rewind or restore the
+witness alongside the database to make an older snapshot authoritative.
+Attention ledger restore commands cannot repair the register.
+
+**On downgrade**, disable register operations on older binaries. They
+cannot enforce the writer check and may reject newer grant terms or
+ruling states. Even where ordinary work items remain readable, keep the
+current database and witness for recovery with a compatible writer.
+
+### Check register access after upgrading
+
+Hosts that enable the [member tools](/reference/workgraph-reference#register-tools)
+now offer three more names in the deferred catalog. Review allow and deny
+lists before rebuilding agents. An old deny list won't name these writes.
+Remove unsupported names before downgrading to a release that rejects
+unknown tool names.
+
+| Tool | What it records |
+| --- | --- |
+| `workgraph_register_revoke` | Withdraw an operative ruling and record the reason. |
+| `workgraph_register_spend` | Record use of a current one-time approval without exceptions against an action ID. This does not run the action. |
+| `workgraph_register_delete` | Soft-delete a ruling with a reason and preserve its audit history. |
+
+Each requires the original decider's current binding and grant. Supply
+`responsibility_id`, `expected_version`, `ruling_id` and `input_key`, plus
+`reason` for revocation or deletion, or `action_id` for a spend.
+`workgraph_register_propose` can also accept a host-issued `source_handle`
+for an exact source the host has authorized for all register readers.
+Omit both `question` and `affects` when using that handle. Use
+`workgraph_register_read` for a fresh participant view.
+
+The separate `workgraph/register/input` RPC requires an authorized
+connection. `POST /workgraph/register/input` requires authorization for
+each request. A client upgrade alone enables neither.
+
+Upgrade every Meta gateway reading a shared declaration record before
+adding decision terms to a member grant. Older gateways reject an object
+for `scope` and can reject the entire stored declaration record if it
+contains terms. Existing arrays of topics remain valid. Never add `terms`
+alongside an array at the top level. An older gateway can ignore that
+field and accept the topics without the intended limits.
+
+For the Meta Console, check the selected team's capabilities, open a known
+ruling and verify its state and any recorded use. In **New decision**,
+select **Authorized work and scope** and review the current subject,
+duration and deadlines before confirming. A Console grant does not
+enable member tools.
 
 ## Upgrading to 0.9.33
 
@@ -1196,7 +1286,7 @@ Restoring it also discards later work unrelated to orders.
 
 ### Responsibility register: a work graph's SQLite file gains register tables with its first register step
 
-The responsibility register is kept in `workgraph.sqlite3` too, under a
+In 0.9.21 the responsibility register is kept in `workgraph.sqlite3` under a
 schema domain of its own, `workgraph-register`, at version 1: five tables
 (`workgraph_register_responsibilities`, `workgraph_register_proposals`,
 `workgraph_register_rulings`, `workgraph_register_keys`,
@@ -1223,16 +1313,19 @@ does not implement the register:
   `unknown-ledger-domain`, a warning: it cannot certify a domain it does not
   know. This release knows the name.
 
-To return to the state before the register was used, restore a backup of
-the whole realm taken with writers stopped before that first use. Later
-changes to the realm are not in that backup.
+For a 0.9.21 realm, restoring a complete backup taken with writers
+stopped before first use also discards all subsequent changes. If a newer
+host has enrolled a writer, follow [register recovery](#register-storage-and-recovery)
+before attempting any restore.
 
-The ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
+The first ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
 `_bind_decider`, `_propose`, `_answer`, `_rule`, `_take_over`,
-`_succession`, `_read`) are new names of the WorkGraph tool family. No stock
-binary offers them, and nothing writes one of these names unless you do: in
-a profile's or a member's tool restriction (a `tools.deny` list, for one).
-An earlier release does not know them: it refuses to build an agent whose
+`_succession`, `_read`) joined the WorkGraph tool family in 0.9.21.
+The stock Core binaries in that release did not offer them. In later
+Meta gateways the host can enable them for members with
+`work_register_tools`. See the [additional register tools](#check-register-access-after-upgrading)
+when moving beyond 0.9.33. Review tool restrictions such as `tools.deny`
+when changing versions. A release before 0.9.21 refuses to build an agent whose
 deny list names one, as it refuses any tool name it does not know, unless
 the agent's build leaves unknown names to call time (the three cases are in
 [Denying individual tools](/guides/mobs#denying-individual-tools)). Before

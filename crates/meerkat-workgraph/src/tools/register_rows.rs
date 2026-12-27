@@ -16,7 +16,7 @@ use crate::register::{WORK_REGISTER_REFUSAL_CODES, WorkRegisterRefusal};
 use crate::register_rows::{Rig, Seated, StoreKind, actor, member, party, scope};
 use crate::register_service::WorkRegisterService;
 
-/// The ten tools, in catalog order: the one hand-written list of them.
+/// The thirteen tools in catalog order.
 const REGISTER_TOOL_NAMES: &[&str] = &[
     "workgraph_register_open",
     "workgraph_register_delegate",
@@ -28,6 +28,9 @@ const REGISTER_TOOL_NAMES: &[&str] = &[
     "workgraph_register_take_over",
     "workgraph_register_succession",
     "workgraph_register_read",
+    "workgraph_register_revoke",
+    "workgraph_register_spend",
+    "workgraph_register_delete",
 ];
 
 fn key_of(name: &str) -> Value {
@@ -66,10 +69,10 @@ fn invalid(result: Result<Value, WorkRegisterToolError>) -> String {
     }
 }
 
-/// The catalog is the ten tools, in order; every tool has a description
+/// The catalog is the thirteen tools, in order; every tool has a description
 /// and a closed object schema that names no acting party.
 #[test]
-fn the_catalog_is_the_ten_tools_and_none_names_the_acting_party() {
+fn the_catalog_is_the_thirteen_tools_and_none_names_the_acting_party() {
     assert_eq!(work_register_tool_names(), REGISTER_TOOL_NAMES);
     let tools = work_register_tools_list();
     assert_eq!(
@@ -756,7 +759,11 @@ async fn a_tool_adds_nothing_to_the_services_answer(kind: StoreKind) {
     );
 }
 
-/// The eight tools that write, in catalog order.
+#[path = "register_withdrawal_rows.rs"]
+mod withdrawals;
+
+/// The first eight write tools are exercised together. The three
+/// withdrawal tools use separate rulings in the rows above.
 const WRITE_TOOL_NAMES: &[&str] = &[
     "workgraph_register_open",
     "workgraph_register_delegate",
@@ -793,7 +800,7 @@ fn names<const N: usize>(members: [&'static str; N]) -> std::collections::BTreeS
     members.into_iter().collect()
 }
 
-/// One committed call of each of the eight tools that write, on one
+/// One committed call of each of the first eight write tools, on one
 /// responsibility: the liaison opens it, delegates, names a reviewer, binds
 /// the chair and proposes; the reviewer answers; the chair rules; the
 /// liaison's later seat takes over. `form` is the `answer` argument every call
@@ -1037,7 +1044,7 @@ async fn a_write_asked_for_the_whole_answer_adds_its_caller_s_own_readback(kind:
 }
 
 /// Any other word for `answer` is refused as an invalid argument before
-/// the service is asked, for each of the eight tools, and nothing is
+/// the service is asked, for each of these eight tools, and nothing is
 /// written. A refusal of the service is the same refusal whatever answer
 /// was asked for: its text and its typed form are equal with `answer`
 /// absent, with `receipt` and with `full`.

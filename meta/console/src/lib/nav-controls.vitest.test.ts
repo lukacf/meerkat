@@ -46,6 +46,17 @@ describe("the views the console offers", () => {
     expect(consoleNavControls({ ...plainFixture, workgraph: null, workOrdersOffered: true })).toEqual([...STOCK, "memory", "workorders"]);
   });
 
+  it("offers Decision Ledger only to a viewer on a team with the list method", () => {
+    const enabled = { ...plainFixture, decisionLedgerOffered: true };
+    expect(consoleNavControls(enabled)).toContain("decisions");
+    for (const denied of [
+      { decisionLedgerOffered: false }, { decisionLedgerOffered: undefined },
+      { hasMobControlSurface: false }, { sidebar: { hidden_controls: ["decisions"] } },
+      { workgraph: { available: true, can_view: false } }, { workgraph: { available: false, can_view: true } },
+      { workgraph: null, emptyPanelRegistry: true, sidebar: { visible_controls: ["decisions"] } },
+    ]) expect(consoleNavControls({ ...enabled, ...denied })).not.toContain("decisions");
+  });
+
   it("offers Files only on eligible gateways and honors hidden controls", () => {
     expect(consoleNavControls(plainFixture)).not.toContain("files");
     expect(consoleNavControls({ ...plainFixture, filesOffered: true })).toContain("files");

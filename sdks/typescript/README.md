@@ -163,6 +163,43 @@ async close(): Promise<void>
 
 Kills the `rkat-rpc` subprocess and cleans up resources.
 
+### MeerkatClient.forWorkRegister(request)
+
+To use the responsibility register, supply a JSON-RPC request function for
+a connection that your host has authenticated. The host binds the participant
+and checks each call. Stock `rkat-rpc` over stdio refuses register writes with
+`actor_required`. Calling `connect()` cannot grant that authority.
+
+The factory returns a `WorkRegisterClient` with only the three register
+methods. It starts no child process. Your transport owns the connection and
+its lifetime. Return the unwrapped JSON-RPC result. For an RPC error, throw
+`new MeerkatError(String(error.code), error.message, error.data)` so
+`workRegisterRefusal(error)` can read the typed refusal.
+
+```typescript
+import { MeerkatClient, type WorkRegisterTransport } from "@rkat/sdk";
+
+async function propose(request: WorkRegisterTransport, workId: string, inputKey: string) {
+  const register = MeerkatClient.forWorkRegister(request);
+  const { responsibility } = await register.readWorkGraphRegister({ workId });
+  return register.submitWorkGraphRegisterInput({
+    input_key: inputKey,
+    input: {
+      step: "propose",
+      responsibility_id: responsibility.id,
+      expected_version: responsibility.version,
+      scope: ["release.cut"],
+      question: "Release on Friday?",
+    },
+  });
+}
+```
+
+Keep the original input and its key together. If the outcome is uncertain,
+retry that exact pair. `committed` and `replayed` carry the same receipt.
+A changed input under the same key returns `conflict`. A stale version calls
+for a fresh read before deciding whether to submit a new input.
+
 ### createSession(prompt, options?)
 
 ```ts
@@ -302,7 +339,7 @@ async callScheduleTool(request: ScheduleToolCallRequest): Promise<Record<string,
 // reads an agent's tool result events finds the receipt there, not the whole
 // schedule or `item`.
 
-// WorkGraph is read-only from the SDK; agents mutate it through WorkGraph tools.
+// WorkGraph item and event reads.
 async getWorkGraphItem(itemId: string, options?: WorkGraphItemLookupOptions): Promise<WorkItem>
 async listWorkGraphItems(filter?: WorkItemFilter): Promise<WorkItemsResult>
 async listReadyWorkGraphItems(filter?: ReadyWorkFilter): Promise<WorkItemsResult>
@@ -318,6 +355,7 @@ async listWorkGraphOrders(filter?: WorkOrderFilter): Promise<WorkOrdersResult>
 // id or its work item, made for the party the host bound; a plain rkat-rpc
 // binds none and refuses actor_required. The register is unstable.
 async readWorkGraphRegister(target: { responsibilityId: string } | { workId: string }): Promise<WorkRegisterReadback>
+async submitWorkGraphRegisterInput(params: WorkRegisterInputParams): Promise<WorkRegisterOutcome>
 
 // Recheck the exact operator words behind a ruling. This needs a host-bound
 // principal and a source reader. The result grants no permission.

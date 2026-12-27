@@ -3159,6 +3159,9 @@ unstable while it is built: its names and shapes may change in any release.
 | Record the decider | The responsible party | Only on the host's answer that the party holds a decision grant for that scope and work |
 | Propose, answer | Every party that takes part | A proposal affects the responsibility's work or work delegated under it |
 | Rule | The decider the host bound, nobody else | Within the scope it is bound for, on the host's answer, held across the commit, that it still holds a grant |
+| Revoke | Original decider with a current binding and grant | Withdraw a local ruling without a replacement |
+| Spend | Original decider with a current binding and grant | Record one action against a current, unconditional one-time approval |
+| Delete | Original decider with a current binding and grant | Soft-delete a local ruling and keep the audit history |
 | Take over | The member the host seated on the responsibility | On the host's answer that it succeeds; at the version it read; and only after the host wrote, in its own record, that the succession is used |
 | Read | A party that takes part | Anybody else is answered as if there were no responsibility |
 
@@ -3167,6 +3170,23 @@ can be told and can answer; they cannot rule (`not_the_decider`). No right
 comes from a name: a later seat of the same member name is another party
 and has no role by its name, and a decider is whoever the host grants, not
 whoever a request names.
+
+**Export a responsibility’s history**
+
+Call `WorkRegisterService::audit_page(&id, 0, 50)` as a participant.
+The last argument accepts 1 to 256 events. Each event names the bound actor,
+action, timestamp and local version. A ruling event also includes the current
+record with its original grant and reason, subsequent changes and a separate
+`lapsed` flag. The event describes what happened then. The attached ruling
+shows what stands at read time. Reading an original message still requires
+separate permission from its archive.
+
+Pass `next_after_version` as the next cursor while present. After the last
+page, poll from `current_version` for later events. For a consistent export,
+restart if that version changes between pages. Each page checks current
+access again. A delegated responsibility starts at version one on its
+parent’s delegation. Its own feed begins with the first local change and
+omits the parent’s event. An export has no authority to launch work.
 
 **Readback for a successor.** A member the host seated later on a
 responsibility was in none of its inputs. It reads what its take-over must
@@ -3263,23 +3283,28 @@ nothing.
 | `workgraph_register_take_over` | Take over a responsibility the host seated you on |
 | `workgraph_register_succession` | Read what a take-over must name |
 | `workgraph_register_read` | Read a responsibility you take part in |
+| `workgraph_register_revoke` | Withdraw an operative ruling without replacing it |
+| `workgraph_register_spend` | Record the single use of a current one-time approval |
+| `workgraph_register_delete` | Soft-delete a ruling while retaining its history |
 
 A tool surface offers these tools only where its host asked for them. A Rust
 host that serves the register calls
 `WorkGraphToolSurface::with_register_tools(service)` with that agent's own
 register service, on which it bound the agent as the acting party and
 installed its answers about seats, decision grants and successions; the
-surface then lists the ten after the tools it had and dispatches each to
+surface then lists the thirteen after the tools it had and dispatches each to
 that service. A surface that was not asked lists none and answers a call of
 one as an unknown tool, and a surface scoped to an attention projection
-offers none, asked or not. The ten names are part of the WorkGraph family's
+offers none, asked or not. The thirteen names are part of the WorkGraph family's
 vocabulary, after the item tools and the work order tools, so a tool
 restriction can name each. No stock binary asks for them yet: `rkat` and the
 RPC, REST and MCP servers offer no register tool, and the tools are not on
 the public MCP surface. A mob's member surfaces offer them only where the
 Rust host that builds the mob asked ([mob host answers](#mob-host-answers)).
 A host can also
-dispatch the ten names itself with `handle_work_register_tools_call`.
+dispatch the thirteen names itself with `handle_work_register_tools_call`.
+In an adaptive catalog the register tools are deferred. Find a tool with
+`tool_catalog_search`, then stage it with `tool_catalog_load`.
 
 **The acting party is never an argument.** Every register tool acts as the
 party the host bound on the register service. No tool has a field for it,
@@ -3295,12 +3320,15 @@ the host bound nobody, every register tool answers `actor_required`.
 | `workgraph_register_delegate` | `responsibility_id`, `expected_version`, `child_work_id`, `to`, `input_key` |
 | `workgraph_register_name` | `responsibility_id`, `expected_version`, `participant`, `role` (`consulted` or `informed`), `input_key` |
 | `workgraph_register_bind_decider` | `responsibility_id`, `expected_version`, `decider`, `scope`, `input_key` |
-| `workgraph_register_propose` | `responsibility_id`, `expected_version`, `scope`, `question`, `input_key`; optional `affects` |
+| `workgraph_register_propose` | `responsibility_id`, `expected_version`, `scope`, `input_key` and either `question` with optional `affects` or a [host-issued `source_handle`](#nominate-an-exact-instruction-as-a-member) |
 | `workgraph_register_answer` | `responsibility_id`, `expected_version`, `proposal_id`, `text`, `input_key` plus optional `interpretation` |
 | `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key` plus optional `reason`, `exceptions`, `supersedes` |
 | `workgraph_register_take_over` | `work_id`, `expected_version`, `input_key` |
 | `workgraph_register_succession` | `work_id` |
 | `workgraph_register_read` | exactly one of `responsibility_id` and `work_id`, optionally filtered by either `ruling_id` or `topic` |
+| `workgraph_register_revoke` | `responsibility_id`, `expected_version`, `ruling_id`, `reason`, `input_key` |
+| `workgraph_register_spend` | `responsibility_id`, `expected_version`, `ruling_id`, `action_id`, `input_key` |
+| `workgraph_register_delete` | `responsibility_id`, `expected_version`, `ruling_id`, `reason`, `input_key` |
 
 - `to`, `participant` and `decider` designate a party and grant nothing:
   `{"kind": "local", "key": {"kind": ..., "id": ...}}` for an owner of this
@@ -3319,6 +3347,17 @@ the host bound nobody, every register tool answers `actor_required`.
   responsibility. The proposal must cover that ruling's scope and affected
   work (`replacement_too_narrow` otherwise): a replacement takes nothing
   out of force that it does not decide.
+- To revoke, spend or delete, name the exact `ruling_id` and the
+  responsibility where the ruling was made. The original decider must
+  still hold that seat, the binding and a live grant covering the ruling.
+  A new occupant of the seat cannot act as the earlier decider.
+- Give a nonblank `reason` when revoking or deleting. Deletion also accepts
+  superseded, revoked or spent rulings. The history stays readable. Neither
+  step brings a previous ruling back into force.
+- For a spend, supply the stable `action_id` of the action consuming the
+  approval, without surrounding whitespace. The register records the use.
+  It does not run that action. A retry of the same spend must keep the same
+  `action_id` and `input_key`.
 - `expected_version` is the responsibility's `version` as you last read it.
 - `input_key` is a key you choose for one input. Retrying a recorded key
   never repeats the write. You get the first receipt for the same arguments,
@@ -3327,10 +3366,10 @@ the host bound nobody, every register tool answers `actor_required`.
   hold the seat that made the input. Losing access does not free the key.
   The same text chosen by another caller or by a later seat is a new key
   for that caller.
-- `answer`, optional on each of the eight tools that make an input, names
+- `answer`, optional on each of the eleven tools that make an input, names
   what the call answers with: `receipt` (the default) or `full` (below).
 
-**Answers.** The eight tools that make an input answer its outcome:
+**Answers.** The eleven tools that make an input answer its outcome:
 `{"outcome": "committed", "receipt": {...}}` when the input was written,
 `{"outcome": "replayed", "receipt": {...}}` when the same key and arguments
 had already been written (the first receipt, unchanged), and
@@ -3354,7 +3393,8 @@ invalid and writes nothing. If the input itself is refused, `answer` does
 not change that refusal. `workgraph_register_succession` answers
 `{"responsibility": ..., "work": ..., "version": ...}`.
 `workgraph_register_read` answers the readback: `responsibility`,
-`reader_role`, `delegated`, `operative`, `superseded` and `proposals`.
+`reader_role`, `delegated`, `operative`, `superseded`, `lapsed`, `revoked`,
+`spent`, `deleted` and `proposals`. Empty lists may be omitted.
 
 To check a citation without bringing the whole history into context, add
 `ruling_id`. The tool returns `{ruling_id, trace}`. A missing or ambiguous ID
@@ -3390,7 +3430,7 @@ version also carries `expected` and `current`).
 | `not_the_decider` | You are not the decider the host bound for this responsibility: a consulted or an informed participant and the responsible party can answer, not rule |
 | `outside_decider_scope` | The proposal is about more than the decider's bound scope covers |
 | `work_not_under_responsibility` | A named work item is neither the responsibility's own nor delegated under it; for a ruling's exception, not work the proposal affects |
-| `ruling_not_operative` | The ruling to replace is not an operative ruling of this responsibility |
+| `ruling_not_operative` | The ruling is missing on this responsibility or unavailable for this step. A spend requires a current one-time approval without exceptions. |
 | `replacement_too_narrow` | The replacement does not cover the replaced ruling's scope and affected work |
 | `stale_register_version` | The responsibility changed since you read it; read it again and pass its current `version` |
 | `not_the_successor` | The host did not seat you on this responsibility, or the succession it seated you by was used by a take-over that was made. The answer is the same whether or not one stands for the work, with one limit: while the host can read its roster and cannot read its record of successions, a take-over and the succession read answer `authority_not_known` where a responsibility stands and `not_the_successor` (the read: `responsibility_not_found`) where none does, so for that time the answer tells a caller with no part that one stands, and nothing else of it |
@@ -3415,21 +3455,29 @@ that stands on a host answer. A tool call is run with
 `WorkRegisterToolError` (`Refused(WorkRegisterRefusal)` or the WorkGraph
 tool error).
 
-The public RPC serves two reads. For history,
-[`workgraph/register/read`](/api/rpc#register-readback) answers the
-party the host bound on the server the document `workgraph_register_read`
-answers it, with the same two ways to name the responsibility, and the
-Python and TypeScript SDKs wrap it. A server reads for the party its host
-bound (`SessionRuntime::set_work_register_service` in `meerkat-rpc`, host
-code only); a server whose host bound none, which is every stock
-`rkat-rpc`, answers `actor_required` and reads nothing. A binding for a mob
-member is for one seat, as for every read (above): a server bound for a
-seat its member has left answers every read as it answers a party with no
-part, until the host binds the member's present seat
-(`WorkRegisterService::readback_in_seat` and `readback_for_work_in_seat`
-are the server's names for the same reads). No RPC method, REST
-route or SDK wrapper makes a register input, lists responsibilities or
-reads a succession.
+The Python and TypeScript SDKs expose the same two reads as RPC.
+[`workgraph/register/read`](/api/rpc#register-readback) returns the
+same history as `workgraph_register_read` for the participant the host
+bound. [`workgraph/register/cite`](/api/rpc#workgraph/register/cite)
+also requires the source owner's authorization. Each read rechecks a
+member's current seat. A former seat reads as a party with no part.
+
+A Rust host may bind one reader for a single-party runtime through
+`SessionRuntime::set_work_register_service`. For several parties sharing
+a runtime, use `meerkat_rpc::serve_tcp_connection_with_register` with a
+resolver for each authenticated connection. The resolver can refuse a
+call, allow reads only or authorize participant inputs. The shared
+reader never authorizes a write. Stock `rkat-rpc` binds no party and
+returns `actor_required`.
+
+For a keyed input, use
+[`workgraph/register/input`](/api/rpc#workgraph/register/input),
+`submit_workgraph_register_input` in Python or
+`submitWorkGraphRegisterInput` in TypeScript. A host can also authorize
+[`POST /workgraph/register/input`](/api/rest) per request. The same
+service checks the participant's role, expected version and host grants
+on each transport. Neither transport lets a caller create a host grant,
+list responsibilities or read a succession.
 
 ### Record an interpretation
 
@@ -3479,6 +3527,104 @@ Silence leaves the answer an answer. Only the bound decider can use
 `reason` alongside the verdict and statement. The register records that
 reason with the deciding actor and the grant at the time. A grantor does
 not become the author of an agent's decision.
+
+### Give a ruling a lasting subject and a deadline
+
+A Rust host can attach `WorkDecisionTerms` to its answer to
+`WorkRegisterHostFacts::decision_grant`. The host checks the complete grant
+again when committing. The following example limits a seated delegate to
+one approval for a named roster identity.
+
+```rust
+let terms = WorkDecisionTerms {
+    authority: WorkDecisionAuthority::DelegatedAgent { grant_ends_at },
+    subject: WorkDecisionSubject::Agent(WorkDecisionSubjectId::new("office/editor")?),
+    duration: WorkDecisionDuration::Once,
+    expires_at: None,
+    review_at: Some(review_at),
+};
+let answer = WorkDecisionGrantAnswer::Granted(grant.with_terms(terms));
+```
+
+Use a stable host ID for an agent, profile, mob or household, or a
+`WorkDecisionTopic` for a topic. A new session can still refer to the same
+subject. The responsibility, work, audience and seat checks still apply.
+On an authorized readback, `operative_for_subject(&subject, &topic)`
+matches both values exactly. Recheck the verdict and any exceptions.
+
+A personal ruling requires a qualified human who matches the acting
+principal. The host can use `WorkDecisionIdentity::from_authenticated`
+for a person it has authenticated directly. For separate identities, it can
+supply a `WorkDecisionIdentityMap` to `WorkDecisionIdentity::resolve`.
+The host checks the gateway, mob, channel and authenticated speaker and
+returns one qualified person. A missing or ambiguous link fails. That
+association grants no private source access. A host declaration carries
+no personal attribution. A provisional agent convention requires a
+deadline. A nondeciding source cannot issue a ruling.
+
+The earliest of review, expiry and delegation end removes the ruling
+from current results at that instant. Renew or ratify with a fresh ruling.
+A replacement must cover the same subject. An agent cannot replace a
+person's ruling. A new grant with no terms cannot strip the old terms.
+Inspect `ruling.grant.terms()` for the recorded conditions.
+
+An explicit `WorkRegisterInput::spend` records one action ID against an
+unconditional one-time approval. Reading a citation consumes nothing.
+The original decider needs a current grant and responsibility version.
+Retry the same input key after a lost response. The receipt records use
+of the decision. It does not execute the action or grant permission.
+Use `Standing` for repeated applicability. A participant's interpretation
+of duration has no effect on either case.
+
+A readback keeps expired decisions in `lapsed` with their original stored
+state. An exact ID lookup marks a lapsed decision with `trace.lapsed`.
+The readback lists withdrawn, used and soft-deleted decisions in `revoked`,
+`spent` and `deleted`. Use `ruling_by_id` for the historical record.
+Older grants without terms keep their stored shape. Grants carrying terms
+use the distinct source tags `principal_with_terms` and
+`host_declaration_with_terms` so an older reader cannot discard a
+deadline and treat the decision as unrestricted.
+
+### Replace, revoke or delete a ruling
+
+To change a decision, submit a new proposal and use
+`WorkRegisterInput::rule(...).superseding(previous_id)`. The replacement
+must cover the previous scope and all affected work. Its commit marks the
+earlier ruling `superseded` and links both records.
+
+To withdraw a decision without replacing it, use the original decider's
+bound register and the version from a fresh readback.
+
+```rust
+let owner = &snapshot.responsibility;
+let revoke = WorkRegisterInput::revoke(
+    owner.id.clone(),
+    owner.version,
+    ruling_id,
+    "The release window has closed.",
+);
+let outcome = register.input(WorkRegisterRequest::new(input_key, revoke)).await?;
+```
+
+Use `WorkRegisterInput::delete` with the same arguments and a new key to
+soft-delete a record. Both operations require a nonblank reason of at most
+4,096 bytes. The host checks the current grant for the original scope and
+holds it through the write. A new decider or a new seat with the same name
+cannot withdraw a predecessor's decision. Use the original responsibility
+for an inherited ruling.
+
+Revocation and deletion each advance the responsibility version once.
+A retry with the same key and identical input returns the original receipt.
+A competing edit at the previous version fails with
+`stale_register_version`. The original proposal stays closed. Neither
+operation restores a ruling that the decision replaced.
+
+Soft deletion moves a decision into the `deleted` history. It can follow
+a revocation, spend or replacement and retains that earlier record.
+Authorized readers can inspect `ruling.revocation`, `ruling.spend` and
+`ruling.deletion` for the actor, grant, time and responsibility version.
+A revocation or deletion also records the reason. A spend records the
+action ID. No further change is possible after deletion.
 
 ### Find rulings for an action in Rust
 
@@ -3574,6 +3720,8 @@ access. The built-in Memory and SQLite stores support the lookup.
 
 On an authorized read, inspect `decision.ruling.ruling` inside `Some`
 for the original decider, statement, reason, grant and any replacement.
+The original citation remains readable after revocation, spend or soft
+deletion. A new attempt cannot cite a ruling in any of those states.
 Use `decision.binding` to identify the admitted attempt, then check
 the runtime for its outcome. A binding alone cannot establish success.
 
@@ -3603,6 +3751,75 @@ keeps `cited` set to `None` even when a current approval matches.
 Check all verdicts, inherited rulings and exceptions. An empty list grants
 no permission. The result describes the register when read. Recheck access
 and current rulings before acting.
+
+### Nominate an exact instruction as a member
+
+A Rust host can let a member file an authenticated message as a proposal.
+For example, Mira asks the release team to check labels. The host gives
+the liaison a handle for the exact revision she authorized for publication.
+The liaison calls `workgraph_register_propose` with these arguments.
+
+```json
+{
+  "responsibility_id": "resp_example",
+  "expected_version": 4,
+  "scope": ["release.cut"],
+  "source_handle": "selection-17",
+  "input_key": "nominate-417"
+}
+```
+
+Omit `question` and `affects` in this form. The proposal concerns only
+the responsibility's own work. Keep the handle opaque and free of personal
+details. It can appear in tool arguments. It grants no access by itself.
+
+**Host setup.** Bind the actual member and install the host's seat answers
+on the register. Supply an `Arc<dyn WorkMemberInstructionPublisher>` when
+constructing the service for that member's tool surface.
+
+```rust
+let register = register.bound_to(member)
+    .with_host_facts(facts)
+    .with_member_instruction_publisher(publisher);
+let tools = meerkat::WorkGraphToolSurface::new(graph).with_register_tools(register);
+```
+
+The same service exposes `propose_member_instruction` directly. No publisher
+is installed by default. Enabling the register tools or a private archive
+alone leaves this path closed. The publisher has two separate duties.
+
+1. In `resolve`, check the handle against the member and seat, realm,
+   namespace, responsibility, work, topic scope and intended operation in
+   `WorkMemberInstructionRequest`. Reopen the authenticated source and
+   confirm the current session and applied slot. Return its complete
+   `WorkInstructionOrigin`, with the host's principal for the speaker,
+   channel, message ID, revision, author time and original words. The
+   register checks the byte count and digest against the instruction.
+   The whole message must match, including whitespace. Rendered text
+   with an added preamble does not qualify.
+2. In `publication_hold`, independently authorize the exact words for
+   durable publication to **all current and future readers** of that
+   responsibility. Private permission to view the original or deliver it
+   to a member and its forks does not authorize publication. Return
+   `None` on doubt. The returned `WorkRegisterCommitHold` must keep the
+   source and publication permission current through the write. It runs
+   inside the store transaction and member seat check. Do not reenter
+   the store or roster from this callback.
+
+A missing publisher, unverified source or denied publication returns
+`authority_not_live`. A stale seat or lost participation can return
+`responsibility_not_found`. A refusal consumes no key. Retrying checks
+the source and permission again. Changing the message revision under the
+same key conflicts even if the words match. Repeating the words as an
+ordinary question cannot establish the link.
+
+The proposal records the member as filer and preserves the words verbatim.
+The receipt commits to the source metadata by digest. Keep the independent
+source record with the returned proposal ID for an authorized
+`historical_instruction_origin` lookup. Withdrawing access to that record
+cannot erase the published words. Submit interpretations separately with
+`workgraph_register_answer`. A decision still requires the bound decider
+and a current grant. An unanswered proposal grants nothing.
 
 ### Cite the instruction behind a decision
 
@@ -3639,7 +3856,7 @@ Check the returned approval's ID, affected work and scope against the
 decision you intended to cite. The RPC performs those checks for its caller.
 For the proposal time and participants’ interpretations, look up that
 proposal ID in the register history. The proposal time records when the
-principal filed those words. An ordinary citation leaves the original
+proposer filed those words. An ordinary citation leaves the original
 speaker and time of authorship unknown.
 
 The register checks the exact source commitment and an operative approval
@@ -3859,6 +4076,8 @@ The register looks for exactly one operative ruling for the work and
 topic. It checks again when reading the proposal with the source open.
 The ruling must be a local approval without exceptions, for this work
 alone, and the original instruction must still verify in this session.
+Automatic lookup by action requires a host-principal proposal. A member's
+nomination does not opt a session into automatic citation.
 
 For example, if the release chair approves the restore check and a
 second decision rejects the same action, the agent gets no automatic
@@ -3901,6 +4120,16 @@ identifies the decider and counts rejections, exceptions and omitted
 rulings within the 2,048-byte limit. The original speaker remains unknown
 and the source words stay private. Recheck the full rulings and current
 authority before acting. The digest gives no permission to proceed.
+
+A Rust mob host can enable the same bounded digest independently of
+register tool access. With `runtime-adapter`, call
+`MobBuilder::with_member_decision_digest_selector(store, select)` using
+the mob's paired register store. The selector receives the member's
+owner key, local session ID and fresh input ID. Return a work ID and
+topic only when that model may see this metadata for that exact input.
+Return `None` for any other destination. Keep the selector nonblocking
+and repeatable. A changed selection after the register read suppresses
+the digest. Install it again when resuming the mob.
 
 ### Check the original message as an operator
 
@@ -4001,13 +4230,49 @@ away with its generation standing (a rebind or a rotation under way) the
 mob answers no seat for it, and the same declaration can be made again once
 the binding is back.
 
-A grant names exactly one work item. A delegated part has a responsibility
-and a work item of its own, so its decider is declared for that item. Where
-several grants cover one question, the first in the order of their names is
-answered. A grant declared again under its name with other topics while
-its seat stands is refused (`NameInUse`): a host narrows a grant in two
-steps, a withdrawal and a declaration, and the narrowed grant is another
-reference.
+A grant names one work item. A delegated part has its own responsibility
+and work item, so declare its decider for that item. Where several grants
+without terms cover one question, the mob answers the first by name.
+Changing a live grant's topics or terms under the same name returns
+`NameInUse`. Withdraw it and declare again to get a new reference.
+
+**Limit a member grant.** Use the host's existing declaration and seat.
+Only a finite delegation or a provisional agent convention is valid here.
+Choose `Once` or `Standing` and supply a deadline. A member cannot act as
+a person or as the host. See [ruling subjects and deadlines](#give-a-ruling-a-lasting-subject-and-a-deadline).
+
+```rust
+let declaration = WorkDeclaration::grant(name, member, work, scope)?
+    .with_terms(terms)?;
+```
+
+Persist `WorkDeclaredGrant::terms()` with the grant. Restore it with
+`WorkDeclaredGrant::with_terms` even after a deadline passes. Check
+`WorkDeclaredGrant::conflicts_with` before accepting another named grant.
+If either grant has terms, their topics must be disjoint for the same
+member seat and work. The mob answers an overlap as unknown, including
+when a broader grant would otherwise come first.
+
+Meta's host method `meta/workgraph/register/grants/declare` takes an
+object in `scope` for these grants. For example, use the following value
+for `scope`.
+
+```json
+{
+  "topics": ["release.cut"],
+  "terms": {
+    "authority": {"kind": "delegated_agent", "grant_ends_at": "2031-01-01T00:00:00Z"},
+    "subject": {"kind": "agent", "id": "office/editor"},
+    "duration": "once"
+  }
+}
+```
+
+Use an array of topics for a grant without terms. The method rejects
+top-level `terms` because older gateways silently ignore that field.
+They reject the object form of `scope`, protecting the restriction.
+Upgrade all readers first. Older Meta readers refuse a declaration
+record containing any grant with terms.
 
 **A succession rests on one of two bases**, which the host states in its
 declaration (`WorkDeclaredSuccessionBasis`). For one that rests on the
@@ -4098,6 +4363,8 @@ first line that applies is the answer.
 | not in force, `SeatEnded` | The mob's record says the row's seat ended, or the mob seats the member in a seat of another incarnation of the mob; whatever the table holds |
 | not known | No image was brought to this load |
 | not in force, `Used` | The image names the row as used by a take-over |
+| not known | Two grants for the current seat and work overlap and at least one has terms |
+| not in force, `Expired` | A grant in the image for the current seat has reached its review, expiry or delegation deadline |
 | in force | The row's seat is the seat the mob seats the member in now, and the image holds the row |
 | not known | The row's seat is the member's seat and the image leaves the row out (a write of the record is open over it, or its release is owed) or does not name it |
 | not known | The roster is being changed; or the image leaves the row out and its seat is not known to have ended |
@@ -4126,8 +4393,8 @@ image at every load, and a host that declares nothing says so the same
 way: a record of no row gives an image of no row, from which the mob
 answers "not granted" and "does not succeed". A mob that was never brought
 one answers "not known". A restart is not a grant, and it takes none away:
-once the image is brought, a row whose seat still stands is in force as
-before, under the same reference, and nothing is declared again. A seat
+once the image is brought, a row with a current seat and valid terms
+remains in force under the same reference, and nothing is declared again. A seat
 that is known to have ended holds nothing whatever the record holds, with
 or without an image. A mob that is stopped and lifted again inside one
 load keeps its table: that is the same load. The mob writes no event for a
@@ -4149,7 +4416,7 @@ the input is answered `authority_not_known`, writes nothing, and the same
 input under the same key is admitted on the next try.
 
 **Register tools on member surfaces.**
-`MobBuilder::with_member_work_register_tools(store)` offers the ten register
+`MobBuilder::with_member_work_register_tools(store)` offers the thirteen register
 tools on every member tool surface the mob builds, over `store`. Each
 member's tools act through that member's own register service: bound to the
 member in its seat, and admitted and held on the mob's answers, or on the
@@ -4180,7 +4447,7 @@ or REST route reaches it.
 
 A row is one declaration pinned to a seat: a grant (`WorkDeclaredGrant`:
 its name, the member that holds it in the seat the host declared it for,
-one work item and the topics) or a succession (`WorkDeclaredSuccession`:
+one work item, the topics and any decision terms) or a succession (`WorkDeclaredSuccession`:
 one work item, the earlier party, the later member in its seat, and what
 the succession rests on). A row stands in a slot (`WorkDeclaredSlot`): for a
 grant its mob and its name, for a succession its mob, its work, its earlier
@@ -4502,6 +4769,9 @@ tools is still given the text there.
 | `workgraph/waits` | Read how waits and their wakes stand |
 | `workgraph/orders/get` | Read one work order of the party the host bound |
 | `workgraph/orders/list` | List the work orders of the party the host bound |
+| `workgraph/register/read` | Read a responsibility by ID or work item |
+| `workgraph/register/cite` | Recheck an approved instruction against its source |
+| `workgraph/register/input` | Submit a keyed register input on an authorized connection |
 
 General WorkGraph item mutation remains tool-owned. Attention reassignment and
 policy escalation are authority-bearing WorkGraph tool operations injected into
@@ -4528,6 +4798,7 @@ methods. See [Work order reads](/api/rpc#work-order-reads).
 | `GET` | `/workgraph/events` | Read event history |
 | `POST` | `/workgraph/goal/status` | Read goal and attention status |
 | `POST` | `/workgraph/attention/list` | List attention bindings |
+| `POST` | `/workgraph/register/input` | Submit a keyed register input with per-request authorization |
 
 The `GET` routes use query parameters such as `realm_id`, `namespace`,
 `all_namespaces`, `statuses`, `labels`, `include_terminal`, `limit`, `cursor`

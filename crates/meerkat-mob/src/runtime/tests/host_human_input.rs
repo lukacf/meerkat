@@ -330,6 +330,14 @@ impl Fixture {
     }
 
     async fn build(blocked: bool, skills: &[(&SourceUuid, &SkillName, &str)]) -> Self {
+        Self::build_with(blocked, skills, |builder| builder).await
+    }
+
+    async fn build_with(
+        blocked: bool,
+        skills: &[(&SourceUuid, &SkillName, &str)],
+        configure: impl FnOnce(MobBuilder) -> MobBuilder,
+    ) -> Self {
         // The system temp dir, not the source tree: a run killed before the
         // TempDir drops must not leave fixture state in the worktree.
         let root = tempfile::Builder::new()
@@ -404,9 +412,10 @@ impl Fixture {
             comms: true,
             ..ToolConfig::default()
         };
-        let handle = MobBuilder::new(definition, MobStorage::in_memory())
+        let builder = MobBuilder::new(definition, MobStorage::in_memory())
             .with_session_service(service.clone())
-            .with_default_llm_client(Arc::new(client.clone()))
+            .with_default_llm_client(Arc::new(client.clone()));
+        let handle = configure(builder)
             .create()
             .await
             .expect("create real autonomous mob");
@@ -1040,6 +1049,212 @@ const SECTION: &str = "Operator records: prefers terse status notes";
 
 fn section(text: &str) -> TurnRequestContext {
     TurnRequestContext::new(text).expect("non-empty section")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_decision_digest_survives_compaction_without_tools_or_history() {
+    use super::work_register_host_rows::{DeclaredHost, committed};
+    use meerkat::{
+        WorkAdmissionKey, WorkDecisionScope, WorkDecisionTopic, WorkDeclaration, WorkGrantRef,
+        WorkOrderDesignation, WorkRegisterInput, WorkRegisterRequest, WorkRegisterService,
+        WorkVerdict,
+    };
+    const MARKER: &str = "workgraph_register_snapshot";
+    const PRIVATE: &str = "This source belongs only to the register.";
+    let store = Arc::new(meerkat::MemoryWorkGraphStore::new());
+    let register_store = Arc::new(meerkat::MemoryWorkRegisterStore::beside(store.clone()));
+    let selected = Arc::new(Mutex::new(None::<(SessionId, meerkat::WorkItemId)>));
+    let current = selected.clone();
+    let topic = WorkDecisionTopic::new("release.cut").unwrap();
+    let scope = WorkDecisionScope::new([topic.clone()]).unwrap();
+    let fixture = Fixture::build_with(false, &[], |builder| {
+        builder
+            .with_workgraph_service(Some(meerkat::WorkGraphService::new(store)))
+            .with_member_decision_digest_selector(register_store.clone(), move |_, session, _| {
+                let guard = current.lock().unwrap();
+                let (target, work) = guard.as_ref()?;
+                (target == session).then(|| (work.clone(), topic.clone()))
+            })
+    })
+    .await;
+    fixture
+        .handle
+        .wait_for_kickoff_complete(Some(WAIT))
+        .await
+        .unwrap();
+    let member = &fixture.entry.agent_identity;
+    let surface = crate::work_order_host::test_observation::surfaces_of(
+        fixture.handle.mob_id().as_str(),
+        member.as_str(),
+    )
+    .pop()
+    .unwrap();
+    assert!(!surface.offers_register_tools());
+    let graph = surface.service();
+    let actor = graph.bound_actor().unwrap();
+    let key = actor.owner_key().unwrap().clone();
+    let item = graph
+        .create(meerkat::CreateWorkItemRequest {
+            title: "Release".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let work = graph
+        .claim(meerkat::ClaimWorkItemRequest {
+            id: item.id,
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            owner: meerkat::WorkOwner::new(key.clone()),
+            lease_seconds: None,
+            lease_expires_at: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let host = DeclaredHost::new(&fixture.handle);
+    host.reads_its_record();
+    host.declare(
+        &WorkDeclaration::grant(
+            WorkGrantRef::new("chair").unwrap(),
+            key.clone(),
+            work.clone(),
+            scope.clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let register = WorkRegisterService::new(graph.clone(), register_store)
+        .bound_to(actor.clone())
+        .with_host_facts(Arc::new(fixture.handle.work_register_host_facts()));
+    let submit = async |name: &str, input: WorkRegisterInput| {
+        committed(
+            name,
+            register
+                .input(WorkRegisterRequest::new(
+                    WorkAdmissionKey::new(name).unwrap(),
+                    input,
+                ))
+                .await,
+        )
+    };
+    let opened = submit("open", WorkRegisterInput::open(work.clone())).await;
+    let id = opened.responsibility_id;
+    let bound = submit(
+        "bind",
+        WorkRegisterInput::bind_decider(
+            id.clone(),
+            opened.responsibility_version,
+            WorkOrderDesignation::local(key),
+            scope.clone(),
+        ),
+    )
+    .await;
+    let proposed = submit(
+        "propose",
+        WorkRegisterInput::propose(id.clone(), bound.responsibility_version, scope, PRIVATE),
+    )
+    .await;
+    let ruled = submit(
+        "rule",
+        WorkRegisterInput::rule(
+            id.clone(),
+            proposed.responsibility_version,
+            proposed.proposal_id.unwrap(),
+            WorkVerdict::Approved,
+            PRIVATE,
+        ),
+    )
+    .await;
+    let ruling = ruled.ruling_id.unwrap();
+    let turn = async || {
+        let human = delivery(&format!("decision-digest-{}", Uuid::new_v4()));
+        let spec = WorkSpec::new(HUMAN, WorkOrigin::External)
+            .with_interaction_id(interaction(&human))
+            .with_requester(person("a"));
+        completed(
+            fixture
+                .start(spec, HandlingMode::Queue, human)
+                .await
+                .unwrap(),
+        )
+        .await;
+    };
+    // Leave enough complete turns for a real rewrite under default retention.
+    for _ in 0..5 {
+        turn().await;
+    }
+    let digests = |messages: &[Message]| {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(user) if user.text_content().contains(MARKER) => {
+                    assert_eq!(user.transcript_role, TranscriptUserRole::InjectedContext);
+                    Some(user.text_content())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        fixture
+            .client
+            .requests()
+            .iter()
+            .all(|r| digests(&r.messages).is_empty())
+    );
+    *selected.lock().unwrap() = Some((fixture.session_id.clone(), work));
+    for compact in [false, true] {
+        if compact {
+            fixture
+                .handle
+                .compact_member(
+                    crate::control_policy::MobControlPrincipal::Owner,
+                    member.clone(),
+                )
+                .await
+                .unwrap();
+        }
+        let before = fixture.client.requests().len();
+        turn().await;
+        let requests = fixture.client.requests();
+        let rows = requests[before..]
+            .iter()
+            .flat_map(|r| digests(&r.messages))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "one digest, never sent to the compactor");
+        assert_eq!(digests(&requests.last().unwrap().messages), rows);
+        assert!(rows[0].len() <= 2048 && !rows[0].contains(PRIVATE));
+        let digest: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+        assert_eq!(
+            digest["operative"][0]["ruling_id"],
+            serde_json::json!(ruling)
+        );
+        assert_eq!(digest["grants_permission"], false);
+        let session = fixture.durable().await;
+        assert!(digests(session.messages()).is_empty());
+        if compact {
+            assert!(
+                session
+                    .transcript_history_state()
+                    .unwrap()
+                    .unwrap()
+                    .commits()
+                    .any(|c| c.selection.semantic()
+                        == meerkat_core::TranscriptRewriteSemantic::Compaction)
+            );
+        }
+    }
+    // The same selector still names this work, but the approval no longer applies.
+    submit(
+        "revoke",
+        WorkRegisterInput::revoke(id, ruled.responsibility_version, ruling, "withdrawn"),
+    )
+    .await;
+    turn().await;
+    assert!(digests(&fixture.client.requests().last().unwrap().messages).is_empty());
+    fixture.finish().await;
 }
 
 /// Host human input carries request-only context to its own turn: the

@@ -21,7 +21,7 @@ Quick start::
 """
 
 # Core client and session
-from .client import MeerkatClient
+from .client import MeerkatClient, WorkRegisterClient, WorkRegisterTransport
 from .consent import CONSENT_NOTICE_NOTIFICATION, parse_consent_notice
 from .guidance import GuidanceUnknown, SessionGuidance, SessionGuidanceStatus
 from .instructions import (
@@ -72,10 +72,12 @@ from .work_orders import (
 )
 from .work_register import (
     WORK_REGISTER_REFUSAL_CODES,
+    WORK_REGISTER_STEPS,
     WorkDecisionTrace,
     decision_trace_by_id,
     operative_work_rulings,
     parse_work_register_citation,
+    parse_work_register_outcome,
     parse_work_register_readback,
     parse_work_register_refusal,
     work_register_refusal,
@@ -505,6 +507,20 @@ from .types import (
     WorkOrderStanding,
     WorkOrderState,
     WireWorkRegisterRefusal,
+    WorkAdmission,
+    WorkAdmissionKey,
+    WorkDecisionAuthority,
+    WorkDecisionIdentity,
+    WorkDecisionSubject,
+    WorkDecisionSubjectId,
+    WorkDecisionTerms,
+    WorkRegisterInput,
+    WorkRegisterInputParams,
+    WorkRegisterOutcome,
+    WorkRegisterReceipt,
+    WorkRegisterStep,
+    WorkRulingRevocation,
+    WorkRulingSpend,
     WorkActorRecord,
     WorkActorSource,
     WorkDeciderBinding,
@@ -685,6 +701,8 @@ from .events import (
 __all__ = [
     # Client & session
     "MeerkatClient",
+    "WorkRegisterClient",
+    "WorkRegisterTransport",
     "LiveChannel",
     "LiveNotification",
     "parse_live_notification",
@@ -732,6 +750,21 @@ __all__ = [
     # Responsibility register
     "WireWorkRegisterRefusal",
     "WORK_REGISTER_REFUSAL_CODES",
+    "WORK_REGISTER_STEPS",
+    "WorkAdmission",
+    "WorkAdmissionKey",
+    "WorkDecisionAuthority",
+    "WorkDecisionIdentity",
+    "WorkDecisionSubject",
+    "WorkDecisionSubjectId",
+    "WorkDecisionTerms",
+    "WorkRegisterInput",
+    "WorkRegisterInputParams",
+    "WorkRegisterOutcome",
+    "WorkRegisterReceipt",
+    "WorkRegisterStep",
+    "WorkRulingRevocation",
+    "WorkRulingSpend",
     "WorkActorRecord",
     "WorkActorSource",
     "WorkDeciderBinding",
@@ -765,6 +798,7 @@ __all__ = [
     "decision_trace_by_id",
     "operative_work_rulings",
     "parse_work_register_citation",
+    "parse_work_register_outcome",
     "parse_work_register_readback",
     "parse_work_register_refusal",
     "work_register_refusal",

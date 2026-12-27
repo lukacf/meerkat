@@ -48,7 +48,11 @@ fn surface_names(tools: &WorkGraphToolSurface) -> Vec<String> {
 
 /// Call `name` on `tools` as a model does: raw JSON arguments in, the tool
 /// result's text out.
-async fn call(tools: &WorkGraphToolSurface, name: &str, args: Value) -> Result<Value, ToolError> {
+pub(super) async fn call(
+    tools: &WorkGraphToolSurface,
+    name: &str,
+    args: Value,
+) -> Result<Value, ToolError> {
     let raw = serde_json::value::RawValue::from_string(args.to_string()).expect("raw arguments");
     let outcome = tools
         .dispatch(ToolCallView {
@@ -76,14 +80,14 @@ fn refusal_of(error: &ToolError) -> Value {
     data["refusal"].clone()
 }
 
-/// The family's vocabulary names the ten register tools, after everything
+/// The family's vocabulary names the thirteen register tools, after everything
 /// it named before, so a tool restriction can name each by its own name
 /// whether or not a build offers it. No list a host gets without asking
 /// for them holds one.
 #[test]
 fn the_register_tools_end_the_family_vocabulary_and_are_in_no_list_unasked() {
     let register = register_names();
-    assert_eq!(register.len(), 10);
+    assert_eq!(register.len(), 13);
     assert_eq!(names_of(&work_register_tools_list()), register);
 
     let vocabulary: Vec<String> = workgraph_tool_names()
@@ -207,7 +211,7 @@ fn register_tool_schemas_use_no_keyword_of_their_own() {
 
 /// A surface whose host did not ask for the register tools lists none and
 /// serves none, whatever register exists for its graph. Asked, it lists the
-/// item tools and then the ten, each a tool of the WorkGraph family, and
+/// item tools and then the thirteen, each a tool of the WorkGraph family, and
 /// serves both.
 async fn a_surface_the_host_did_not_ask_the_register_tools_of_has_none(kind: StoreKind) {
     let rig = Rig::on(kind);

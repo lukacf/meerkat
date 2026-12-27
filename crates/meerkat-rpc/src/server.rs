@@ -2307,6 +2307,36 @@ pub async fn serve_tcp_connection(
     serve_tcp_connection_with_options(stream, runtime, config_store, skill_runtime, None).await
 }
 
+/// Serve only register read, citation and input methods on a single TCP
+/// connection authenticated by the embedding host.
+/// The resolver must be specific to this connection. Return `None` as
+/// soon as authentication or authority lapses. A participant's host facts
+/// must hold that authorization through the commit, including a commit
+/// without additional grant or seat answers. This never changes the
+/// register service of the shared runtime or any other connection.
+#[cfg(feature = "workgraph")]
+pub async fn serve_tcp_connection_with_register(
+    stream: tokio::net::TcpStream,
+    runtime: Arc<SessionRuntime>,
+    config_store: Arc<dyn ConfigStore>,
+    resolve: crate::router::WorkRegisterResolver,
+) -> Result<(), ServerError> {
+    let connection_permit = RpcTcpConnectionAdmission::production().try_acquire()?;
+    serve_tcp_connection_with_options_and_admission(
+        stream,
+        runtime,
+        config_store,
+        None,
+        None,
+        None,
+        connection_permit,
+        None,
+        None,
+        Some(resolve),
+    )
+    .await
+}
+
 pub async fn serve_tcp_connection_with_options(
     stream: tokio::net::TcpStream,
     runtime: Arc<SessionRuntime>,
@@ -2325,6 +2355,7 @@ pub async fn serve_tcp_connection_with_options(
         connection_permit,
         None,
         None,
+        None,
     )
     .await
 }
@@ -2340,6 +2371,7 @@ async fn serve_tcp_connection_with_options_and_admission(
     _connection_permit: OwnedSemaphorePermit,
     shutdown_signal: Option<tokio::sync::watch::Receiver<bool>>,
     shared_runtime_shutdown: Option<SharedRuntimeShutdownHold>,
+    register_resolver: Option<crate::router::WorkRegisterResolver>,
 ) -> Result<(), ServerError> {
     let (read_half, write_half) = stream.into_split();
     let reader = BufReader::new(read_half);
@@ -2355,6 +2387,7 @@ async fn serve_tcp_connection_with_options_and_admission(
         skill_runtime,
         ProcessDefaultRoute::Leave,
     )?;
+    server.router.register_resolver = register_resolver;
     if let Some(admission) = admission {
         server = server.with_rpc_request_admission(admission);
     }
@@ -2426,6 +2459,7 @@ pub async fn serve_tcp_with_options(
                 live,
                 Some(admission),
                 connection_permit,
+                None,
                 None,
                 None,
             )
@@ -2503,6 +2537,7 @@ pub async fn serve_tcp_with_options_until(
                 connection_permit,
                 Some(stopped),
                 Some(hold),
+                None,
             )
             .await
             {

@@ -351,6 +351,8 @@ from .types import (
     WorkOrdersResult,
     WorkRegisterCitation,
     WorkRegisterCiteParams,
+    WorkRegisterInputParams,
+    WorkRegisterOutcome,
     WorkRegisterReadParams,
     WorkRegisterReadback,
     WorkWaitStatusPage,
@@ -2022,3 +2024,11 @@ class RpcRequest(Protocol):
         params: WorkRegisterCiteParams,
         /,
     ) -> Awaitable[WorkRegisterCitation]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/register/input"],
+        params: WorkRegisterInputParams,
+        /,
+    ) -> Awaitable[WorkRegisterOutcome]: ...

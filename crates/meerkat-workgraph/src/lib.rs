@@ -78,6 +78,7 @@ mod read_page;
 // UNSTABLE: exported while it is built; see the note at the head of
 // register.rs.
 // Every public item of the three is exported at the crate root below.
+mod decision_terms;
 mod register;
 mod register_lifecycle;
 #[cfg(test)]
@@ -197,6 +198,7 @@ mod store_neighbourhood_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod store_worker_rows;
 
+pub use decision_terms::*;
 pub use order::*;
 pub use order_hold::{WorkOrderCommitHold, WorkOrderHeldStepOutcome};
 pub use order_read::WorkOrderCarriedHalf;
@@ -213,7 +215,8 @@ pub use order_store::{
     WorkOrderStepOutcome,
 };
 pub use register::*;
-pub use register_service::WorkInstructionHistory;
+#[cfg(not(target_arch = "wasm32"))]
+pub use register_service::revision_bindings::*;
 pub use register_service::{
     WorkExecutionCitation, WorkExecutionDecision, WorkExecutionReview, WorkInstructionCitation,
     WorkInstructionCitationError, WorkInstructionContextRequest, WorkInstructionOrigin,
@@ -221,6 +224,10 @@ pub use register_service::{
     WorkInstructionSpeaker, WorkInstructionValidity, WorkRegisterHostAnswer, WorkRegisterHostFacts,
     WorkRegisterService,
 };
+pub use register_service::{
+    WorkInstructionHistory, WorkMemberInstructionPublisher, WorkMemberInstructionRequest,
+};
+pub use register_service::{WorkRegisterAuditEntry, WorkRegisterAuditPage};
 pub use register_store::{
     MemoryWorkRegisterStore, WorkProposalCommitment, WorkRegisterCommitHold,
     WorkRegisterHeldStepOutcome, WorkRegisterHeldWork, WorkRegisterStepCommit,
@@ -298,8 +305,9 @@ pub use tools::{
 // The register's agent tools (tools/register.rs): UNSTABLE, as the register is.
 pub use tools::{
     WorkRegisterAnswerArgs, WorkRegisterBindDeciderArgs, WorkRegisterDelegateArgs,
-    WorkRegisterExceptionArg, WorkRegisterNameArgs, WorkRegisterOpenArgs, WorkRegisterProposeArgs,
-    WorkRegisterReadArgs, WorkRegisterRuleArgs, WorkRegisterSuccessionArgs,
+    WorkRegisterDeleteArgs, WorkRegisterExceptionArg, WorkRegisterNameArgs, WorkRegisterOpenArgs,
+    WorkRegisterProposeArgs, WorkRegisterReadArgs, WorkRegisterRevokeArgs, WorkRegisterRuleArgs,
+    WorkRegisterSourceProposalArgs, WorkRegisterSpendArgs, WorkRegisterSuccessionArgs,
     WorkRegisterTakeOverArgs, WorkRegisterToolContract, WorkRegisterToolError,
     WorkRegisterWriteAnswer, handle_work_register_tools_call, work_register_tool_names,
     work_register_tools_list,

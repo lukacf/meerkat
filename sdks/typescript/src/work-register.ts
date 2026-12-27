@@ -4,14 +4,10 @@
  * The responsibility register records who answers for a piece of work and
  * what stands decided about it: the responsible party and the parties before
  * it, what was delegated, who is consulted or informed, who may decide, the
- * proposals put to the decider and its rulings. The RPC serves history and fresh
- * citation reads, made for the party the
- * HOST bound on the server: a party reads a responsibility it takes part in
- * and no other. No request names the party. The read is served where a host
- * binds one; a plain `rkat-rpc` binds none and refuses `actor_required`.
- * Opening, delegating, naming a participant, proposing, answering, ruling
- * and taking over are not RPC methods. The register is unstable: its names
- * and shapes may change in any release.
+ * proposals put to the decider and its rulings. Keyed inputs, history and
+ * citation reads use the caller the host bound on the server. A plain
+ * `rkat-rpc` binds none and refuses `actor_required`. The register is
+ * unstable and its names and shapes may change in any release.
  *
  * A readback keeps the wire shape (snake_case fields) and is checked on read:
  *
@@ -57,8 +53,7 @@ import type {
 } from "./generated/types.js";
 import { parseWorkOrderParty } from "./work-orders.js";
 
-// The vocabularies are the generated inventories of the schema, each closed
-// here: the reader lists no value by hand.
+// The generated inventories keep the public vocabularies aligned with the schema.
 export {
   WORK_DECISION_CERTAINTIES,
   WORK_DECISION_DURATIONS,
@@ -67,6 +62,7 @@ export {
   WORK_PROPOSAL_STATES,
   WORK_REGISTER_REFUSAL_CODES,
   WORK_REGISTER_ROLES,
+  WORK_REGISTER_STEPS,
   WORK_RESPONSIBILITY_STATES,
   WORK_RULING_STATES,
   WORK_VERDICTS,
@@ -107,7 +103,7 @@ function optionalStr(data: Wire, key: string, context: string): void {
 
 function count(data: Wire, key: string, context: string): void {
   const value = data[key];
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw invalid(context, `${key} must be a non-negative integer`);
   }
 }
@@ -152,13 +148,48 @@ function actor(value: unknown, context: string): void {
 }
 
 /**
- * The grant a decision right rests on. Its source is the host's own
- * statement and is kept as it was sent, whatever its kind.
+ * The host's grant. Preserve unfamiliar sources and check the mandatory
+ * terms of both known sources that carry them.
  */
 function grant(value: unknown, context: string): void {
   const data = record(value, context);
   str(data, "reference", context);
-  record(data.source, `${context}.source`);
+  const source = record(data.source, `${context}.source`);
+  if (source.kind !== "host_declaration_with_terms" && source.kind !== "principal_with_terms") return;
+  const terms = record(source.terms, `${context}.source.terms`);
+  if (terms.duration !== "once" && terms.duration !== "standing") {
+    throw invalid(context, "a grant must specify once or standing");
+  }
+  optionalStr(terms, "expires_at", context);
+  optionalStr(terms, "review_at", context);
+  const subject = record(terms.subject, `${context}.subject`);
+  closed(subject.kind, ["agent", "profile", "mob", "household", "topic"], "subject kind", context);
+  nonBlank(subject, "id", context);
+  const authority = record(terms.authority, `${context}.authority`);
+  switch (authority.kind) {
+    case "host_declaration":
+      if (source.kind !== "host_declaration_with_terms") throw invalid(context, "expected host declaration");
+      break;
+    case "delegated_agent":
+      nonBlank(authority, "grant_ends_at", context);
+      break;
+    case "agent_convention":
+      if (!terms.review_at && !terms.expires_at) throw invalid(context, "agent convention needs a deadline");
+      break;
+    case "person": {
+      const identity = record(authority.identity, `${context}.identity`);
+      const person = record(identity.principal, `${context}.principal`);
+      const qualification = record(person.qualification, `${context}.qualification`);
+      if (person.kind !== "human" || qualification.kind !== "qualified") {
+        throw invalid(context, "expected a qualified human");
+      }
+      nonBlank(person, "id", context);
+      nonBlank(qualification, "trust_domain_id", context);
+      break;
+    }
+    default:
+      throw invalid(context, "unsupported decision authority");
+  }
 }
 
 function participant(value: unknown, context: string): void {
@@ -246,6 +277,27 @@ function exception(value: unknown, context: string): void {
   optionalStr(data, "work", context);
 }
 
+function rulingHistory(data: Wire, context: string): void {
+  for (const field of ["revocation", "spend", "deletion"]) {
+    if (!present(data[field])) continue;
+    const where = `${context}.${field}`;
+    const audit = record(data[field], where);
+    actor(audit.actor, `${where}.actor`);
+    grant(audit.grant, `${where}.grant`);
+    nonBlank(audit, field === "spend" ? "action_id" : "reason", where);
+    nonBlank(audit, "at", where);
+    count(audit, "responsibility_version", where);
+    if (audit.responsibility_version === 0) throw invalid(where, "missing committed version");
+  }
+  // A soft deletion preserves at most one prior withdrawal or replacement.
+  const prior = [data.revocation, data.spend, data.superseded_by].filter(present).length;
+  if ((data.state === "deleted") !== present(data.deletion) || prior > 1 ||
+      (data.state !== "deleted" && (
+        (data.state === "revoked") !== present(data.revocation) ||
+        (data.state === "spent") !== present(data.spend)
+      ))) throw invalid(context, "ruling state disagrees with withdrawal history");
+}
+
 function ruling(value: unknown, context: string): Wire {
   const data = record(value, context);
   for (const key of ["id", "responsibility", "proposal", "statement", "ruled_at"]) {
@@ -261,26 +313,29 @@ function ruling(value: unknown, context: string): Wire {
   each(data, "exceptions", context, exception);
   optionalStr(data, "supersedes", context);
   optionalStr(data, "superseded_by", context);
+  rulingHistory(data, context);
   return data;
 }
 
 /**
- * The rulings listed under `key`, each held to the state the list is named
- * for: a ruling in another state fails the read, and a superseded ruling
- * names the one that replaced it.
+ * A deadline can move an operative ruling to the lapsed list. All other
+ * lists correspond to a stored state. A superseded ruling names its replacement.
  */
-function rulings(data: Wire, key: WorkRulingState, context: string): void {
+const rulingLists = [...WORK_RULING_STATES, "lapsed"] as const;
+
+function rulings(data: Wire, key: WorkRulingState | "lapsed", context: string): void {
   each(data, key, context, (entry, where) => {
     const read = record(entry, where);
     const ruled = ruling(read.ruling, `${where}.ruling`);
-    if (ruled.state !== key) {
+    // A deadline changes applicability without rewriting the stored ruling.
+    if (ruled.state !== (key === "lapsed" ? "operative" : key)) {
       throw invalid(where, `a ruling in state ${JSON.stringify(ruled.state)} is listed as ${key}`);
     }
     if (key === "superseded" && !present(ruled.superseded_by)) {
       throw invalid(where, "a superseded ruling must name superseded_by");
     }
-    if (key === "operative" && present(ruled.superseded_by)) {
-      throw invalid(where, "an operative ruling must not name superseded_by");
+    if (key !== "superseded" && key !== "deleted" && present(ruled.superseded_by)) {
+      throw invalid(where, "this ruling must not name superseded_by");
     }
     optionalStr(read, "inherited_from", where);
   });
@@ -352,8 +407,8 @@ export function workRulingById(
   rulingId: string,
 ): WorkRulingRead | undefined {
   let match: WorkRulingRead | undefined;
-  for (const rows of [snapshot.operative, snapshot.superseded]) {
-    for (const row of rows ?? []) {
+  for (const key of rulingLists) {
+    for (const row of snapshot[key] ?? []) {
       if (row.ruling.id !== rulingId) continue;
       if (match) return undefined;
       match = row;
@@ -413,9 +468,8 @@ export function decisionTraceById(
  * ruling the reader has from a responsibility above its own carries that
  * responsibility in `inherited_from`. The source of a grant and where an
  * actor's party was bound from are kept as the server sent them. The server
- * leaves out an empty list: `delegated`, `operative`, `superseded` and
- * `proposals` (and a record's participants, predecessors, answers and
- * exceptions) are absent then.
+ * leaves out empty lists. A lapsed ruling retains its original operative
+ * state. A deleted ruling retains its earlier withdrawal or replacement.
  */
 export function parseWorkRegisterReadback(value: unknown): WorkRegisterReadback {
   const context = "WorkRegisterReadback";
@@ -423,8 +477,7 @@ export function parseWorkRegisterReadback(value: unknown): WorkRegisterReadback 
   responsibility(data.responsibility, `${context}.responsibility`);
   closed(data.reader_role, WORK_REGISTER_ROLES, "reader role", context);
   each(data, "delegated", context, delegation);
-  rulings(data, "operative", context);
-  rulings(data, "superseded", context);
+  for (const key of rulingLists) rulings(data, key, context);
   each(data, "proposals", context, proposal);
   return data as unknown as WorkRegisterReadback;
 }
@@ -451,7 +504,7 @@ export function parseWorkRegisterRefusal(value: unknown): WireWorkRegisterRefusa
 /**
  * The typed refusal of a refused register call.
  *
- * A refused `workgraph/register/read` carries it in
+ * A refused register input or read carries it in
  * `error.data.work_register_refusal`, which the SDK keeps as `details`:
  * `{ code: "actor_required" }` (the server's host bound no party),
  * `{ code: "responsibility_not_found" }` (no such responsibility for this

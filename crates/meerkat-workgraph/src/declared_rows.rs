@@ -44,6 +44,7 @@ use std::fmt;
 
 use meerkat_core::service::MobIncarnationId;
 
+use crate::WorkDecisionTerms;
 use crate::error::WorkGraphError;
 use crate::machines::work_declared_rows_lifecycle as kernel;
 use crate::order::{WorkMemberSeat, WorkOrderParty, WorkSeatEndFact};
@@ -306,6 +307,7 @@ pub struct WorkDeclaredGrant {
     seat: WorkMemberSeat,
     work: WorkItemId,
     scope: WorkDecisionScope,
+    terms: Option<Box<WorkDecisionTerms>>,
 }
 
 impl WorkDeclaredGrant {
@@ -328,7 +330,35 @@ impl WorkDeclaredGrant {
             seat,
             work,
             scope,
+            terms: None,
         })
+    }
+
+    /// Restore the host's finite agent terms, including historical terms.
+    /// The mob checks their deadline whenever it answers or holds a grant.
+    pub fn with_terms(mut self, terms: WorkDecisionTerms) -> Result<Self, WorkGraphError> {
+        terms.validate_member_terms()?;
+        self.terms = Some(Box::new(terms));
+        Ok(self)
+    }
+
+    /// The optional conditions declared for this seat.
+    pub fn terms(&self) -> Option<&WorkDecisionTerms> {
+        self.terms.as_deref()
+    }
+
+    /// Another named grant must never make a restricted topic available
+    /// through a different route. Older declarations without terms keep
+    /// their existing ordering by grant name.
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        (self.terms.is_some() || other.terms.is_some())
+            && self.name != other.name
+            && self.holder == other.holder
+            && self.work == other.work
+            && self
+                .scope
+                .topics()
+                .any(|topic| other.scope.topics().any(|candidate| topic == candidate))
     }
 
     /// The host's name for the grant.
@@ -641,6 +671,7 @@ enum Declared {
         member: WorkOwnerKey,
         work: WorkItemId,
         scope: WorkDecisionScope,
+        terms: Option<Box<WorkDecisionTerms>>,
     },
     Succession {
         work: WorkItemId,
@@ -670,8 +701,22 @@ impl WorkDeclaration {
                 member,
                 work,
                 scope,
+                terms: None,
             },
         })
+    }
+
+    /// Restrict this member grant to explicit agent terms. A succession
+    /// cannot confer a decision grant.
+    pub fn with_terms(mut self, terms: WorkDecisionTerms) -> Result<Self, WorkGraphError> {
+        terms.validate_member_terms()?;
+        let Declared::Grant { terms: current, .. } = &mut self.what else {
+            return Err(WorkGraphError::InvalidInput(
+                "a succession cannot carry decision terms".into(),
+            ));
+        };
+        *current = Some(Box::new(terms));
+        Ok(self)
     }
 
     /// The succession: the mob member `later` succeeds `earlier` on the
@@ -768,12 +813,17 @@ impl WorkDeclaration {
                 member,
                 work,
                 scope,
-            } => Ok(WorkDeclaredContent::Grant(WorkDeclaredGrant::new(
-                name.clone(),
-                WorkOrderParty::mob_member(member.clone(), seat)?,
-                work.clone(),
-                scope.clone(),
-            )?)),
+                terms,
+            } => {
+                let mut grant = WorkDeclaredGrant::new(
+                    name.clone(),
+                    WorkOrderParty::mob_member(member.clone(), seat)?,
+                    work.clone(),
+                    scope.clone(),
+                )?;
+                grant.terms = terms.clone();
+                Ok(WorkDeclaredContent::Grant(grant))
+            }
             Declared::Succession {
                 work,
                 earlier,
@@ -1223,7 +1273,16 @@ fn authority_text(content: &WorkDeclaredContent) -> Result<String, WorkDeclaredR
             let holder = party_text(&grant.holder)?;
             let mut parts = vec![holder.as_str(), grant.work.as_str()];
             parts.extend(grant.scope.topics().map(|topic| topic.as_str()));
-            joined(&parts)
+            // Legacy text starts with the decimal length of the holder.
+            // Keep the restricted domain disjoint even for adversarial topics.
+            if let Some(terms) = grant.terms() {
+                let encoded = serde_json::to_string(terms)
+                    .map_err(|error| WorkDeclaredRowsFault::State(error.to_string()))?;
+                parts.push(&encoded);
+                format!("terms.v1:{}", joined(&parts))
+            } else {
+                joined(&parts)
+            }
         }
         WorkDeclaredContent::Succession(succession) => {
             let later = party_text(&succession.later)?;

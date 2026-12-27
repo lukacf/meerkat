@@ -839,7 +839,7 @@ from .generated.types import WorkOrdersResult as WorkOrdersResult  # noqa: E402
 from .generated.types import WorkOrderStanding as WorkOrderStanding  # noqa: E402
 from .generated.types import WorkOrderState as WorkOrderState  # noqa: E402
 
-# Generated register wire types for history and citation.
+# Generated register wire types for keyed input, history and citation.
 # The hand-written readers that check them are
 # in `meerkat.work_register`.
 from .generated.types import WireWorkRegisterRefusal as WireWorkRegisterRefusal  # noqa: E402
@@ -873,6 +873,20 @@ WorkDecisionInterpretation = _wire_types.WorkDecisionInterpretation
 WorkDecisionStrength = _wire_types.WorkDecisionStrength
 WorkRegisterCitation = _wire_types.WorkRegisterCitation
 WorkRegisterCiteParams = _wire_types.WorkRegisterCiteParams
+WorkAdmission = _wire_types.WorkAdmission
+WorkAdmissionKey = _wire_types.WorkAdmissionKey
+WorkDecisionAuthority = _wire_types.WorkDecisionAuthority
+WorkDecisionIdentity = _wire_types.WorkDecisionIdentity
+WorkDecisionSubject = _wire_types.WorkDecisionSubject
+WorkDecisionSubjectId = _wire_types.WorkDecisionSubjectId
+WorkDecisionTerms = _wire_types.WorkDecisionTerms
+WorkRegisterInput = _wire_types.WorkRegisterInput
+WorkRegisterInputParams = _wire_types.WorkRegisterInputParams
+WorkRegisterOutcome = _wire_types.WorkRegisterOutcome
+WorkRegisterReceipt = _wire_types.WorkRegisterReceipt
+WorkRegisterStep = _wire_types.WorkRegisterStep
+WorkRulingRevocation = _wire_types.WorkRulingRevocation
+WorkRulingSpend = _wire_types.WorkRulingSpend
 
 
 class MobEventCursorEntry(TypedDict, total=False):

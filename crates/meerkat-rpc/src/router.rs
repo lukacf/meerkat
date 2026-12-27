@@ -1803,8 +1803,21 @@ pub const CONSENT_DECIDE_METHOD: &str = "approval/consent_decide";
 /// [`MethodRouter::dispatch_with_decision_event`].
 pub const DECISION_DECIDE_METHOD: &str = "decision/decide";
 
+/// Register access the host permits on a single authenticated connection.
+pub enum WorkRegisterAccess {
+    /// A reader, including a candidate who may never file inputs.
+    ReadOnly(meerkat::WorkRegisterService),
+    /// A participant with a service bound to its own identity and host facts.
+    Participant(meerkat::WorkRegisterService),
+}
+
+/// Recheck this connection's authenticated party on each register call.
+/// A missing answer denies the call, including reads.
+pub type WorkRegisterResolver = Arc<dyn Fn() -> Option<WorkRegisterAccess> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct MethodRouter {
+    pub(crate) register_resolver: Option<WorkRegisterResolver>,
     #[cfg(feature = "local-authorization")]
     governed_connection: Option<Arc<crate::governed_jsonl::GovernedConnection>>,
     /// The operator of this router's stdio connection, who decides durable
@@ -1964,6 +1977,7 @@ impl MethodRouter {
         Ok(Self {
             #[cfg(feature = "local-authorization")]
             governed_connection: None,
+            register_resolver: None,
             #[cfg(all(unix, feature = "local-authorization"))]
             decision_operator: None,
             runtime,
@@ -2578,6 +2592,7 @@ impl MethodRouter {
         Self {
             #[cfg(feature = "local-authorization")]
             governed_connection: None,
+            register_resolver: None,
             #[cfg(all(unix, feature = "local-authorization"))]
             decision_operator: None,
             runtime,
@@ -2918,6 +2933,26 @@ impl MethodRouter {
             .await
     }
 
+    fn register_reader(&self) -> Option<meerkat::WorkRegisterService> {
+        // The runtime binding supports legacy single-party readers only.
+        // A denied connection must never inherit that reader.
+        match &self.register_resolver {
+            None => self.runtime.work_register_service(),
+            Some(resolve) => match resolve()? {
+                WorkRegisterAccess::ReadOnly(service)
+                | WorkRegisterAccess::Participant(service) => Some(service),
+            },
+        }
+    }
+
+    #[cfg(feature = "workgraph")]
+    fn register_writer(&self) -> Option<meerkat::WorkRegisterService> {
+        match self.register_resolver.as_ref()?()? {
+            WorkRegisterAccess::ReadOnly(_) => None,
+            WorkRegisterAccess::Participant(service) => Some(service.with_commit_fence()),
+        }
+    }
+
     /// Route `request` and answer it under its own id. JSON-RPC answers a
     /// request under the request's id, so a response its handler built with
     /// none gets the request's id here, once for every route.
@@ -2979,6 +3014,21 @@ impl MethodRouter {
 
         let id = request.id.clone();
         let params = request.params.as_deref();
+
+        // A participant on the register socket has no implied access
+        // to the host's sessions, tools, configuration or other methods.
+        if self.register_resolver.is_some()
+            && !matches!(
+                request.method.as_str(),
+                "workgraph/register/read" | "workgraph/register/cite" | "workgraph/register/input"
+            )
+        {
+            return Some(RoutedRpcResponse::new(RpcResponse::error(
+                id,
+                error::METHOD_NOT_FOUND,
+                "This connection serves register methods only",
+            )));
+        }
 
         #[cfg(feature = "local-authorization")]
         if let Some(connection) = &self.governed_connection {
@@ -3305,15 +3355,22 @@ impl MethodRouter {
                 .await
             }
             #[cfg(feature = "workgraph")]
+            "workgraph/register/input" => {
+                routed_arm(|| {
+                    handlers::workgraph::handle_register_input(id, params, self.register_writer())
+                })
+                .await
+            }
+            #[cfg(feature = "workgraph")]
             "workgraph/register/cite" => {
                 routed_arm(|| {
-                    handlers::workgraph::handle_register_cite(id, params, self.runtime.clone())
+                    handlers::workgraph::register_cite_for(id, params, self.register_reader())
                 })
                 .await
             }
             "workgraph/register/read" => {
                 routed_arm(|| {
-                    handlers::workgraph::handle_register_read(id, params, self.runtime.clone())
+                    handlers::workgraph::register_read_for(id, params, self.register_reader())
                 })
                 .await
             }

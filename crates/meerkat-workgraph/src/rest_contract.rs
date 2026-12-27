@@ -7,6 +7,7 @@ pub enum WorkGraphRestRoute {
     Events,
     GoalStatus,
     AttentionList,
+    RegisterInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,16 @@ pub const WORKGRAPH_REST_PATHS: &[WorkGraphRestPathDescriptor] = &[
         route: WorkGraphRestRoute::AttentionList,
         path: "/workgraph/attention/list",
         operations: WORKGRAPH_ATTENTION_LIST_OPERATIONS,
+    },
+    WorkGraphRestPathDescriptor {
+        route: WorkGraphRestRoute::RegisterInput,
+        path: "/workgraph/register/input",
+        operations: &[WorkGraphRestOperationDescriptor {
+            method: "post",
+            summary: "Submit a keyed register input when the host authorized this request",
+            request_schema: Some("WorkRegisterInputParams"),
+            response_schema: "WorkRegisterOutcome",
+        }],
     },
 ];
 

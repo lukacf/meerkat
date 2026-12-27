@@ -1,4 +1,4 @@
-//! Rows of `workgraph/register/read` and `workgraph/register/cite`.
+//! Register history, citation and participant input over JSON-RPC.
 //!
 //! The readback is asked through the handler on an RPC runtime: on one
 //! whose host bound nothing, and on one whose host bound a register service
@@ -1129,4 +1129,215 @@ async fn cite_rechecks_host_source_and_pinned_approval_through_the_router() {
         router.dispatch(ask(&params)).await.expect("superseded"),
         "responsibility_not_found",
     );
+}
+
+#[cfg(feature = "workgraph")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_input_is_scoped_to_the_authenticated_tcp_connection() {
+    use crate::{WorkRegisterAccess, WorkRegisterResolver};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn call(socket: &mut BufReader<TcpStream>, method: &str, params: Value) -> Value {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let request = json!({"jsonrpc":"2.0", "id":id, "method": method, "params":params});
+        socket
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("send");
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            socket.read_line(&mut line),
+        )
+        .await
+        .expect("timely answer")
+        .expect("receive");
+        let response: Value = serde_json::from_str(&line).expect("JSON-RPC response");
+        assert_eq!(response["id"], id, "{response}");
+        response
+    }
+
+    const READ: &str = "workgraph/register/read";
+    const INPUT: &str = "workgraph/register/input";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let runtime = runtime(&temp);
+    let rig = Rig::new();
+    let standing = rig.ruled_twice().await;
+    let chair = rig.as_member("chair", 5);
+    let reviewer = rig.as_member("reviewer", 1);
+    runtime.set_work_register_service(Some(chair.clone()));
+    let permitted = Arc::new(AtomicBool::new(true));
+    let active = permitted.clone();
+    let reader: WorkRegisterResolver =
+        Arc::new(move || Some(WorkRegisterAccess::ReadOnly(chair.clone())));
+    let writer: WorkRegisterResolver = Arc::new(move || {
+        active
+            .load(Ordering::Acquire)
+            .then(|| WorkRegisterAccess::Participant(reviewer.clone()))
+    });
+    let connect = |resolver: Option<WorkRegisterResolver>| {
+        let runtime = runtime.clone();
+        async move {
+            let config = Arc::new(meerkat_core::MemoryConfigStore::new(
+                meerkat_core::Config::default(),
+                meerkat_models::canonical(),
+            ));
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let stream = TcpStream::connect(listener.local_addr().expect("address"))
+                .await
+                .expect("client");
+            let (socket, _) = listener.accept().await.expect("accept");
+            let server = match resolver {
+                Some(resolve) => tokio::spawn(crate::serve_tcp_connection_with_register(
+                    socket, runtime, config, resolve,
+                )),
+                None => tokio::spawn(crate::serve_tcp_connection(socket, runtime, config, None)),
+            };
+            (BufReader::new(stream), server)
+        }
+    };
+    let (mut shared, stock_server) = connect(None).await;
+    let (mut candidate, read_server) = connect(Some(reader)).await;
+    let (mut client, write_server) = connect(Some(writer)).await;
+    for socket in [&mut candidate, &mut client] {
+        let unrelated = call(socket, "session/list", json!({})).await;
+        assert_eq!(unrelated["error"]["code"], error::METHOD_NOT_FOUND);
+    }
+    let query = json!({"work_id":standing.work});
+    let read = call(&mut client, READ, query.clone()).await;
+    assert_eq!(read["result"]["reader_role"], "consulted", "{read}");
+    assert_eq!(
+        call(&mut candidate, READ, query.clone()).await["result"]["reader_role"],
+        "decider"
+    );
+    let version = &read["result"]["responsibility"]["version"];
+    let input = json!({"input_key":"review", "input":{
+        "step":"propose", "responsibility_id":standing.id, "expected_version":version,
+        "scope":["release.cut"], "question":"Do we need more time?"
+    }});
+    let refusal = "/error/data/work_register_refusal/code";
+    for socket in [&mut shared, &mut candidate] {
+        let denied = call(socket, INPUT, input.clone()).await;
+        assert_eq!(
+            denied.pointer(refusal),
+            Some(&json!("actor_required")),
+            "{denied}"
+        );
+    }
+    let mut spoof = input.clone();
+    spoof["input"]["actor"] = json!(party("chair", 5));
+    let invalid = call(&mut client, INPUT, spoof).await;
+    assert_eq!(invalid["error"]["code"], error::INVALID_PARAMS);
+    assert!(invalid.pointer(refusal).is_none());
+    let first = call(&mut client, INPUT, input.clone()).await;
+    assert_eq!(first["result"]["outcome"], "committed", "{first}");
+    let replay = call(&mut client, INPUT, input.clone()).await;
+    assert_eq!(replay["result"]["outcome"], "replayed");
+    assert_eq!(replay["result"]["receipt"], first["result"]["receipt"]);
+    let mut changed = input.clone();
+    changed["input"]["question"] = json!("Different question");
+    assert_eq!(
+        call(&mut client, INPUT, changed.clone()).await["result"]["outcome"],
+        "conflict"
+    );
+    changed["input_key"] = json!("another");
+    let stale = call(&mut client, INPUT, changed).await;
+    assert_eq!(
+        stale.pointer(refusal),
+        Some(&json!("stale_register_version"))
+    );
+    let ruling = json!({"input_key":"rule", "input":{
+        "step":"rule", "responsibility_id":standing.id,
+        "expected_version":first["result"]["receipt"]["responsibility_version"],
+        "proposal_id":first["result"]["receipt"]["proposal_id"],
+        "verdict":"approved", "statement":"Hold."
+    }});
+    let refused = call(&mut client, INPUT, ruling).await;
+    assert_eq!(
+        refused.pointer(refusal),
+        Some(&json!("not_the_decider")),
+        "{refused}"
+    );
+    // A cached participant service cannot replay even its own receipt
+    // after its seat is gone. A revoked login cannot inherit shared reads.
+    rig.host.unseat("reviewer");
+    let lost = call(&mut client, INPUT, input.clone()).await;
+    assert_eq!(
+        lost.pointer(refusal),
+        Some(&json!("responsibility_not_found")),
+        "{lost}"
+    );
+    permitted.store(false, Ordering::Release);
+    for (method, params) in [(READ, query), (INPUT, input)] {
+        let denied = call(&mut client, method, params).await;
+        assert_eq!(
+            denied.pointer(refusal),
+            Some(&json!("actor_required")),
+            "{denied}"
+        );
+    }
+    drop((client, shared, candidate));
+    for server in [stock_server, read_server, write_server] {
+        server.await.expect("join").expect("clean EOF");
+    }
+}
+
+/// The SDKs can launch this one-shot host with MEERKAT_REGISTER_RPC_FIXTURE
+/// set to the RPC test binary. The test parent alone gets the secret for the
+/// loopback stream. Read just that prefix, leaving all JSONL to the RPC server.
+#[cfg(feature = "workgraph")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an SDK test client"]
+async fn register_input_sdk_fixture() {
+    use std::io::Write as _;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::time::{Duration, timeout};
+
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let runtime = runtime(&temp);
+    let rig = Rig::new();
+    let standing = rig.ruled_twice().await;
+    let reviewer = rig.as_member("reviewer", 1);
+    let read = reviewer
+        .readback_in_seat(&standing.id)
+        .await
+        .expect("participant history");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let token = uuid::Uuid::new_v4();
+    let description = json!({
+        "address":listener.local_addr().expect("address").to_string(),
+        "token":token,
+        "work_id":standing.work,
+        "responsibility_id":standing.id,
+        "version":read.responsibility.version
+    });
+    println!("\nREGISTER_FIXTURE {description}");
+    std::io::stdout().flush().expect("publish test connection");
+    timeout(Duration::from_secs(30), async {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        drop(listener);
+        let expected = format!("{token}\n");
+        let mut prefix = vec![0; expected.len()];
+        socket.read_exact(&mut prefix).await.expect("SDK handshake");
+        assert!(prefix == expected.as_bytes(), "unknown fixture client");
+        let config = Arc::new(meerkat_core::MemoryConfigStore::new(
+            meerkat_core::Config::default(),
+            meerkat_models::canonical(),
+        ));
+        crate::serve_tcp_connection_with_register(
+            socket,
+            runtime,
+            config,
+            Arc::new(move || Some(crate::WorkRegisterAccess::Participant(reviewer.clone()))),
+        )
+        .await
+        .expect("serve the SDK client");
+    })
+    .await
+    .expect("SDK fixture timeout");
 }

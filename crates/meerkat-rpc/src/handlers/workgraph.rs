@@ -358,8 +358,7 @@ pub async fn handle_waits(
 //
 // This server builds its WorkGraph service bound to no party
 // (`SessionRuntime::workgraph_service`: a realm and a namespace, nothing
-// else; its other `workgraph/*` methods are reads that need no party, and
-// item writes are tool-owned). So on this server both order reads answer
+// else). Register bindings are separate from this service. Both order reads answer
 // the typed refusal `actor_required` and read nothing. They are served
 // where a host serves these methods over a service it bound to a party (a
 // gateway's own authenticated door, a mob host for its members).
@@ -500,19 +499,16 @@ async fn order_list_response(
 }
 
 // ---------------------------------------------------------------------------
-// The responsibility register: `workgraph/register/read` and `workgraph/register/cite`.
+// The responsibility register: history, citation and participant input.
 //
 // Both reads are for the party the HOST bound on the register service. A
 // readback answers a party that takes part in a responsibility and nobody
 // else, so the service needs a bound party
 // (`WorkRegisterService::bound_to`), and no request field can name one.
-// This handler binds none and invents none: it reads through the register
-// service the host bound on the runtime
-// (`SessionRuntime::set_work_register_service`) and answers what that
-// service answers, in the tool's own encoding, so the result is the
-// document `workgraph_register_read` answers the same party.
+// A connection's resolver supplies that service on every call. Without
+// a resolver, only reads may use the runtime's single-party binding.
 //
-// The server keeps one bound service across calls, so the binding must not
+// A host can keep a bound service across calls, so the binding must not
 // outlive the seat it was made for: the handler reads through the
 // service's in-seat forms, which judge a bound member's seat against the
 // seat the host answers NOW, at each call and before any record is read.
@@ -525,9 +521,7 @@ async fn order_list_response(
 // caller, `actor_required`, and reads nothing. No stock host binds one.
 //
 // Citation additionally needs a source owner and a host principal.
-// Nothing else of the register is an RPC method: no input (open, delegate,
-// name, bind a decider, propose, answer, rule, take over), no list and no
-// succession read. Those go through the agent tools.
+// Grant declarations and successions stay with the host.
 // ---------------------------------------------------------------------------
 
 /// The response to a refused register call: JSON-RPC invalid params, the
@@ -569,6 +563,27 @@ fn map_work_register_error(id: Option<RpcId>, error: WorkRegisterError) -> RpcRe
     }
 }
 
+/// Only the connection's participant binding reaches this handler.
+/// The service checks the party, version and key and fences the commit.
+#[cfg(feature = "workgraph")]
+pub(crate) async fn handle_register_input(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    service: Option<meerkat::WorkRegisterService>,
+) -> RpcResponse {
+    let Some(service) = service else {
+        return work_register_refusal_response(id, WorkRegisterRefusal::ActorRequired);
+    };
+    let params: meerkat_contracts::WorkRegisterInputParams = match parse_params(params) {
+        Ok(params) => params,
+        Err(response) => return response.with_id(id),
+    };
+    match service.input(params.into()).await {
+        Ok(outcome) => RpcResponse::success(id, outcome),
+        Err(error) => map_work_register_error(id, error),
+    }
+}
+
 /// `workgraph/register/read`: what the bound party reads of one
 /// responsibility, named by its id or by the work item it stands for.
 ///
@@ -583,11 +598,18 @@ pub async fn handle_register_read(
     params: Option<&RawValue>,
     runtime: Arc<SessionRuntime>,
 ) -> RpcResponse {
+    register_read_for(id, params, runtime.work_register_service()).await
+}
+
+pub(crate) async fn register_read_for(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    service: Option<meerkat::WorkRegisterService>,
+) -> RpcResponse {
     let params: WorkRegisterReadParams = match parse_params(params) {
         Ok(params) => params,
         Err(response) => return response.with_id(id),
     };
-    let service = runtime.work_register_service();
     register_read_response(id, service.as_ref(), params).await
 }
 
@@ -638,6 +660,15 @@ pub async fn handle_register_cite(
     params: Option<&RawValue>,
     runtime: Arc<SessionRuntime>,
 ) -> RpcResponse {
+    register_cite_for(id, params, runtime.work_register_service()).await
+}
+
+#[cfg(feature = "workgraph")]
+pub(crate) async fn register_cite_for(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    service: Option<meerkat::WorkRegisterService>,
+) -> RpcResponse {
     use meerkat::WorkInstructionCitationError as CitationError;
     use meerkat_contracts::{WorkRegisterCitation, WorkRegisterCiteParams};
 
@@ -645,7 +676,7 @@ pub async fn handle_register_cite(
         Ok(request) => request,
         Err(response) => return response.with_id(id),
     };
-    let Some(service) = runtime.work_register_service() else {
+    let Some(service) = service else {
         return work_register_refusal_response(id, WorkRegisterRefusal::ActorRequired);
     };
     let slot = meerkat_core::InstructionSlot {

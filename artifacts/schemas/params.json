@@ -55051,6 +55051,716 @@
     "title": "WorkRegisterCiteParams",
     "type": "object"
   },
+  "WorkRegisterInputParams": {
+    "$defs": {
+      "WorkAdmissionKey": {
+        "description": "Caller-owned key that makes one work item admission exact and durable.\n\nWithin a realm and namespace the key admits at most one item. Repeating a\nkeyed create with the same request returns that item\n([`WorkAdmissionOutcome::Replayed`]); the same key with a different request\nis a typed [`WorkAdmissionOutcome::Conflict`], never a silent duplicate or an\noverwrite. The key is admission identity only: it grants no authority and is\nnot a display or provenance reference (use [`ExternalWorkRef`] for those).\n\nUnlike [`WorkItemId`], the value must already be canonical: surrounding\nwhitespace is rejected rather than trimmed, so two distinct caller strings\ncan never collapse onto one admission.",
+        "type": "string"
+      },
+      "WorkCounterpartPartyRef": {
+        "description": "The other side's party in a declared exchange, as an opaque reference.\n\nCore never resolves it, never treats it as a local owner and never\nderives a permission from it. The host supplies it from its\ndeclaration.",
+        "type": "string"
+      },
+      "WorkDecisionCertainty": {
+        "description": "The participant's confidence in this interpretation.",
+        "oneOf": [
+          {
+            "const": "high",
+            "description": "The participant is confident in this reading.",
+            "type": "string"
+          },
+          {
+            "const": "medium",
+            "description": "The participant sees plausible alternatives.",
+            "type": "string"
+          },
+          {
+            "const": "low",
+            "description": "The participant has little confidence in this reading.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkDecisionDuration": {
+        "description": "How long a decision applies. On an interpretation this is the\nparticipant's reading only. A host grant must specify once or standing.",
+        "oneOf": [
+          {
+            "const": "once",
+            "description": "For this occasion only.",
+            "type": "string"
+          },
+          {
+            "const": "standing",
+            "description": "For this and future occasions.",
+            "type": "string"
+          },
+          {
+            "const": "unspecified",
+            "description": "The duration is unclear or unstated.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkDecisionInterpretation": {
+        "additionalProperties": false,
+        "description": "A participant's reading of a proposal. The answer records who supplied\nthis interpretation. It confers no authority and decides nothing.",
+        "properties": {
+          "certainty": {
+            "$ref": "#/$defs/WorkDecisionCertainty",
+            "description": "How confident the participant is in that reading."
+          },
+          "context": {
+            "description": "The circumstances that informed the participant's reading.",
+            "type": "string"
+          },
+          "duration": {
+            "$ref": "#/$defs/WorkDecisionDuration",
+            "description": "When the participant thinks the words apply."
+          },
+          "quote": {
+            "description": "The exact words quoted from the proposal's question.",
+            "type": "string"
+          },
+          "strength": {
+            "$ref": "#/$defs/WorkDecisionStrength",
+            "description": "How the participant understands those words."
+          }
+        },
+        "required": [
+          "quote",
+          "strength",
+          "certainty",
+          "duration",
+          "context"
+        ],
+        "type": "object"
+      },
+      "WorkDecisionScope": {
+        "description": "What a decision may be about: a set of topics.\n\nA decider is bound with a scope and a proposal states one; the decider\nmay rule on a proposal only where its bound scope covers the proposal's,\nwhich is set inclusion and nothing else.",
+        "items": {
+          "$ref": "#/$defs/WorkDecisionTopic"
+        },
+        "type": "array"
+      },
+      "WorkDecisionStrength": {
+        "description": "How the participant understands the force of the quoted words.",
+        "oneOf": [
+          {
+            "const": "preference",
+            "description": "The speaker favors an outcome.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "The speaker asks for an action.",
+            "type": "string"
+          },
+          {
+            "const": "requirement",
+            "description": "The speaker says an action is required.",
+            "type": "string"
+          },
+          {
+            "const": "prohibition",
+            "description": "The speaker says an action is forbidden.",
+            "type": "string"
+          },
+          {
+            "const": "permission",
+            "description": "The speaker allows an action. This reading grants no authority.",
+            "type": "string"
+          },
+          {
+            "const": "uncertain",
+            "description": "The force of the words is unclear.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkDecisionTopic": {
+        "description": "One topic a decision can be about, as the host names it. Core\ncompares topics for equality and never reads a meaning from one.",
+        "type": "string"
+      },
+      "WorkExchangeId": {
+        "description": "Name of one host-declared exchange between two mobs.\n\nThe host declares exchanges; this id only selects a declared row and\ngrants nothing by itself. An agent may name one; whether the bound\nactor may use it is the host's check. Limited to ASCII letters,\ndigits, `.`, `_` and `-`, so a party's canonical key stays\nunambiguous.",
+        "type": "string"
+      },
+      "WorkOrderDesignation": {
+        "description": "How a request names a party: by what the caller knows, with nothing the\nhost binds.\n\nA designation selects a target and grants nothing. It has no seat and no\ndeclaration generation: the commit pins those from host facts when it\nmakes the [`WorkOrderParty`] of the record, so neither appears in any\nrequest shape and a caller cannot supply one.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "An owner in the order's own realm and namespace, by its owner key.",
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/WorkOwnerKey",
+                "description": "The owner key."
+              },
+              "kind": {
+                "const": "local",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The declared other side of a host-declared exchange.",
+            "properties": {
+              "exchange": {
+                "$ref": "#/$defs/WorkExchangeId",
+                "description": "The exchange. The host checks that the bound actor may use it."
+              },
+              "kind": {
+                "const": "counterpart",
+                "type": "string"
+              },
+              "party_ref": {
+                "$ref": "#/$defs/WorkCounterpartPartyRef",
+                "description": "The other side's party, opaque to Core."
+              }
+            },
+            "required": [
+              "kind",
+              "exchange",
+              "party_ref"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkParticipantRole": {
+        "description": "The two roles a responsible party can name a participant in.",
+        "oneOf": [
+          {
+            "const": "consulted",
+            "description": "Asked before a decision.",
+            "type": "string"
+          },
+          {
+            "const": "informed",
+            "description": "Told of decisions.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkProposalId": {
+        "description": "Identity of one proposal within its realm and namespace. Minted by\nthe service when the proposal commits.",
+        "type": "string"
+      },
+      "WorkRegisterInput": {
+        "description": "One input to the register.\n\nEvery input but `open` names the responsibility or its work and the version\nit was made on. A request names parties by designation; the commit pins\nthem from the host's answers.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Open the responsibility for a piece of work the caller holds.",
+            "properties": {
+              "step": {
+                "const": "open",
+                "type": "string"
+              },
+              "work_id": {
+                "description": "The piece of work: an item the caller holds.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "work_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Record that the responsible party delegated a child piece of work.\nThe child item is a child of the responsibility's work and is held\nby the party it was delegated to. The parent stays as it is.",
+            "properties": {
+              "child_work_id": {
+                "description": "The child piece of work.",
+                "type": "string"
+              },
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The parent responsibility."
+              },
+              "step": {
+                "const": "delegate",
+                "type": "string"
+              },
+              "to": {
+                "$ref": "#/$defs/WorkOrderDesignation",
+                "description": "Who it was delegated to."
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "child_work_id",
+              "to"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Name a consulted or an informed participant.",
+            "properties": {
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "participant": {
+                "$ref": "#/$defs/WorkOrderDesignation",
+                "description": "The participant."
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The responsibility."
+              },
+              "role": {
+                "$ref": "#/$defs/WorkParticipantRole",
+                "description": "Its role."
+              },
+              "step": {
+                "const": "name",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "participant",
+              "role"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Record the decider the host bound for a scope. Admitted only on the\nhost's answer that the party holds a decision grant for it.",
+            "properties": {
+              "decider": {
+                "$ref": "#/$defs/WorkOrderDesignation",
+                "description": "The decider."
+              },
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The responsibility."
+              },
+              "scope": {
+                "$ref": "#/$defs/WorkDecisionScope",
+                "description": "What it may decide."
+              },
+              "step": {
+                "const": "bind_decider",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "decider",
+              "scope"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Put a question to the decider.",
+            "properties": {
+              "affects": {
+                "description": "The work a ruling on it affects; empty for the responsibility's\nown work.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "question": {
+                "description": "The question, for a reader.",
+                "type": "string"
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The responsibility."
+              },
+              "scope": {
+                "$ref": "#/$defs/WorkDecisionScope",
+                "description": "What the decision is about."
+              },
+              "step": {
+                "const": "propose",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "scope",
+              "question"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Answer an open proposal. It tells; it decides nothing.",
+            "properties": {
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "interpretation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkDecisionInterpretation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The answering participant's reading of the proposal."
+              },
+              "proposal_id": {
+                "$ref": "#/$defs/WorkProposalId",
+                "description": "The proposal."
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The responsibility."
+              },
+              "step": {
+                "const": "answer",
+                "type": "string"
+              },
+              "text": {
+                "description": "The answer, for a reader.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "proposal_id",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Rule on an open proposal. Only the decider the host bound may, and\nonly within its scope.",
+            "properties": {
+              "exceptions": {
+                "description": "What the ruling does not cover.",
+                "items": {
+                  "$ref": "#/$defs/WorkRulingException"
+                },
+                "type": "array"
+              },
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "proposal_id": {
+                "$ref": "#/$defs/WorkProposalId",
+                "description": "The proposal."
+              },
+              "reason": {
+                "description": "Why the decider reached this verdict.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The responsibility."
+              },
+              "statement": {
+                "description": "The ruling's statement, for a reader.",
+                "type": "string"
+              },
+              "step": {
+                "const": "rule",
+                "type": "string"
+              },
+              "supersedes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkRulingId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "An operative ruling of this responsibility that this one\nreplaces."
+              },
+              "verdict": {
+                "$ref": "#/$defs/WorkVerdict",
+                "description": "The verdict."
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "proposal_id",
+              "verdict",
+              "statement"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Take over the responsibility for a piece of work as the member the\nhost seated on it.",
+            "properties": {
+              "expected_version": {
+                "description": "The version of its responsibility the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step": {
+                "const": "take_over",
+                "type": "string"
+              },
+              "work_id": {
+                "description": "The piece of work.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "work_id",
+              "expected_version"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Revoke an operative ruling without replacing it.",
+            "properties": {
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "description": "Why the decider withdrew the ruling.",
+                "type": "string"
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The ruling's responsibility."
+              },
+              "ruling_id": {
+                "$ref": "#/$defs/WorkRulingId",
+                "description": "The ruling to revoke."
+              },
+              "step": {
+                "const": "revoke",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "ruling_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Soft-delete a ruling, retaining its entire audit history.",
+            "properties": {
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "description": "Why the decider deleted the ruling.",
+                "type": "string"
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The ruling's responsibility."
+              },
+              "ruling_id": {
+                "$ref": "#/$defs/WorkRulingId",
+                "description": "The ruling to delete."
+              },
+              "step": {
+                "const": "delete",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "ruling_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Record the single use of an operative one-time approval.",
+            "properties": {
+              "action_id": {
+                "description": "Canonical identifier of the action using this approval.",
+                "type": "string"
+              },
+              "expected_version": {
+                "description": "The version the input was made on.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "responsibility_id": {
+                "$ref": "#/$defs/WorkResponsibilityId",
+                "description": "The ruling's responsibility."
+              },
+              "ruling_id": {
+                "$ref": "#/$defs/WorkRulingId",
+                "description": "The ruling to spend."
+              },
+              "step": {
+                "const": "spend",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "responsibility_id",
+              "expected_version",
+              "ruling_id",
+              "action_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkResponsibilityId": {
+        "description": "Identity of one responsibility within its realm and namespace.\nMinted by the service when the responsibility is opened or\ndelegated; a caller never chooses it.",
+        "type": "string"
+      },
+      "WorkRulingException": {
+        "description": "Something a ruling does not cover, stated by its decider.",
+        "properties": {
+          "text": {
+            "description": "The exception, for a reader.",
+            "type": "string"
+          },
+          "work": {
+            "description": "The piece of work the exception is about, where it is about one:\nwork the ruling affects.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "WorkRulingId": {
+        "description": "Identity of one ruling within its realm and namespace. Minted by the\nservice when the ruling commits.",
+        "type": "string"
+      },
+      "WorkVerdict": {
+        "description": "What a ruling says to its proposal.",
+        "oneOf": [
+          {
+            "const": "approved",
+            "description": "What was proposed stands, with the ruling's exceptions.",
+            "type": "string"
+          },
+          {
+            "const": "rejected",
+            "description": "What was proposed does not stand.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "A keyed input for the authenticated party the host has bound. Retry\nwith the same key and input to recover the original receipt.",
+    "properties": {
+      "input": {
+        "$ref": "#/$defs/WorkRegisterInput"
+      },
+      "input_key": {
+        "$ref": "#/$defs/WorkAdmissionKey"
+      }
+    },
+    "required": [
+      "input_key",
+      "input"
+    ],
+    "title": "WorkRegisterInputParams",
+    "type": "object"
+  },
   "WorkRegisterReadParams": {
     "$defs": {
       "WorkResponsibilityId": {

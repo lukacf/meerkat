@@ -245,6 +245,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "workgraph/orders/get": (MeerkatClient, "get_workgraph_order"),
     "workgraph/orders/list": (MeerkatClient, "list_workgraph_orders"),
     "workgraph/register/cite": (MeerkatClient, "cite_workgraph_instruction"),
+    "workgraph/register/input": (MeerkatClient, "submit_workgraph_register_input"),
     "workgraph/register/read": (MeerkatClient, "read_workgraph_register"),
     "tools/register": (MeerkatClient, "tool"),
 }

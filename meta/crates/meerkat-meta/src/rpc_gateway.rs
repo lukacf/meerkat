@@ -23790,10 +23790,9 @@ external_addressable = true
         // bootstrap spec (mob-executor attention overlays + child-mob
         // inheritance), the schedule host, and the RPC surface. The
         // state dir travels along for the cross-process admission
-        // sidecar (a durable store is shareable across processes). The
-        // register's store is the same store: the launch keeps it for the
-        // members' register tools, which it offers only where
-        // runtime_options.work_register_tools says so.
+        // sidecar (a durable store is shareable across processes).
+        // The paired register needs an independent writer claim for an
+        // authoritative launch serving member tools or Console grants.
         let mut work_register_store: Option<Arc<dyn meerkat::WorkRegisterStore>> = None;
         let (opened_workgraph, workgraph_slot) = match &gateway_options.workgraph {
             GatewayWorkgraphOption::Disabled => (
@@ -23812,7 +23811,11 @@ external_addressable = true
                             Some(storage_layout.state_dir()),
                             &gateway_options.host_workgraph_attention,
                         );
-                        work_register_store = Some(stores.register());
+                        work_register_store = stores.gateway_register(
+                            gateway_options.composition_authority,
+                            gateway_options.work_register_tools,
+                            storage_layout.state_dir(),
+                        );
                         (
                             Some((service, storage_layout.state_dir().to_path_buf())),
                             crate::storage_health::StorageSlotSummary::persistent(
@@ -23842,7 +23845,11 @@ external_addressable = true
                             Some(dir),
                             &gateway_options.host_workgraph_attention,
                         );
-                        work_register_store = Some(stores.register());
+                        work_register_store = stores.gateway_register(
+                            gateway_options.composition_authority,
+                            gateway_options.work_register_tools,
+                            storage_layout.state_dir(),
+                        );
                         (
                             Some((service, dir.clone())),
                             crate::storage_health::StorageSlotSummary::persistent(
@@ -24041,10 +24048,7 @@ external_addressable = true
             .with_workgraph_service(workgraph_service.clone())
             // The register's tools on the members' surfaces, only where the
             // host turned them on.
-            .with_member_work_register_tools(crate::workgraph_wiring::member_work_register_store(
-                gateway_options.work_register_tools,
-                work_register_store,
-            ))
+            .with_gateway_work_register(work_register_store, gateway_options.work_register_tools)
             // Agent mob tools + the schedule host's mob authority (a downstream app
             // 0.7.26 last-link fix): without this, agent-authored schedules
             // can't rewrite to mob-member targets or deliver them.
@@ -24339,7 +24343,11 @@ external_addressable = true
                 workgraph_sidecar_dir = Some(dir.clone());
                 match crate::workgraph_wiring::WorkGraphStores::open(dir) {
                     Ok(stores) => {
-                        work_register_store = Some(stores.register());
+                        work_register_store = stores.gateway_register(
+                            gateway_options.composition_authority,
+                            gateway_options.work_register_tools,
+                            storage_layout.state_dir(),
+                        );
                         (
                             Some(stores.service_for_host(
                                 &schedule_owner_id,
@@ -24367,7 +24375,11 @@ external_addressable = true
             // opted-in host's start then answers `not_taken` for it.
             GatewayWorkgraphOption::Enabled => {
                 let stores = crate::workgraph_wiring::WorkGraphStores::ephemeral();
-                work_register_store = Some(stores.register());
+                work_register_store = stores.gateway_register(
+                    gateway_options.composition_authority,
+                    gateway_options.work_register_tools,
+                    storage_layout.state_dir(),
+                );
                 (
                     Some(stores.service_for_host(
                         &schedule_owner_id,
@@ -24451,10 +24463,7 @@ external_addressable = true
         .with_workgraph_service(workgraph_service.clone())
         // The register's tools on the members' surfaces, only where the host
         // turned them on.
-        .with_member_work_register_tools(crate::workgraph_wiring::member_work_register_store(
-            gateway_options.work_register_tools,
-            work_register_store,
-        ))
+        .with_gateway_work_register(work_register_store, gateway_options.work_register_tools)
         .with_runtime_delivery(runtime_delivery.composition.clone())
         .with_agent_mob_tools(agent_mob_tools_slot)
         .map_err(|error| {

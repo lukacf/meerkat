@@ -394,3 +394,93 @@ async fn a_register_on_another_store_cannot_supply_a_decision_even_for_the_same_
         bridge.bind_execution(binding, item.revision).await.unwrap();
     }
 }
+
+#[path = "register_withdrawal_tests.rs"]
+mod register_withdrawal_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "revision_bindings_tests.rs"]
+mod revision_bindings_tests;
+
+#[tokio::test]
+async fn participant_audit_pages_follow_local_versions_and_recheck_access() {
+    for &kind in STORES {
+        let mut row = Seated::on(kind).await;
+        let ruling = decide(&mut row, WorkVerdict::Approved, None).await;
+        let revoke = row
+            .by("chair", 5, |id, v| {
+                WorkRegisterInput::revoke(id, v, ruling.clone(), "The migration needs testing")
+            })
+            .await;
+        row.rig.reopen();
+        let id = &row.responsibility;
+        let reader = row.rig.as_actor("liaison", 3);
+        for bad_limit in [0, 257] {
+            assert!(reader.audit_page(id, 0, bad_limit).await.is_err());
+        }
+        assert!(reader.audit_page(id, u64::MAX, 1).await.is_err());
+        let mut cursor = 0;
+        let mut events = Vec::new();
+        loop {
+            let page = reader.audit_page(id, cursor, 2).await.unwrap();
+            assert_eq!(page.current_version, revoke.responsibility_version);
+            assert_eq!(page.responsibility, *id);
+            assert!(page.events.len() <= 2);
+            for event in &page.events {
+                cursor += 1;
+                assert_eq!(event.version, cursor);
+            }
+            events.extend(page.events);
+            let Some(next) = page.next_after_version else {
+                break;
+            };
+            assert_eq!(cursor, next);
+        }
+        assert_eq!(cursor, row.version);
+        assert!(
+            reader
+                .audit_page(id, cursor, 1)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        let last = events.last().unwrap();
+        assert_eq!(last.actor, actor("chair", 5).record());
+        assert_eq!(last.step, crate::WorkRegisterStep::Revoke);
+        let record = last.ruling.as_ref().unwrap();
+        assert_eq!(record.id, ruling);
+        assert_eq!(record.reason.as_deref(), Some(REASON));
+        assert_eq!(record.grant, crate::register_rows::chair_grant());
+        assert_eq!(
+            record.revocation.as_ref().unwrap().reason,
+            "The migration needs testing"
+        );
+        let json = serde_json::to_value(&events).unwrap();
+        assert!(
+            json.as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e.get("seq").is_none())
+        );
+        let child = &reader.readback(id).await.unwrap().delegated[0].responsibility;
+        let worker = row.rig.as_actor("worker", 4);
+        assert!(
+            worker
+                .audit_page(child, 0, 3)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert!(
+            row.rig
+                .as_actor("outsider", 2)
+                .audit_page(id, 0, 1)
+                .await
+                .is_err()
+        );
+        row.rig.host.unseat("liaison");
+        assert!(reader.audit_page(id, cursor - 1, 1).await.is_err());
+    }
+}

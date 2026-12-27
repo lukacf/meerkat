@@ -396,6 +396,13 @@ outside it: back them up with it, and move them with it. A gateway started
 without the session comms identity directory brings every restored member up
 broken (see [Keeping a Meta realm in your own database](/guides/unified-runtime#keeping-a-meta-realm-in-your-own-database)).
 
+For a durable Decision Ledger, keep the [register writer’s witness](/reference/configuration#register-writer-and-recovery)
+outside the backup set. Restoring it alongside an old database can make a
+spent approval usable again. During recovery, keep the current witness and
+verify that the restored register opens against it before relying on any
+decision. If the two disagree, recover the matching database from independent
+history. Preserve both files while investigating.
+
 ## Lifecycle side effects across a restart
 
 The side effects of an identity's lifecycle steps (the customizer's

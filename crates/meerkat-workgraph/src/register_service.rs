@@ -51,6 +51,9 @@
 //!   A ruling that replaces an earlier one leaves that one in the register,
 //!   marked superseded, in the same commit; its proposal covers the
 //!   replaced ruling's scope and affected work.
+//! - **Revoke, spend and delete**: the original decider, still bound
+//!   and granted for that scope. Only a current one-time approval can
+//!   be spent. Deletion retains all earlier steps for audit.
 //! - **Take over**: the member the host seated on the responsibility. It
 //!   becomes the responsible party; the earlier one is kept as its
 //!   predecessor. It was in none of the responsibility's inputs, so it
@@ -66,6 +69,18 @@
 //!   none.
 //!
 //! A refused input writes nothing: no record, no key, no ledger entry.
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "revision_bindings.rs"]
+pub(crate) mod revision_bindings;
+
+#[path = "register_audit.rs"]
+mod register_audit;
+pub use register_audit::{WorkRegisterAuditEntry, WorkRegisterAuditPage};
+
+#[path = "member_instruction.rs"]
+mod member_instruction;
+pub use member_instruction::{WorkMemberInstructionPublisher, WorkMemberInstructionRequest};
 
 #[path = "execution_decision.rs"]
 mod execution_decision;
@@ -94,13 +109,14 @@ use crate::register::{
     WorkRegisterOutcome, WorkRegisterReadback, WorkRegisterReceipt, WorkRegisterRefusal,
     WorkRegisterRequest, WorkRegisterRole, WorkRegisterSeatAnswer, WorkResponsibility,
     WorkResponsibilityId, WorkResponsibilityState, WorkResponsibilityTenure, WorkRuling,
-    WorkRulingException, WorkRulingId, WorkRulingRead, WorkRulingState, WorkSuccessionAnswer,
-    WorkSuccessionRead, WorkSuccessionUseAnswer, WorkVerdict,
+    WorkRulingException, WorkRulingId, WorkRulingRead, WorkRulingRevocation, WorkRulingSpend,
+    WorkRulingState, WorkSuccessionAnswer, WorkSuccessionRead, WorkSuccessionUseAnswer,
+    WorkVerdict,
 };
 use crate::register_lifecycle::{
     self, BindingGrant, Carried, FactsNeeded, GrantAnswer, HolderRelation, PartyKind, Replaced,
     ResponsibilityAnswer, ResponsibilityFacts, ResponsibilityInput, RulingAnswer, RulingInput,
-    RulingPhase, SeatFact, StandingFact, SuccessionFact, SuccessionUseFact,
+    RulingPhase, SeatFact, StandingFact, SuccessionFact, SuccessionUseFact, Withdrawal,
 };
 use crate::register_store::{
     WorkRegisterCommitHold, WorkRegisterHeldStepOutcome, WorkRegisterHeldWork,
@@ -240,14 +256,24 @@ pub enum WorkRegisterHostAnswer {
 
 /// The host's answers one register input stands on, held across its
 /// commit.
-struct HeldAnswers<'a> {
-    facts: &'a dyn WorkRegisterHostFacts,
-    answers: &'a [WorkRegisterHostAnswer],
+struct HeldAnswers {
+    facts: Arc<dyn WorkRegisterHostFacts>,
+    answers: Vec<WorkRegisterHostAnswer>,
+    publication: Option<Arc<dyn WorkRegisterCommitHold>>,
 }
 
-impl WorkRegisterCommitHold for HeldAnswers<'_> {
+impl WorkRegisterCommitHold for HeldAnswers {
     fn commit_while_current(&self, commit: &mut dyn FnMut()) -> WorkOrderHoldAnswer {
-        self.facts.commit_while_current(self.answers, commit)
+        let Some(publication) = &self.publication else {
+            return self.facts.commit_while_current(&self.answers, commit);
+        };
+        // Hold both facts inside the same store write, even on a blocking
+        // store thread. A refusal by either leaves the key unconsumed.
+        let mut inner = None;
+        let outer = self.facts.commit_while_current(&self.answers, &mut || {
+            inner = Some(publication.commit_while_current(commit));
+        });
+        inner.unwrap_or(outer)
     }
 }
 
@@ -376,13 +402,35 @@ pub struct WorkInstructionOrigin {
     pub words: String,
 }
 
+impl WorkInstructionOrigin {
+    fn valid_metadata(&self) -> bool {
+        use crate::register::{WORK_REGISTER_REF_MAX_BYTES, canonical_text};
+        self.speaker.kind == WorkOwnerKind::Principal
+            && [
+                &self.speaker.id,
+                &self.channel,
+                &self.message_id,
+                &self.message_revision,
+            ]
+            .into_iter()
+            .all(|field| {
+                field.len() <= WORK_REGISTER_REF_MAX_BYTES
+                    && canonical_text(
+                        "instruction origin",
+                        field.clone(),
+                        WORK_REGISTER_REF_MAX_BYTES,
+                    )
+                    .is_ok()
+            })
+    }
+}
+
 impl WorkInstructionOriginRequest<'_> {
     fn resolve(
         &self,
         source: &dyn WorkInstructionSource,
         words: &str,
     ) -> Result<Option<WorkInstructionOrigin>, WorkInstructionCitationError> {
-        use crate::register::{WORK_REGISTER_REF_MAX_BYTES, canonical_text};
         use WorkInstructionCitationError::Unavailable;
         let Some(origin) = source.original_message(self) else {
             return Ok(None);
@@ -390,25 +438,9 @@ impl WorkInstructionOriginRequest<'_> {
         if &origin.session_id != self.session_id
             || &origin.instruction != self.instruction
             || origin.words != words
-            || origin.speaker.kind != WorkOwnerKind::Principal
+            || !origin.valid_metadata()
         {
             return Err(Unavailable);
-        }
-        for field in [
-            &origin.speaker.id,
-            &origin.channel,
-            &origin.message_id,
-            &origin.message_revision,
-        ] {
-            if field.len() > WORK_REGISTER_REF_MAX_BYTES {
-                return Err(Unavailable);
-            }
-            canonical_text(
-                "instruction origin",
-                field.clone(),
-                WORK_REGISTER_REF_MAX_BYTES,
-            )
-            .map_err(|_| Unavailable)?;
         }
         Ok(Some(origin))
     }
@@ -603,7 +635,7 @@ impl WorkInstructionCitation {
         WorkInstructionSpeaker::Unavailable
     }
 
-    /// The host principal who proposed the verified instruction.
+    /// The party that filed the proposal. The source speaker may differ.
     pub fn proposed_by(&self) -> &WorkActorRecord {
         &self.proposal.proposer
     }
@@ -886,7 +918,9 @@ pub struct WorkRegisterService {
     store: Arc<dyn WorkRegisterStore>,
     actor: Option<WorkActor>,
     host: Option<Arc<dyn WorkRegisterHostFacts>>,
+    always_hold: bool,
     instruction_reader: Option<Arc<dyn WorkInstructionReader>>,
+    member_publisher: Option<Arc<dyn WorkMemberInstructionPublisher>>,
 }
 
 impl WorkRegisterService {
@@ -898,7 +932,9 @@ impl WorkRegisterService {
             store,
             actor: None,
             host: None,
+            always_hold: false,
             instruction_reader: None,
+            member_publisher: None,
         }
     }
 
@@ -922,6 +958,17 @@ impl WorkRegisterService {
     #[must_use]
     pub fn with_host_facts(mut self, facts: Arc<dyn WorkRegisterHostFacts>) -> Self {
         self.host = Some(facts);
+        self
+    }
+
+    /// Require the host to fence every new commit, even when it relies
+    /// only on the caller's identity. The host must be installed and
+    /// willing to hold the caller's authorization with an empty answer list.
+    /// For a mob member, recheck the caller's seat before reading any
+    /// register record and include that seat in the host's commit hold.
+    #[must_use]
+    pub fn with_commit_fence(mut self) -> Self {
+        self.always_hold = true;
         self
     }
 
@@ -1214,6 +1261,7 @@ impl WorkRegisterService {
             .submit(
                 WorkRegisterRequest::new(key, input),
                 Some((session.id(), &instruction, origin.as_ref())),
+                None,
             )
             .await?)
     }
@@ -1223,7 +1271,7 @@ impl WorkRegisterService {
         &self,
         request: WorkRegisterRequest,
     ) -> Result<WorkRegisterOutcome, WorkRegisterError> {
-        self.submit(request, None).await
+        self.submit(request, None, None).await
     }
 
     async fn submit(
@@ -1234,8 +1282,12 @@ impl WorkRegisterService {
             &InstructionActiveRef,
             Option<&WorkInstructionOrigin>,
         )>,
+        publication: Option<Arc<dyn WorkRegisterCommitHold>>,
     ) -> Result<WorkRegisterOutcome, WorkRegisterError> {
         let actor = self.actor()?.clone();
+        if self.always_hold {
+            self.bound_seat_stands().await?;
+        }
         request.input.validate()?;
         let (realm_id, namespace) = self.scope()?;
         let digest = request
@@ -1364,6 +1416,57 @@ impl WorkRegisterService {
                 )
                 .await?
             }
+            WorkRegisterInput::Revoke {
+                responsibility,
+                expected_version,
+                ruling,
+                reason,
+            } => {
+                self.withdraw(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    &ruling,
+                    Withdrawal::Revoke,
+                    reason,
+                    now,
+                )
+                .await?
+            }
+            WorkRegisterInput::Spend {
+                responsibility,
+                expected_version,
+                ruling,
+                action_id,
+            } => {
+                self.withdraw(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    &ruling,
+                    Withdrawal::Spend,
+                    action_id,
+                    now,
+                )
+                .await?
+            }
+            WorkRegisterInput::Delete {
+                responsibility,
+                expected_version,
+                ruling,
+                reason,
+            } => {
+                self.withdraw(
+                    &actor,
+                    &responsibility,
+                    expected_version,
+                    &ruling,
+                    Withdrawal::Delete,
+                    reason,
+                    now,
+                )
+                .await?
+            }
             WorkRegisterInput::TakeOver {
                 work,
                 expected_version,
@@ -1408,26 +1511,52 @@ impl WorkRegisterService {
             rulings: writes.rulings,
             event,
         };
-        let outcome = if writes.held.is_empty() {
-            self.store.commit_step(commit, None).await
+        let mut answers = writes.held;
+        if publication.is_some() || (self.always_hold && actor.party().seat().is_some()) {
+            // The host must keep the same seat through a fenced input
+            // or publication. Open and takeover can already require it.
+            let seat = WorkRegisterHostAnswer::Seat {
+                key: actor
+                    .owner_key()
+                    .ok_or(WorkRegisterRefusal::AuthorityNotLive)?
+                    .clone(),
+                seat: actor
+                    .party()
+                    .seat()
+                    .ok_or(WorkRegisterRefusal::AuthorityNotLive)?,
+            };
+            if !answers.contains(&seat) {
+                answers.push(seat);
+            }
+        }
+        let hold = if answers.is_empty() && !self.always_hold {
+            None
         } else {
             let Some(host) = &self.host else {
                 return Err(WorkRegisterRefusal::AuthorityNotLive.into());
             };
-            let hold = HeldAnswers {
-                facts: host.as_ref(),
-                answers: &writes.held,
-            };
-            self.store.commit_step(commit, Some(&hold)).await
-        }
-        .map_err(|error| match error {
-            // A step can discover an affected item through a responsibility,
-            // proposal or ruling. Its id is not part of the caller's input.
-            WorkGraphError::NotFound { .. } => {
-                WorkRegisterError::from(WorkRegisterRefusal::ResponsibilityNotFound)
-            }
-            other => WorkRegisterError::from(other),
-        })?;
+            Some(Arc::new(HeldAnswers {
+                facts: Arc::clone(host),
+                answers,
+                publication,
+            }))
+        };
+        let outcome = self
+            .store
+            .commit_step_held(
+                commit,
+                hold.as_ref()
+                    .map(|answers| Arc::clone(answers) as Arc<dyn WorkRegisterCommitHold>),
+            )
+            .await
+            .map_err(|error| match error {
+                // A step can discover an affected item through a responsibility,
+                // proposal or ruling. Its id is not part of the caller's input.
+                WorkGraphError::NotFound { .. } => {
+                    WorkRegisterError::from(WorkRegisterRefusal::ResponsibilityNotFound)
+                }
+                other => WorkRegisterError::from(other),
+            })?;
         match outcome {
             WorkRegisterHeldStepOutcome::Step(WorkRegisterStepOutcome::Committed) => {
                 Ok(WorkRegisterOutcome::Committed { receipt })
@@ -1442,7 +1571,7 @@ impl WorkRegisterService {
                         // succession is evidence only for its exact predecessor
                         // and only if this register has not taken it already.
                         let held_successor = step == crate::WorkRegisterStep::TakeOver
-                            && writes.held.iter().any(|answer| matches!(answer,
+                            && hold.iter().flat_map(|held| &held.answers).any(|answer| matches!(answer,
                                 WorkRegisterHostAnswer::Succession { work, earlier, later, generation }
                                     if work == &stored.work && earlier == &stored.responsible
                                         && later == actor.party() && !taken_on(&stored, later, *generation)
@@ -1894,6 +2023,11 @@ impl WorkRegisterService {
                         .decision_grant(party, &responsibility.work, &scope)
                         .await
                     {
+                        WorkDecisionGrantAnswer::Granted(granted)
+                            if !granted.authorizes_party_at(party, now) =>
+                        {
+                            grant_fact = BindingGrant::NotGranted;
+                        }
                         WorkDecisionGrantAnswer::Granted(granted) => {
                             grant_fact = BindingGrant::Granted;
                             grant = Some(granted);
@@ -2164,26 +2298,14 @@ impl WorkRegisterService {
         Ok(writes)
     }
 
-    /// What a ruling names as the one it replaces, as that ruling's own
-    /// record answers the replacement: the fact, the ruling where it is
-    /// operative on `responsibility`, and whether `proposal` covers its
-    /// scope and affected work. `responsibility` is the one the caller
-    /// takes part in ([`Self::as_party`]): for a caller with no part the
-    /// named ruling is not read, and is none.
-    ///
-    /// The named ruling is looked up among the rulings of `responsibility`
-    /// and nowhere else. A ruling of another responsibility is no record
-    /// here: neither it nor its proposal is read, so a fault of a record
-    /// the input was not made on is never this input's answer.
-    async fn replaced_by(
+    /// Resolve only a local, visible ruling, under the caller's own
+    /// responsibility. Its original proposal must agree with the record.
+    async fn stored_ruling(
         &self,
-        earlier: Option<&WorkRulingId>,
         responsibility: Option<&WorkResponsibility>,
-        proposal: Option<&WorkProposal>,
-    ) -> Result<(Replaced, Option<WorkRuling>, bool), WorkRegisterError> {
-        let Some(earlier) = earlier else {
-            return Ok((Replaced::Nothing, None, false));
-        };
+        id: &WorkRulingId,
+    ) -> Result<(register_lifecycle::RulingMachineState, Option<WorkRuling>), WorkRegisterError>
+    {
         let (realm_id, namespace) = self.scope()?;
         let ruling = match responsibility {
             Some(responsibility) => self
@@ -2191,7 +2313,7 @@ impl WorkRegisterService {
                 .rulings_of(&realm_id, &namespace, &responsibility.id)
                 .await?
                 .into_iter()
-                .find(|ruling| &ruling.id == earlier),
+                .find(|ruling| &ruling.id == id && ruling.responsibility == responsibility.id),
             None => None,
         };
         let ruling = match ruling {
@@ -2214,6 +2336,158 @@ impl WorkRegisterService {
             }
             None => register_lifecycle::absent(),
         };
+        Ok((state, ruling))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn withdraw(
+        &self,
+        actor: &WorkActor,
+        id: &WorkResponsibilityId,
+        expected_version: u64,
+        ruling_id: &WorkRulingId,
+        action: Withdrawal,
+        detail: String,
+        now: DateTime<Utc>,
+    ) -> Result<Writes, WorkRegisterError> {
+        self.bound_seat_stands().await?;
+        let stored = self.taken_part_in(id, actor).await?;
+        let current = stored.as_ref().map_or(0, |stored| stored.version);
+        let (state, ruling) = self.stored_ruling(stored.as_ref(), ruling_id).await?;
+        let decider = actor.record();
+        let facts = |grant| RulingInput::Withdraw {
+            actor: register_lifecycle::ruling_relation_of(stored.as_ref(), Some(actor.party())),
+            expected_version,
+            responsibility_version: current,
+            original_decider: ruling.as_ref().is_some_and(|r| r.decider == decider),
+            scope_within_binding: stored
+                .as_ref()
+                .and_then(|r| r.decider.as_ref())
+                .zip(ruling.as_ref())
+                .is_some_and(|(binding, r)| binding.scope.covers(&r.scope)),
+            action,
+            spendable: ruling.as_ref().is_some_and(|r| r.can_spend_at(now)),
+            grant,
+        };
+        let mut answer = register_lifecycle::apply(&state, facts(GrantAnswer::NotAsked))?;
+        let mut held_grant = None;
+        if answer == RulingAnswer::Facts(FactsNeeded::DecisionGrant) {
+            let (Some(responsibility), Some(ruling)) = (&stored, &ruling) else {
+                return Err(register_lifecycle::fault(
+                    "grant requested for an absent ruling",
+                ));
+            };
+            let host_answer = match &self.host {
+                Some(host) => {
+                    host.decision_grant(actor.party(), &responsibility.work, &ruling.scope)
+                        .await
+                }
+                None => WorkDecisionGrantAnswer::NotGranted,
+            };
+            let grant = match host_answer {
+                WorkDecisionGrantAnswer::Granted(grant)
+                    if grant.authorizes_decider_at(&decider, now)
+                        && grant.covers_prior(&decider, ruling) =>
+                {
+                    held_grant = Some(grant);
+                    GrantAnswer::Granted
+                }
+                WorkDecisionGrantAnswer::NotKnown => GrantAnswer::NotKnown,
+                _ => GrantAnswer::NotGranted,
+            };
+            answer = register_lifecycle::apply(&state, facts(grant))?;
+        }
+        let to = match answer {
+            RulingAnswer::Moved {
+                to,
+                replaced: false,
+            } => to,
+            RulingAnswer::Refused(refused) => {
+                return Err(register_lifecycle::refusal(refused, expected_version, current).into());
+            }
+            other => return Err(register_lifecycle::unexpected(other, "a withdrawal")),
+        };
+        let (Some(mut responsibility), Some(mut ruling), Some(grant)) =
+            (stored, ruling, held_grant)
+        else {
+            return Err(register_lifecycle::fault(
+                "withdrawal admitted without the ruling or grant",
+            ));
+        };
+        let version = register_lifecycle::version_after_proposal_step(&responsibility)?;
+        responsibility.version = version;
+        responsibility.updated_at = now;
+        let held = WorkRegisterHostAnswer::Grant {
+            party: actor.party().clone(),
+            work: responsibility.work.clone(),
+            scope: ruling.scope.clone(),
+            grant: grant.clone(),
+        };
+        match (action, to) {
+            (Withdrawal::Revoke, RulingPhase::Revoked)
+            | (Withdrawal::Delete, RulingPhase::Deleted) => {
+                let record = WorkRulingRevocation {
+                    actor: decider,
+                    grant,
+                    at: now,
+                    responsibility_version: version,
+                    reason: detail,
+                };
+                if to == RulingPhase::Deleted {
+                    ruling.state = WorkRulingState::Deleted;
+                    ruling.deletion = Some(record);
+                } else {
+                    ruling.state = WorkRulingState::Revoked;
+                    ruling.revocation = Some(record);
+                }
+            }
+            (Withdrawal::Spend, RulingPhase::Spent) => {
+                ruling.state = WorkRulingState::Spent;
+                ruling.spend = Some(WorkRulingSpend {
+                    actor: decider,
+                    grant,
+                    at: now,
+                    responsibility_version: version,
+                    action_id: detail,
+                });
+            }
+            _ => return Err(register_lifecycle::unexpected(answer, "a withdrawal")),
+        }
+        let mut writes = Writes::of(responsibility, Some(expected_version));
+        writes.proposal_id = Some(ruling.proposal.clone());
+        writes.ruling_id = Some(ruling.id.clone());
+        if let (Some(key), Some(seat)) = (actor.owner_key(), actor.party().seat()) {
+            writes.held.push(WorkRegisterHostAnswer::Seat {
+                key: key.clone(),
+                seat,
+            });
+        }
+        writes.held.push(held);
+        writes.rulings.push(ruling);
+        Ok(writes)
+    }
+
+    /// What a ruling names as the one it replaces, as that ruling's own
+    /// record answers the replacement: the fact, the ruling where it is
+    /// operative on `responsibility`, and whether `proposal` covers its
+    /// scope and affected work. `responsibility` is the one the caller
+    /// takes part in ([`Self::as_party`]): for a caller with no part the
+    /// named ruling is not read, and is none.
+    ///
+    /// The named ruling is looked up among the rulings of `responsibility`
+    /// and nowhere else. A ruling of another responsibility is no record
+    /// here: neither it nor its proposal is read, so a fault of a record
+    /// the input was not made on is never this input's answer.
+    async fn replaced_by(
+        &self,
+        earlier: Option<&WorkRulingId>,
+        responsibility: Option<&WorkResponsibility>,
+        proposal: Option<&WorkProposal>,
+    ) -> Result<(Replaced, Option<WorkRuling>, bool), WorkRegisterError> {
+        let Some(earlier) = earlier else {
+            return Ok((Replaced::Nothing, None, false));
+        };
+        let (state, ruling) = self.stored_ruling(responsibility, earlier).await?;
         // True for every ruling found: it was looked up under this
         // responsibility. The fact is stated all the same, so the machine's
         // answer does not rest on how the record was looked up.
@@ -2311,9 +2585,22 @@ impl WorkRegisterService {
                     "the ruling lifecycle asked for a grant with no host, responsibility or proposal",
                 ));
             };
-            let host_answer = host
+            // A host answer must cover this actor and the entire subject
+            // being replaced. An unqualified grant cannot shed prior terms.
+            let host_answer = match host
                 .decision_grant(actor.party(), &responsibility.work, &proposal.scope)
-                .await;
+                .await
+            {
+                WorkDecisionGrantAnswer::Granted(grant)
+                    if !grant.authorizes_decider_at(&actor.record(), now)
+                        || replaced
+                            .as_ref()
+                            .is_some_and(|old| !grant.covers_prior(&actor.record(), old)) =>
+                {
+                    WorkDecisionGrantAnswer::NotGranted
+                }
+                answer => answer,
+            };
             answer = register_lifecycle::apply(
                 &state,
                 facts(register_lifecycle::grant_fact(&host_answer)),
@@ -2360,6 +2647,9 @@ impl WorkRegisterService {
             superseded_by: None,
             state: WorkRulingState::Operative,
             ruled_at: now,
+            revocation: None,
+            spend: None,
+            deletion: None,
         };
         proposal.state = WorkProposalState::Ruled;
         proposal.ruling = Some(ruling.id.clone());
@@ -3010,7 +3300,7 @@ impl WorkRegisterService {
             .instruction_proposal(responsibility, proposal_id, discovered)
             .await?;
         // The source owner answers for the current reader, never the
-        // recorded proposer or decider. Only a time-limited source
+        // recorded proposer or decider. A time-limited source or ruling
         // requires a further clock read under this guard.
         let (realm, namespace) = self.scope()?;
         let session = source
@@ -3077,18 +3367,27 @@ impl WorkRegisterService {
             WorkInstructionValidity::Withdrawn => {
                 return Err(WorkInstructionCitationError::Withdrawn);
             }
-            WorkInstructionValidity::Until(deadline) => {
-                let now = self
-                    .store
-                    .register_time_utc()
-                    .await
-                    .map_err(WorkRegisterError::from)?;
-                if now >= deadline {
-                    return Err(WorkInstructionCitationError::Expired);
-                }
-                Some(deadline)
-            }
+            WorkInstructionValidity::Until(deadline) => Some(deadline),
         };
+        let expires_at = expires_at
+            .into_iter()
+            .chain(
+                approval
+                    .grant
+                    .terms()
+                    .and_then(crate::WorkDecisionTerms::deadline),
+            )
+            .min();
+        if let Some(deadline) = expires_at {
+            let now = self
+                .store
+                .register_time_utc()
+                .await
+                .map_err(WorkRegisterError::from)?;
+            if now >= deadline {
+                return Err(WorkInstructionCitationError::Expired);
+            }
+        }
         Ok((
             WorkInstructionCitation {
                 session_id: session.id().clone(),
@@ -3272,9 +3571,6 @@ impl WorkRegisterService {
         for row in &rulings {
             related.extend(ruling_work(&row.ruling).cloned());
         }
-        let (operative, superseded) = rulings
-            .into_iter()
-            .partition(|read| read.ruling.state == WorkRulingState::Operative);
         let proposals = self
             .store
             .proposals_of(&realm_id, &namespace, &responsibility.id)
@@ -3287,7 +3583,12 @@ impl WorkRegisterService {
         let recorded = if let Some(id) = lookup
             && let Some(proposal) = proposals.iter().find(|p| &p.id == id)
             && proposal.responsibility == responsibility.id
-            && host_proposal(proposal)
+            // A member can file an attested source too. Its admission
+            // belongs to the actual filer. Only a matching origin digest
+            // establishes linkage, never a role or a textual match.
+            && (host_proposal(proposal)
+                || (proposal.proposer.source == WorkActorSource::MobMember
+                    && proposal.proposer.party.seat().is_some()))
         {
             self.store
                 .proposal_commitment(
@@ -3298,6 +3599,22 @@ impl WorkRegisterService {
                     id,
                 )
                 .await?
+        } else {
+            None
+        };
+        // Read one effective instant for all timed rulings. Do this
+        // before the final version, audience and seat checks, and keep
+        // untimed snapshots independent of clock availability.
+        let observed_at = if rulings.iter().any(|row| {
+            row.ruling.state == WorkRulingState::Operative
+                && row
+                    .ruling
+                    .grant
+                    .terms()
+                    .and_then(crate::WorkDecisionTerms::deadline)
+                    .is_some()
+        }) {
+            Some(self.store.register_time_utc().await?)
         } else {
             None
         };
@@ -3313,6 +3630,36 @@ impl WorkRegisterService {
             )
             .into());
         }
+        // Preserve each original ruling for exact-ID history.
+        let mut operative = Vec::new();
+        let mut superseded = Vec::new();
+        let mut lapsed = Vec::new();
+        let mut revoked = Vec::new();
+        let mut spent = Vec::new();
+        let mut deleted = Vec::new();
+        for row in rulings {
+            register_lifecycle::ruling_phase(&row.ruling)?;
+            match row.ruling.state {
+                WorkRulingState::Operative => {
+                    if !row
+                        .ruling
+                        .grant
+                        .authorizes_decider_at(&row.ruling.decider, row.ruling.ruled_at)
+                    {
+                        return Err(register_lifecycle::fault("invalid decision authority"));
+                    }
+                    if observed_at.is_some_and(|now| row.ruling.expired_at(now)) {
+                        lapsed.push(row);
+                    } else {
+                        operative.push(row);
+                    }
+                }
+                WorkRulingState::Superseded => superseded.push(row),
+                WorkRulingState::Revoked => revoked.push(row),
+                WorkRulingState::Spent => spent.push(row),
+                WorkRulingState::Deleted => deleted.push(row),
+            }
+        }
         Ok((
             WorkRegisterReadback {
                 responsibility,
@@ -3320,6 +3667,10 @@ impl WorkRegisterService {
                 delegated,
                 operative,
                 superseded,
+                lapsed,
+                revoked,
+                spent,
+                deleted,
                 proposals,
             },
             recorded,

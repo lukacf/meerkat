@@ -10257,7 +10257,7 @@ impl PreparedServiceActorTransaction {
     pub(super) async fn prepare_and_commit_runtime_attachment_and_operation_owned(
         self,
         adapter: Arc<MeerkatMachine>,
-        workgraph_service: Option<meerkat::WorkGraphService>,
+        workgraph_service: Option<MemberTurnWorkGraph>,
         runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
         missing_live_revival: bool,
         prepared_operation: super::ops_adapter::PreparedMemberProvisionOperation,
@@ -11725,7 +11725,7 @@ pub(super) async fn prepare_prepared_runtime_session_state(
     actor_witness: meerkat_session::LiveSessionActorWitness,
     session_service: Arc<dyn MobSessionService>,
     adapter: Arc<MeerkatMachine>,
-    workgraph_service: Option<meerkat::WorkGraphService>,
+    workgraph_service: Option<MemberTurnWorkGraph>,
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
     boundary: &mut RuntimeTurnFinalizationBoundaryLease,
     teardowns: &mut PendingAttachmentTeardowns,
@@ -14518,11 +14518,19 @@ impl meerkat_core::lifecycle::CoreExecutorTranscriptNoticeHandle for MobTranscri
     }
 }
 
+/// Local executor wiring. Only the member's own attachment receives its
+/// selector. Host sessions and replacement attachments inherit no selection.
+#[cfg(feature = "runtime-adapter")]
+pub(super) struct MemberTurnWorkGraph {
+    service: meerkat::WorkGraphService,
+    digest: Option<Box<crate::work_register_host::MemberDecisionDigest>>,
+}
+
 #[cfg(feature = "runtime-adapter")]
 pub(super) struct MobSessionRuntimeExecutor {
     session_service: Arc<dyn MobSessionService>,
     runtime_adapter: Arc<MeerkatMachine>,
-    workgraph_service: Option<meerkat::WorkGraphService>,
+    workgraph_service: Option<MemberTurnWorkGraph>,
     bridge_session_id: SessionId,
     state: Arc<RuntimeSessionState>,
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
@@ -14535,7 +14543,7 @@ impl MobSessionRuntimeExecutor {
     pub(super) fn new(
         session_service: Arc<dyn MobSessionService>,
         runtime_adapter: Arc<MeerkatMachine>,
-        workgraph_service: Option<meerkat::WorkGraphService>,
+        workgraph_service: Option<MemberTurnWorkGraph>,
         bridge_session_id: SessionId,
         state: Arc<RuntimeSessionState>,
         runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
@@ -15197,7 +15205,8 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
         let first_dispatch = self.stated_first_dispatch.take_for(&run_id);
         // Re-read membership at dispatch from the executor's own session,
         // not from the queued projection or the writer that triggered it.
-        let member_reader = match self.workgraph_service.as_ref() {
+        let scoped_graph = self.workgraph_service.as_ref().map(|g| &g.service);
+        let member_reader = match scoped_graph {
             Some(service) if service.audience_membership_installed() => Some(
                 service
                     .for_session_caller(&self.bridge_session_id)
@@ -15208,7 +15217,7 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
             ),
             _ => None,
         };
-        let workgraph = member_reader.as_ref().or(self.workgraph_service.as_ref());
+        let workgraph = member_reader.as_ref().or(scoped_graph);
         let attention_checked = meerkat::surface::validate_workgraph_attention_turn_overlay(
             workgraph,
             primitive
@@ -15290,6 +15299,27 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
             llm_identity_application.resolve_success(Some(report.new_identity));
         } else {
             llm_identity_application.resolve_success(None);
+        }
+
+        // Select at receipt, after any queued wait and reconfiguration.
+        // The turn's foreground requests keep the digest across compaction.
+        // No input, session, summary or replacement attachment stores it.
+        if let Some(graph) = &self.workgraph_service
+            && let Some(digest) = &graph.digest
+            && let Some(input) =
+                meerkat::surface::fresh_instruction_input(first_dispatch, &primitive)
+            && let Some(reference) = digest
+                .current(&graph.service, &self.bridge_session_id, input)
+                .await
+        {
+            let contexts = &mut req
+                .runtime
+                .turn_metadata
+                .get_or_insert_with(Default::default)
+                .request_only_context;
+            if !contexts.contains(&reference) {
+                contexts.push(reference);
+            }
         }
 
         let applied = self
@@ -15525,6 +15555,31 @@ impl SessionBackend {
         // A held setup's bound, checked after each unbounded step below and
         // before the next effect.
         let held_bound = req.held_bound.take();
+        // The provision owns the seat witness even when the member has
+        // no WorkGraph tools. A build without a complete witness selects
+        // nothing, regardless of any actor on the host's graph.
+        #[cfg(feature = "runtime-adapter")]
+        let digest = backend
+            .member_work_register_tools
+            .get()
+            .and_then(|register| {
+                register.select.as_ref()?;
+                let build = req.create_session.build.as_ref()?;
+                let binding = build.mob_member_binding.as_ref()?;
+                let key = crate::lower_agent_identity_owner_key(
+                    &crate::MobId::from(binding.mob_id.as_str()),
+                    &crate::AgentIdentity::from(binding.member.as_str()),
+                )
+                .ok()?;
+                let seat = meerkat::WorkMemberSeat::new(
+                    build.mob_incarnation?.incarnation(),
+                    req.member_generation?.get(),
+                );
+                Some(Box::new(crate::work_register_host::MemberDecisionDigest {
+                    actor: meerkat::WorkActor::mob_member(key, seat).ok()?,
+                    register: register.clone(),
+                }))
+            });
         // Members build in the mob realm, and the factory refuses WorkGraph
         // tools whose namespace grant names any other realm. The host's
         // default dispatcher is scoped to the host realm, so every member
@@ -15567,7 +15622,10 @@ impl SessionBackend {
                 backend
                     .member_work_order_tools
                     .load(std::sync::atomic::Ordering::Acquire),
-                backend.member_work_register_tools.get(),
+                backend
+                    .member_work_register_tools
+                    .get()
+                    .filter(|r| r.offer_tools),
             ));
         }
         // Every member build carries its external tools inside this runtime's
@@ -16229,6 +16287,7 @@ impl SessionBackend {
         }
         Ok(ProvisionFinish {
             backend: backend.clone(),
+            digest,
             created_bridge_session_id,
             pre_registered: pre_registered_bridge_session_id.is_some(),
             reviving_retired_session,
@@ -16279,6 +16338,7 @@ impl SessionBackend {
 #[cfg(feature = "runtime-adapter")]
 struct ProvisionFinish {
     backend: SessionBackend,
+    digest: Option<Box<crate::work_register_host::MemberDecisionDigest>>,
     created_bridge_session_id: SessionId,
     pre_registered: bool,
     reviving_retired_session: bool,
@@ -16310,6 +16370,7 @@ impl ProvisionFinish {
     async fn finish(self) -> Result<MemberSpawnReceipt, MobError> {
         let ProvisionFinish {
             backend,
+            digest,
             created_bridge_session_id,
             pre_registered,
             reviving_retired_session,
@@ -16516,7 +16577,10 @@ impl ProvisionFinish {
                 let (committed_state, exact_committed_operation, transaction) = transaction
                     .prepare_and_commit_runtime_attachment_and_operation_owned(
                         Arc::clone(adapter),
-                        backend.workgraph_service.clone(),
+                        backend.workgraph_service.clone().map(|service| MemberTurnWorkGraph {
+                            service,
+                            digest,
+                        }),
                         Arc::clone(&backend.runtime_sessions),
                         missing_live_revival,
                         prepared_operation,

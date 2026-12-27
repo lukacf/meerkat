@@ -37,12 +37,96 @@ them.
 
 ### Breaking
 
+- Rust hosts matching `WorkRegisterToolContract` exhaustively must handle
+  `Revoke`, `Spend` and `Delete`. Hosts that opt in to register tools can
+  restrict each operation by tool name.
+
+- **Rust hosts matching the ruling lifecycle.** Update exhaustive matches in
+  `meerkat_machine_schema::catalog::dsl::work_ruling_lifecycle` and
+  `meerkat_machine_kernels::generated::work_ruling_lifecycle`.
+  - `WorkRulingLifecyclePhase` and `Phase` gain `Revoked`, `Spent` and
+    `Deleted`. Only `Deleted` is terminal. A superseded, revoked or spent
+    ruling still allows soft deletion.
+  - `WorkRulingLifecycleInput`, `WorkRulingLifecycleInputVariant`, `Input`
+    and `InputKind` gain `Withdraw`. Its `WorkRulingWithdrawal` action
+    distinguishes `Revoke`, `Spend` and `Delete`.
+  - The new `TransitionId` variants change implicit discriminants of
+    `TransitionId::*` from `ProposeNoPartAbsent` onward. Rebuild numeric
+    tables using the new schema. The additions by input are listed below.
+    - `ProposeUnboundRevoked`, `ProposeUnboundSpent`, `ProposeUnboundDeleted`,
+      `ProposeNoPartRevoked`, `ProposeNoPartSpent`, `ProposeNoPartDeleted`,
+      `ProposeStaleRevoked`, `ProposeStaleSpent`, `ProposeStaleDeleted`,
+      `ProposeOnExistingRevoked`, `ProposeOnExistingSpent`,
+      `ProposeOnExistingDeleted`.
+    - `AnswerUnboundRevoked`, `AnswerUnboundSpent`, `AnswerUnboundDeleted`,
+      `AnswerNoPartRevoked`, `AnswerNoPartSpent`, `AnswerNoPartDeleted`,
+      `AnswerStaleRevoked`, `AnswerStaleSpent`, `AnswerStaleDeleted`,
+      `AnswerNotOpenRevoked`, `AnswerNotOpenSpent`, `AnswerNotOpenDeleted`.
+    - `RuleUnboundRevoked`, `RuleUnboundSpent`, `RuleUnboundDeleted`,
+      `RuleNoPartRevoked`, `RuleNoPartSpent`, `RuleNoPartDeleted`,
+      `RuleNotDeciderRevoked`, `RuleNotDeciderSpent`, `RuleNotDeciderDeleted`,
+      `RuleStaleRevoked`, `RuleStaleSpent`, `RuleStaleDeleted`,
+      `RuleNotOpenRevoked`, `RuleNotOpenSpent`, `RuleNotOpenDeleted`.
+    - `SupersedeNotOperativeRevoked`, `SupersedeNotOperativeSpent`,
+      `SupersedeNotOperativeDeleted`.
+    - `WithdrawUnboundAbsent`, `WithdrawUnboundProposed`, `WithdrawUnboundRuled`,
+      `WithdrawUnboundSuperseded`, `WithdrawUnboundRevoked`,
+      `WithdrawUnboundSpent`, `WithdrawUnboundDeleted`, `WithdrawNoPartAbsent`,
+      `WithdrawNoPartProposed`, `WithdrawNoPartRuled`, `WithdrawNoPartSuperseded`,
+      `WithdrawNoPartRevoked`, `WithdrawNoPartSpent`, `WithdrawNoPartDeleted`,
+      `WithdrawNotDeciderAbsent`, `WithdrawNotDeciderProposed`,
+      `WithdrawNotDeciderRuled`, `WithdrawNotDeciderSuperseded`,
+      `WithdrawNotDeciderRevoked`, `WithdrawNotDeciderSpent`,
+      `WithdrawNotDeciderDeleted`, `WithdrawStaleAbsent`, `WithdrawStaleProposed`,
+      `WithdrawStaleRuled`, `WithdrawStaleSuperseded`, `WithdrawStaleRevoked`,
+      `WithdrawStaleSpent`, `WithdrawStaleDeleted`, `WithdrawNotOperativeAbsent`,
+      `WithdrawNotOperativeProposed`, `WithdrawNotOperativeDeleted`,
+      `WithdrawAnotherDecidersRulingRuled`,
+      `WithdrawAnotherDecidersRulingSuperseded`,
+      `WithdrawAnotherDecidersRulingRevoked`, `WithdrawAnotherDecidersRulingSpent`,
+      `WithdrawOutsideScopeRuled`, `WithdrawOutsideScopeSuperseded`,
+      `WithdrawOutsideScopeRevoked`, `WithdrawOutsideScopeSpent`,
+      `WithdrawHistoricalSuperseded`, `WithdrawHistoricalRevoked`,
+      `WithdrawHistoricalSpent`, `SpendUnavailable`, `WithdrawNeedsGrant`,
+      `DeleteNeedsGrantSuperseded`, `DeleteNeedsGrantRevoked`,
+      `DeleteNeedsGrantSpent`, `WithdrawNotGranted`, `DeleteNotGrantedSuperseded`,
+      `DeleteNotGrantedRevoked`, `DeleteNotGrantedSpent`, `WithdrawGrantNotKnown`,
+      `DeleteGrantNotKnownSuperseded`, `DeleteGrantNotKnownRevoked`,
+      `DeleteGrantNotKnownSpent`, `Revoke`, `Spend`, `Delete`.
+
+- Rust hosts matching `WorkGraphRestRoute` exhaustively must handle
+  `WorkGraphRestRoute::RegisterInput` in `meerkat-workgraph`, also
+  re-exported by `meerkat`. Only authorize this route for authenticated
+  participants allowed to file an input.
+
 - Rust callers that match errors exhaustively must handle two new variants,
   `SurfaceSessionRecoveryError::RestoreRejected` in `meerkat-core` and
   `BuildAgentError::SessionRestore` in `meerkat`. Each carries a
   `SessionRestoreRecord`. Use `SessionError::restore_rejected(record)`
   to return the structured error. Do not substitute default settings or
   retry the unchanged session.
+
+### Added
+
+- A decision can specify a lasting subject, a single use or standing
+  duration, and a deadline for review. The actor-bound register now
+  exports pages of local history. A host can link an exact revision of an
+  instruction, durable approval, memory or schedule to its ruling.
+- Durable gateways check a separate writer witness before using the
+  register. Keep the witness independent of database backups. See the
+  [upgrade guide](docs/guides/upgrading.mdx) for recovery steps.
+- Hosts can accept keyed register inputs over authenticated TCP JSON-RPC
+  and REST. The Python and TypeScript SDKs expose `workgraph/register/input`.
+  Shared readers and stock servers retain read-only access where configured.
+  Hosts still control decision grants and succession.
+- The original decider can revoke a ruling, record the one use of an
+  approval or soft-delete a ruling while preserving history. Upgrade
+  readers before using `revoke`, `spend` and `delete` so they recognize
+  the `revoked`, `spent` and `deleted` ruling states.
+- Members with a live grant can use `workgraph_register_revoke`,
+  `workgraph_register_spend` and `workgraph_register_delete` on their own
+  rulings through the opt-in register tools. All three are deferred in
+  adaptive catalogs and require the current responsibility version.
 
 ### Fixed
 

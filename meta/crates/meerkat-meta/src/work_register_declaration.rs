@@ -127,7 +127,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 use meerkat::{
-    WorkDecisionScope, WorkDecisionTopic, WorkDeclaration, WorkDeclaredContent,
+    WorkDecisionScope, WorkDecisionTerms, WorkDecisionTopic, WorkDeclaration, WorkDeclaredContent,
     WorkDeclaredDeclareAnswer, WorkDeclaredGrant, WorkDeclaredImage, WorkDeclaredMobStanding,
     WorkDeclaredRecord, WorkDeclaredRecordAnswer, WorkDeclaredRecordRead,
     WorkDeclaredReleaseAnswer, WorkDeclaredRow, WorkDeclaredRows, WorkDeclaredRowsFault,
@@ -258,6 +258,10 @@ pub(crate) struct StoredGrant {
     pub(crate) work: String,
     /// What the member may decide about.
     pub(crate) topics: Vec<String>,
+    /// Absent on legacy grants. The document roundtrip rejects any
+    /// member an older reader cannot preserve, including these terms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terms: Option<Box<WorkDecisionTerms>>,
     /// When it was declared (RFC 3339, UTC).
     pub(crate) declared_at: String,
 }
@@ -457,6 +461,10 @@ impl StoredGrant {
         let holder =
             WorkOrderParty::mob_member(key, self.seat.seat()).map_err(|e| e.to_string())?;
         let grant = WorkDeclaredGrant::new(name, holder, work, scope).map_err(|e| e.to_string())?;
+        let grant = match self.terms.as_deref() {
+            Some(terms) => grant.with_terms(terms.clone()).map_err(|e| e.to_string())?,
+            None => grant,
+        };
         Ok(WorkDeclaredRow::new(
             WorkDeclaredContent::Grant(grant),
             self.generation,
@@ -657,6 +665,36 @@ pub(crate) struct GrantRequest {
     pub(crate) member: String,
     pub(crate) work: String,
     pub(crate) topics: Vec<String>,
+    pub(crate) terms: Option<WorkDecisionTerms>,
+}
+
+impl GrantRequest {
+    /// Read the original topic list or a restricted grant. Check the
+    /// entire object because serde can ignore fields on unit variants
+    /// such as a delegation end attached to an agent convention.
+    pub(crate) fn parse_scope(
+        scope: &serde_json::Value,
+    ) -> Result<(Vec<String>, Option<WorkDecisionTerms>), String> {
+        #[derive(Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct RestrictedScope {
+            topics: Vec<String>,
+            terms: WorkDecisionTerms,
+        }
+
+        if scope.is_array() {
+            let topics = serde_json::from_value::<Vec<String>>(scope.clone())
+                .map_err(|_| "scope holds a topic that is no string".to_string())?;
+            return Ok((topics, None));
+        }
+        let restricted = serde_json::from_value::<RestrictedScope>(scope.clone())
+            .map_err(|error| format!("invalid grant scope ({error})"))?;
+        let written = serde_json::to_value(&restricted).map_err(|error| error.to_string())?;
+        if let Some(extra) = not_written(scope, &written, "scope") {
+            return Err(extra);
+        }
+        Ok((restricted.topics, Some(restricted.terms)))
+    }
 }
 
 /// What an operator records: the member `later_member` of the request's
@@ -1893,19 +1931,51 @@ impl Inner {
             )));
         }
         let invalid = DeclarationRefusal::Invalid;
-        let declaration = WorkDeclaration::grant(
-            WorkGrantRef::new(request.name.clone()).map_err(|e| invalid(e.to_string()))?,
-            member_key(mob.mob_id(), &request.member).map_err(invalid)?,
-            WorkItemId::new(request.work.clone()).map_err(|e| invalid(e.to_string()))?,
-            scope_of(&request.topics).map_err(invalid)?,
-        )
-        .map_err(|e| invalid(e.to_string()))?;
+        let name = WorkGrantRef::new(request.name.clone()).map_err(|e| invalid(e.to_string()))?;
+        let member = member_key(mob.mob_id(), &request.member).map_err(invalid)?;
+        let work = WorkItemId::new(request.work.clone()).map_err(|e| invalid(e.to_string()))?;
+        let scope = scope_of(&request.topics).map_err(invalid)?;
+        let mut declaration =
+            WorkDeclaration::grant(name.clone(), member.clone(), work.clone(), scope.clone())
+                .map_err(|e| invalid(e.to_string()))?;
+        if let Some(terms) = &request.terms {
+            declaration = declaration
+                .with_terms(terms.clone())
+                .map_err(|e| invalid(e.to_string()))?;
+        }
 
         let mut run = self.run.lock().await;
         run.hold_writer(mob)?;
         let entered = self.enter(&mut run, Some(&Load::of(mob))).await?;
         let facts = mob.work_register_host_facts();
         let seat_now = facts.seat_now(declaration.member());
+        // Check fresh requests under the writer lock. Reading an old row
+        // after its deadline remains legal and confers no authority.
+        if request
+            .terms
+            .as_ref()
+            .and_then(WorkDecisionTerms::deadline)
+            .is_some_and(|end| chrono::Utc::now() >= end)
+        {
+            return Err(invalid("decision terms have expired".into()));
+        }
+        if let meerkat::WorkRegisterSeatAnswer::Seated(seat) = &seat_now {
+            let holder =
+                WorkOrderParty::mob_member(member, *seat).map_err(|e| invalid(e.to_string()))?;
+            let mut incoming = WorkDeclaredGrant::new(name, holder, work, scope)
+                .map_err(|e| invalid(e.to_string()))?;
+            if let Some(terms) = &request.terms {
+                incoming = incoming
+                    .with_terms(terms.clone())
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+            if entered.rows.iter().any(|(_, row)| {
+                matches!(&row.content,
+                WorkDeclaredContent::Grant(other) if incoming.conflicts_with(other))
+            }) {
+                return Err(invalid("overlapping member grants with decision terms require withdrawal of the prior grant".into()));
+            }
+        }
         let slot_seat_ended = Self::slot_seat_ended(&run, &facts, &declaration)?;
         let answer = run
             .rows
@@ -1952,6 +2022,7 @@ impl Inner {
                         .topics()
                         .map(|topic| topic.as_str().to_string())
                         .collect(),
+                    terms: made.terms().cloned().map(Box::new),
                     declared_at: now(),
                 };
                 let made = StoredRow::Grant(stored.clone());
@@ -2264,6 +2335,9 @@ fn standing_at_the_door(facts: &MobWorkRegisterHostFacts, row: &WorkDeclaredRow)
         MobWorkDeclaredRowStanding::NotInForce(MobWorkDeclaredRowNotInForce::CandidateLaunch) => {
             Standing::NotInForce("candidate_launch")
         }
+        MobWorkDeclaredRowStanding::NotInForce(MobWorkDeclaredRowNotInForce::Expired) => {
+            Standing::NotInForce("expired")
+        }
         MobWorkDeclaredRowStanding::NotInForce(MobWorkDeclaredRowNotInForce::Used) => {
             Standing::NotInForce("used")
         }
@@ -2308,6 +2382,7 @@ mod tests {
                 seat: seat(1),
                 work: "item-1".to_string(),
                 topics: vec!["budget".to_string(), "scope".to_string()],
+                terms: None,
                 declared_at: "2026-12-01T00:00:00.000Z".to_string(),
             }],
             successions: vec![StoredSuccession {
@@ -2326,6 +2401,53 @@ mod tests {
                 recorded_at: "2026-12-01T00:00:00.000Z".to_string(),
             }],
         }
+    }
+
+    #[test]
+    fn a_misplaced_delegation_end_cannot_be_lost_from_a_convention() {
+        let mut scope = serde_json::json!({
+            "topics":["pricing"],
+            "terms":{
+                "authority":{"kind":"agent_convention"},
+                "subject":{"kind":"topic","id":"pricing"},
+                "duration":"standing",
+                "review_at":"2099-01-01T00:00:00Z"
+            }
+        });
+        assert!(GrantRequest::parse_scope(&scope).is_ok());
+        scope["terms"]["authority"]["grant_ends_at"] = serde_json::json!("2030-01-01T00:00:00Z");
+        assert!(GrantRequest::parse_scope(&scope).is_err());
+    }
+
+    #[test]
+    fn historical_terms_remain_readable_and_a_reader_that_drops_them_refuses_the_record() {
+        let mut document = a_document();
+        let bare = serde_json::to_value(&document).expect("bare grant");
+        assert!(bare["grants"][0].get("terms").is_none());
+        let terms = serde_json::from_value::<WorkDecisionTerms>(serde_json::json!({
+            "authority":{"kind":"agent_convention"},
+            "subject":{"kind":"topic","id":"budget"},
+            "duration":"standing",
+            "review_at":"2020-01-01T00:00:00Z"
+        }))
+        .expect("finite convention");
+        document.grants[0].terms = Some(Box::new(terms.clone()));
+        let text = encode(&document).expect("record");
+        let restored = decode(&text).expect("read");
+        let row = restored.grants[0].row().expect("historical row");
+        let WorkDeclaredContent::Grant(grant) = row.content else {
+            panic!("grant");
+        };
+        assert_eq!(grant.terms(), Some(&terms));
+        let read = serde_json::from_str(&text).expect("document");
+        assert!(
+            not_written(&read, &bare, "")
+                .expect("unknown member")
+                .contains("grants[0].terms")
+        );
+        document.grants[0].terms.as_mut().expect("terms").authority =
+            meerkat::WorkDecisionAuthority::HostDeclaration;
+        assert!(document.grants[0].row().is_err());
     }
 
     /// What this release writes, it reads back as the same document, and

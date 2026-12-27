@@ -154,7 +154,7 @@ async fn retained_metadata_preserves_corrupt_metadata_faults() {
         }
         let mut corrupt = serde_json::to_value(&session).unwrap();
         corrupt["metadata"][meerkat_core::session::SESSION_METADATA_KEY] =
-            serde_json::json!("invalid-typed-session-metadata");
+            serde_json::json!(CORRUPT_SESSION_METADATA);
         runtime_store
             .commit_session_snapshot(
                 &meerkat_runtime::LogicalRuntimeId::for_session(session.id()),
@@ -172,11 +172,8 @@ async fn retained_metadata_preserves_corrupt_metadata_faults() {
             .load_persisted_session_metadata(session.id())
             .await
             .expect_err("ordinary metadata also refuses the corrupt document");
-        assert!(
-            retained_error
-                .to_string()
-                .contains("durable metadata failed typed restore")
-        );
+        assert_metadata_restore_rejected(&retained_error);
+        assert_metadata_restore_rejected(&ordinary_error);
         assert_eq!(retained_error.to_string(), ordinary_error.to_string());
     }
 }

@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.35
+
 ### Upgrade
 
 - Pair this SDK with the 0.9.35 gateway. To keep using a specific

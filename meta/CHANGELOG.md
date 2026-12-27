@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.35] - 2026-12-27
+
 ### Changed
 
 - Forge selects Claude Opus 5.6 (`claude-opus-5-6`) when you choose

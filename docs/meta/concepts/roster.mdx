@@ -4,7 +4,7 @@ description: "Understand Meta's lightweight roster projection, deep member statu
 icon: "users"
 ---
 
-*Mirrored from Meerkat Meta main at [3f33e079b033](https://github.com/lukacf/meerkat/commit/3f33e079b033718d1923f579310eb97d0364ad57) on 2026-12-26; Meta version 0.9.33 at that commit.*
+*Mirrored from Meerkat Meta main at [b440074f3f72](https://github.com/lukacf/meerkat/commit/b440074f3f72e0f052506c1da401402aa342192d) on 2026-12-27; Meta version 0.9.34 at that commit.*
 
 The mob roster is the operational view of the members known to a mob. Roster
 reads return lightweight `MobMemberListEntry` projections. Deep execution
@@ -721,11 +721,85 @@ The result is private to that read. The API leaves the model context,
 Console responses, register proposals and approvals unchanged. Publishing
 the words or acting on them requires separate authorization.
 
+### Verify an instruction from a stdio host
+
+From Meta 0.9.34, a [Python](/meta/sdks/python#verify-an-instruction-from-chat)
+or [TypeScript](/meta/sdks/typescript#verify-an-instruction-from-chat) host can
+link one standing instruction to a message it authenticated and kept.
+The host opts in on each call to the stock `rpc_gateway`. No agent tool,
+Console client or other host gains access to its archive.
+
+For example, Mira sends the editor a two-line message.
+
+> Check café labels.<br />
+> Keep the draft private.
+
+She authorizes the whole message as the editor's sole standing instruction,
+including its forks. A maintainer later asks which version the editor uses.
+The host checks three things before answering.
+
+1. **Who said it?** At ingress, authenticate Mira in her trust domain
+   and preserve that channel, message ID, revision, author time and exact
+   UTF-8 bytes. Only the writing host can attest to those facts and to
+   consent for that audience. Identical words in a later message, a
+   transcript match or an agent's interpretation cannot substitute.
+2. **What took effect?** The host operator submits the edit. The gateway
+   checks the saved revision and receipt, then checks the rendered
+   instruction in the original member's persisted session. Delivery can
+   precede application. A successful check says nothing about whether
+   every fork has run, whether the model followed the rule, or whether
+   someone may publish a draft.
+3. **Who can read the original now?** Authenticate the maintainer
+   separately. The archive must authorize this reader for this exact
+   revision on every read. Show permitted words from the host archive only
+   after successful verification. Access to the member, delivery to a fork
+   and possession of a link confer no right to open the archive. A check
+   creates no ruling, grant or permission for a later action.
+
+Use an authoritative `rpc_gateway --persistent` launch with a roster,
+persistent state and a local, seated, store-owned member with a durable
+session. The [identity policy](/meta/reference/identity-policy#approval-rules)
+must directly allow the `descriptive` update for
+`{"kind":"host","surface":"rpc"}`. A change requiring a held decision
+cannot retain this selection. The host remains responsible for the edit
+even when someone else wrote the words.
+
+**Check the audience before saving.** The whole message becomes ordinary
+instruction text, visible wherever that instruction is normally stored,
+shown or applied, including the member's session. Keep the archive outside
+agent workspaces and protect the stdio pipe, backups and logs. The link
+and callbacks carry identifying metadata and digests without another copy
+of the words. Use opaque IDs, and keep request bodies out of diagnostics.
+
+The update must change the instructions and nothing else. It saves one
+whole message as the only section. If the member already has several
+sections, the gateway preserves them and reports the edit as unsupported.
+Ordinary edits, `meta/set_instruction` and existing records stay
+unattributed. The gateway cannot backfill them. See the
+[stdio protocol](/meta/api/rpc#private-instruction-origins-over-stdio) for the
+archive checks, refusals and recovery steps.
+
+#### Withdraw access or undo the change
+
+To stop private reads, revoke access in the host archive. To disable the
+integration, stop initiating these calls, reconcile any outstanding writes
+and retain or expire the archive under your policy. Earlier SDK and gateway
+pairs lack these methods. Keep the ordinary identity and session data
+intact. Disabling the integration or rolling back the client leaves a
+committed instruction in place.
+
+To change what the member follows, read its current spec digest, review
+any intervening edits, then make a separately authorized identity update
+with the desired sections. Check the effective instruction after the next
+run. The old link cannot verify a new revision, even if its words match.
+Neither withdrawal nor replacement erases copies already delivered.
+
 ### Keep an original message with a Console instruction
 
 <Note>
-This Console option is in development and is not in Meta 0.9.33. It is
-off by default. Ordinary edits and existing instructions stay unattributed.
+Available from Meta 0.9.34, off by default. This separate Console archive
+holds messages entered by their authors on the Console route. It cannot
+read a stdio host's archive.
 </Note>
 
 Suppose you want the Finance member and its forks to follow your exact
@@ -742,7 +816,10 @@ authenticated Console with personal accounts. Shared logins, service
 identities and MCP clients cannot supply an author. The member must be
 local, seated and store-owned, with a durable session. The normal change
 policy must allow this edit directly. A change requiring separate approval
-cannot take this path.
+cannot take this path. The author needs `agent.view` on the target and
+`agent.identity.manage` to save. Saving and withdrawing also require a
+writable Console. Withdrawal requires current visibility of the member
+even if the author has lost management rights.
 
 Use the authenticated Console's `/console/rpc` route. The following methods
 are private to that route.

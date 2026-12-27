@@ -343,7 +343,7 @@ match service.start_turn(&id, req).await {
 
 ### Migrating exhaustive matches on restore errors
 
-**Unreleased change after 0.9.33.** If you match either error enum
+**Changed in 0.9.34.** If you match either error enum
 exhaustively, add an arm for its new variant:
 
 - In `meerkat-core`, handle `SurfaceSessionRecoveryError::RestoreRejected(record)`

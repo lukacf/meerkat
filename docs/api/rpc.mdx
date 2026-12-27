@@ -1455,7 +1455,7 @@ these fields comes from an older server and may still have been cut.
 Get session metadata.
 
 <Note>
-**Unreleased change after 0.9.33.** If the server cannot restore stored
+**Changed in 0.9.34.** If the server cannot restore stored
 session settings, `session/read` returns `error.code: -32603` with
 `error.data.kind` set to `session_restore_rejected`. Check the kind, not
 just the code or message. The fields are directly on `error.data`:
@@ -1842,7 +1842,7 @@ replace the example’s `source_uuid` and `skill_name` with an active
 key from `skills/list` compatible with the session’s capabilities.
 
 <Note>
-**Unreleased change after 0.9.33.** A `turn/start` that cannot restore
+**Changed in 0.9.34.** A `turn/start` that cannot restore
 stored session settings fails with `-32603` and `error.data.kind` set to
 `session_restore_rejected`. The session cannot accept a new turn until
 the restore problem is resolved. Check `error.data.record` for the

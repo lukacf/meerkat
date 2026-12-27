@@ -4,7 +4,7 @@ description: "TypeScript SDK for Meta with type-safe contracts, parity tests, an
 icon: "js"
 ---
 
-*Mirrored from Meerkat Meta main at [3f33e079b033](https://github.com/lukacf/meerkat/commit/3f33e079b033718d1923f579310eb97d0364ad57) on 2026-12-26; Meta version 0.9.33 at that commit.*
+*Mirrored from Meerkat Meta main at [b440074f3f72](https://github.com/lukacf/meerkat/commit/b440074f3f72e0f052506c1da401402aa342192d) on 2026-12-27; Meta version 0.9.34 at that commit.*
 
 The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON-RPC gateway from Node.js.
 
@@ -1102,8 +1102,87 @@ and no 0.9.14 runtime was exercised. Of the tests in that run that start a
 real gateway, the five that existed at 0.9.14 and need no provider key
 passed; the failures were in tests new in 0.9.15 (the identity methods and
 cross-mob delivery between gateways) or in tests that need a provider key.
-The methods for agents created at run time (meta/identity) need a 0.9.15
-gateway: upgrade the gateway before the SDKs that call them.
+Basic identity operations require a 0.9.15 or later gateway. For the
+newer operations below, upgrade the gateway and SDK together.
+
+### Verify an instruction from chat
+
+Use the 0.9.34 SDK and matching `rpc_gateway` from a trusted stdio host.
+Follow the [setup and consent checks](/meta/concepts/roster#verify-an-instruction-from-a-stdio-host)
+first. In this example the host has authenticated and archived the
+[original message](/meta/api/rpc#source-and-reader) and obtained permission to
+replace the editor's standing instructions with those exact words,
+including forks. Record a fresh request ID before calling `save`.
+
+The three functions run at different times. Supply your own
+[archive callback](/meta/api/rpc#archive-callback) on each call. It must
+independently check the original and permissions, persist the reservation,
+commit and completion, and reauthorize each disclosure. Reserve submits
+the edit. Keep its pending link until the editor applies the instruction.
+After a restart, load the completed link from that same private archive.
+
+```typescript
+import type {
+  InstructionMessageRef, InstructionOriginArchive, InstructionOriginLink,
+  InstructionOriginReader, MetaRuntime,
+} from "@rkat/meta-sdk";
+
+async function save(
+  rt: MetaRuntime, requestId: string, source: InstructionMessageRef,
+  words: string, archive: InstructionOriginArchive,
+) {
+  const ids = rt.identities;
+  const prior = await ids.get("editor");
+  const saved = await ids.instructionOriginReserve({
+    name: "editor", requestId, expectedSpecDigest: prior.specDigest,
+    source, words, includeForks: true,
+  }, archive);
+  if (saved.pending === null) {
+    // The instruction can already be saved. Inspect both stores.
+    return { saved, operation: await ids.operation({ requestId }) };
+  }
+  return { saved, operation: null };
+}
+
+async function finish(
+  rt: MetaRuntime, pending: InstructionOriginLink, archive: InstructionOriginArchive,
+) {
+  // After delivery and a normal run have applied this generation.
+  const { link } = await rt.identities.instructionOriginComplete(pending, archive);
+  return link;
+}
+
+async function checkRead(
+  rt: MetaRuntime, reader: InstructionOriginReader,
+  link: InstructionOriginLink, archive: InstructionOriginArchive,
+) {
+  // Use the authenticated reader and the archive's completed link.
+  const result = await rt.identities.instructionOriginVerify(reader, link, archive);
+  return result.verified === true;
+}
+```
+
+Reserve returns an `InstructionOriginReservation` with an `IdentityDone`
+change. Options use camelCase. Source, reader and link records use the
+wire names, including `trust_domain_id` and `message_revision`. Store
+them as plain JSON data. The SDK rejects unsafe integers.
+`archive(event)` takes an `InstructionArchiveRequest` and returns
+`{ accepted: boolean }` or a Promise of that object. Only a literal
+`true` in that exact object accepts.
+
+Invalid or inconsistent records can raise `ContractMismatchError`.
+Gateway refusals raise `RpcError` (inspect `error.data` for `kind`).
+On a `TransportError` or other uncertain save, reconcile the archive
+and `await rt.identities.operation({ requestId })` before considering
+another save.
+
+Treat every failed check as no disclosure. Only after a successful
+verification may the host show this reader the permitted original from
+its own archive. See [application and recovery](/meta/api/rpc#application-and-recovery)
+for checking delivery, superseded links and timeouts. The
+[single-writer archive example](https://github.com/lukacf/meerkat/blob/main/meta/sdk/typescript/tests/instruction-origin-real-gateway.test.ts)
+shows the callback sequence with simulated permissions across a gateway
+restart.
 
 ### Group agents in the Console
 

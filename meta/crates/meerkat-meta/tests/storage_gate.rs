@@ -1,7 +1,7 @@
 //! M5 anti-regression gate for the storage-unification plan.
 //!
-//! Scans `crates/meerkat-meta/src` production code (skipping `#[cfg(test)]`
-//! regions) and fails on:
+//! Scans `crates/meerkat-meta/src` production code (skipping test-only
+//! items) and fails on:
 //!
 //! 1. **Ambient root resolution** — `env::var`/`env::var_os` reads of
 //!    `HOME`/`XDG_*`/`LOCALAPPDATA`/`TMPDIR`, `std::env::temp_dir()`, and
@@ -23,10 +23,13 @@
 //! reason.
 //!
 //! This is a text-level scan (no `syn`): it strips comments, tracks string
-//! literals, and skips `#[cfg(test)]` items by brace matching. Precise
+//! literals, and skips test-only items by brace matching. Precise
 //! enough for a gate; the allowlist absorbs the rest.
 
 #![allow(clippy::expect_used, clippy::panic)]
+
+#[path = "support/test_items.rs"]
+mod test_items;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -181,11 +184,10 @@ struct Finding {
 }
 
 /// Per-line scan output: comment-free text plus, per character, whether it
-/// sits inside a string literal; and the brace delta outside strings.
+/// sits inside a string literal.
 struct LineFacts {
     visible: String,
     in_string: Vec<bool>,
-    brace_delta: i64,
 }
 
 #[derive(Default)]
@@ -196,7 +198,6 @@ struct ScanState {
 fn analyze_line(line: &str, state: &mut ScanState) -> LineFacts {
     let mut visible = String::with_capacity(line.len());
     let mut in_string_flags = Vec::with_capacity(line.len());
-    let mut brace_delta = 0i64;
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
     let mut in_string = false;
@@ -250,12 +251,6 @@ fn analyze_line(line: &str, state: &mut ScanState) -> LineFacts {
                 in_string_flags.push(false);
                 i += 1;
                 continue;
-            }
-            if c == '{' {
-                brace_delta += 1;
-            }
-            if c == '}' {
-                brace_delta -= 1;
             }
             visible.push(c);
             in_string_flags.push(false);
@@ -312,7 +307,6 @@ fn analyze_line(line: &str, state: &mut ScanState) -> LineFacts {
     LineFacts {
         visible,
         in_string: in_string_flags,
-        brace_delta,
     }
 }
 
@@ -354,46 +348,66 @@ fn word_boundary_contains(text: &str, needle: &str) -> bool {
     false
 }
 
-/// Collect every production (non-`#[cfg(test)]`) line of a file.
+/// Keep original line numbers while skipping only test items. An out-of-line
+/// test module can contain test functions without a local `#[cfg(test)]`.
 fn production_lines(source: &str) -> Vec<(usize, LineFacts)> {
-    let mut out = Vec::new();
+    let code = test_items::code_only(source);
     let mut state = ScanState::default();
-    let mut pending_cfg_test = false;
-    let mut skip_depth: Option<i64> = None;
-    for (index, raw_line) in source.lines().enumerate() {
-        let facts = analyze_line(raw_line, &mut state);
-        let trimmed = facts.visible.trim().to_string();
-        if let Some(depth) = skip_depth.as_mut() {
-            *depth += facts.brace_delta;
-            if *depth <= 0 {
-                skip_depth = None;
-            }
-            continue;
-        }
-        if trimmed.starts_with("#[cfg(test)]") {
-            pending_cfg_test = true;
-            if facts.brace_delta > 0 {
-                skip_depth = Some(facts.brace_delta);
-                pending_cfg_test = false;
-            }
-            continue;
-        }
-        if pending_cfg_test {
-            if trimmed.starts_with("#[") {
-                continue; // further attributes on the test item
-            }
-            if facts.brace_delta > 0 {
-                skip_depth = Some(facts.brace_delta);
-                pending_cfg_test = false;
-                continue;
-            }
-            // Single-line test item (e.g. `#[cfg(test)] use ...;`).
-            pending_cfg_test = false;
-            continue;
-        }
-        out.push((index + 1, facts));
+    source
+        .lines()
+        .zip(test_items::production_lines(&code))
+        .enumerate()
+        .filter(|(_, (_, production))| *production)
+        .map(|(i, (line, _))| (i + 1, analyze_line(line, &mut state)))
+        .collect()
+}
+
+#[test]
+fn test_items_leave_adjacent_production_roots_and_locators_visible() {
+    let source = r#"#[cfg(test)]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-voice"
+))]
+#[allow(clippy::panic)]
+mod tests {
+    fn fixture() {
+        let _ = input.find('{');
+        let _ = std::env::temp_dir().join("sessions.sqlite");
     }
-    out
+}
+fn after_module() {
+    let _ = std::env::temp_dir();
+}
+#[tokio::test]
+async fn reopens()
+-> Result<(), Error> {
+    let _ = directory.path().join("sessions.db");
+    Ok(())
+}
+#[cfg(any(test, feature = "voice"))]
+fn after_test() {
+    let _ = directory.path().join("sessions.db");
+}
+#[test]
+fn ordinary_test() {
+    let _ = std::env::temp_dir();
+}
+#[cfg(not(test))]
+fn production_only() {
+    let _ = std::env::temp_dir();
+}"#;
+    let findings: Vec<_> = production_lines(source)
+        .into_iter()
+        .filter(|(_, facts)| {
+            facts.visible.contains("env::temp_dir")
+                || CANONICAL_LOCATOR_NEEDLES
+                    .iter()
+                    .any(|needle| needle_in_string(facts, needle))
+        })
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(findings, [14, 24, 32]);
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

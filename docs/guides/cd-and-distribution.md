@@ -679,9 +679,14 @@ Intel macOS and Windows lanes keep running in the same run. The command then
 dispatches Meta's two candidate tiers of the same commit
 (`make -C meta release-candidate`, core then trailing; a dry run prints
 them): they build before Core's tag exists, and Meta's promotion refuses a
-candidate whose `crates/` tree differs from the tree of that tag. A promotion
-may be dispatched while Core still publishes: its published-floor check waits,
-for at most 60 minutes, until the Core crates Meta's own crates depend on are
+candidate whose `crates/` tree differs from the tree of that tag.
+
+**Meta requires no external sign-off.** If ahead of schedule, the release
+owner may invite downstream users to check the selected artifacts in parallel.
+Never delay tagging or publishing either tier for a downstream check or reply.
+
+A promotion may be dispatched while Core still publishes: its published-floor
+check waits up to 60 minutes for the Core crates that Meta depends on to appear
 in the crates.io index (the crates cargo's dependency tree of the release
 commit names, `scripts/published_crates_standalone.py floor-needs --product
 meta`; every crate Core publishes when that tree cannot be read), and after

@@ -158,7 +158,10 @@ rust_test(
     size = "medium",
     timeout = "long",
     data = [
+        "//:artifacts/schemas/events.json",
         "//:test_fixtures",
+        "//:workspace_cargo_manifests",
+        "//:workspace_metadata",
         "//crates/meerkat-comms:package_runfiles",
         "//crates/meerkat-rpc:package_runfiles",
         "//tests/fixtures/machine-dsl-tests:package_runfiles",

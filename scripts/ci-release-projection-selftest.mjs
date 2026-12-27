@@ -188,8 +188,8 @@ try {
   }
   assert.ok(projectionPlan.unit_packages.includes("rkat"), "rkat's unit row runs its bin's fenced docs example test");
   assert.deepEqual(
-    Object.fromEntries(["generated_contract", "bazel_graph", "machine_authority", "machine_posters", "wasm", "sdk_host", "examples_browser", "example_web", "example_web_wasm"].map((key) => [key, projectionPlan[key]])),
-    { generated_contract: true, bazel_graph: true, machine_authority: false, machine_posters: false, wasm: false, sdk_host: false, examples_browser: false, example_web: false, example_web_wasm: false },
+    Object.fromEntries(["generated_contract", "schema_inputs", "bazel_graph", "machine_authority", "machine_posters", "wasm", "sdk_host", "examples_browser", "example_web", "example_web_wasm"].map((key) => [key, projectionPlan[key]])),
+    { generated_contract: true, schema_inputs: true, bazel_graph: true, machine_authority: false, machine_posters: false, wasm: false, sdk_host: false, examples_browser: false, example_web: false, example_web_wasm: false },
     "a release projection runs the generation ratchets and the Bazel graph check only",
   );
   assert.deepEqual(projectionPlan.release_projection, {
@@ -220,6 +220,7 @@ try {
     `unit_shard_count=${projectionPlan.unit_shards.length}`,
     "integration_count=1",
     "generated_contract=true",
+    "schema_inputs=true",
     "bazel_graph=true",
     "example_web=false",
     "example_web_wasm=false",

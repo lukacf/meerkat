@@ -1277,6 +1277,30 @@ async def test_transport_failure_never_exposes_process_details(api):
     assert response.status_code == 409 and "private" not in response.text
 
 
+@pytest.mark.parametrize("closed", [False, True])
+async def test_setup_refusal_or_lost_reply_recovers_through_status(api, closed):
+    review = (await api.post("plan")).json()
+    command = {"action": "lookup_account", "url": "https://maps.example/mcp", "confirm": "sign in maps.example"}
+
+    async def lookup(command):
+        api.plan.closed = closed
+        raise ColonyError("private process details" if closed else "Sign in again.")
+
+    api.plan.setup.side_effect = lookup
+    response = await api.post("setup", review_id=review["review_id"], command=command)
+    assert "private process details" not in response.text
+    if closed:
+        assert response.status_code == 502
+        assert "confirm" in response.json()["detail"]
+        assert (await api.get()).json() == {**api.selection, "status": "idle"}
+        assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    else:
+        assert response.status_code == 409 and response.json()["detail"] == "Sign in again."
+        assert (await api.get()).json() == review
+    api.plan.setup.assert_awaited_once_with(command)
+    api.plan.deploy.assert_not_called()
+
+
 async def test_native_refusal_cannot_create_a_deployment(api):
     review = (await api.post("plan")).json()
     api.plan.deploy.side_effect = ColonyError("Finish setup first.")
@@ -1544,12 +1568,17 @@ async def test_same_version_operation_at_launch_record_fences_deployment(api, mo
     assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
 
 
-async def test_pending_host_command_does_not_hold_up_another_team_or_stop(api):
-    host = await _deploy(api)
+def _other_team(api):
     blueprint = api.state["blueprint"]
     alternate = {**blueprint, "project": {**blueprint["project"], "slug": "other-desk"}}
     other = api.store.create({"blueprint": alternate, "status": "ready"})
     selection = {"version": 1, "sha256": hashlib.sha256(export_team(alternate)).hexdigest()}
+    return other, selection
+
+
+async def test_pending_host_command_does_not_hold_up_another_team_or_stop(api):
+    host = await _deploy(api)
+    other, selection = _other_team(api)
     entered, finish = asyncio.Event(), asyncio.Event()
 
     async def control(digest, command, instance=None):
@@ -1574,6 +1603,162 @@ async def test_pending_host_command_does_not_hold_up_another_team_or_stop(api):
         result = await task
     assert result.json() == {"result": "done"}
     await asyncio.gather(*api.app.state.browser._stopping.values())
+
+
+@pytest.mark.parametrize("cancel_lookup", [False, True])
+async def test_pending_startup_login_allows_another_deployment_to_stop(api, cancel_lookup):
+    host = await _deploy(api)
+    other, selection = _other_team(api)
+    entered, finish, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def control(digest, command, instance=None):
+        if command["action"] == "status":
+            return host if digest == api.selection["sha256"] and not stopped.is_set() else {"status": "absent"}
+        assert digest == api.selection["sha256"] and command == {"action": "stop"} and instance == host["instance"]
+        stopped.set()
+        return {"status": "stopped", "instance": instance}
+
+    async def lookup(command):
+        entered.set()
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            # A cancelled native exchange retires the planner.
+            api.plan.closed = True
+            await api.plan.close()
+            raise
+        return {"result": {"account": "verified-operator"}}
+
+    api.client.control.side_effect = control
+    api.plan.setup.side_effect = lookup
+    review = (await api.http.post(other["id"], json={**selection, "action": "plan"})).json()
+    decision = {**selection, "review_id": review["review_id"]}
+    command = {"action": "lookup_account", "url": "https://maps.example/mcp", "confirm": "sign in maps.example"}
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        login = tasks.create_task(api.http.post(other["id"], json={**decision, "action": "setup", "command": command}))
+        await entered.wait()
+        # Closing that review must still wait for the native exchange.
+        cancel = tasks.create_task(api.http.post(other["id"], json={**decision, "action": "cancel"}))
+        query = {**api.selection, "view": "deployment"}
+        status = (await api.http.get(api.state["id"], params=query)).json()
+        assert status == {**api.selection, "status": "running", "instance": host["instance"]}
+        assert (await api.get()).json() == status
+        assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+        assert (await _after_stop(api))["status"] == "stopped"
+        assert not login.done() and not cancel.done()
+        api.plan.close.assert_not_called()
+        if cancel_lookup:
+            login.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await login
+            assert (await cancel).status_code == 409
+        else:
+            finish.set()
+            assert (await login).json() == {**review, "result": {"account": "verified-operator"}}
+            assert (await cancel).json()["status"] == "idle"
+        api.plan.close.assert_awaited_once()
+        assert other["id"] not in api.app.state.browser._reviews
+
+
+async def test_queued_cancel_precedes_deploy_when_setup_finishes_during_another_status(api):
+    other, selection = _other_team(api)
+    review = (await api.post("plan")).json()
+    command = {"action": "lookup_account", "url": "https://maps.example/mcp", "confirm": "sign in maps.example"}
+    entered, finish = asyncio.Event(), asyncio.Event()
+    polling, release = asyncio.Event(), asyncio.Event()
+    cancelling, deploying = asyncio.Event(), asyncio.Event()
+
+    async def lookup(command):
+        entered.set()
+        await finish.wait()
+        return {"result": {}}
+
+    async def control(digest, command):
+        if digest == selection["sha256"]:
+            polling.set()
+            await release.wait()
+        return {"status": "absent"}
+
+    async def decide(action, started):
+        # Run to the first suspension in request() before the test resumes.
+        started.set()
+        return await api.post(action, review_id=review["review_id"])
+
+    api.client.control.side_effect = control
+    api.plan.setup.side_effect = lookup
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        login = tasks.create_task(api.post("setup", review_id=review["review_id"], command=command))
+        await entered.wait()
+        cancel = tasks.create_task(decide("cancel", cancelling))
+        await cancelling.wait()
+        status = tasks.create_task(api.http.get(other["id"], params=selection))
+        await polling.wait()
+        deploy = tasks.create_task(decide("deploy", deploying))
+        await deploying.wait()
+        finish.set()
+        assert (await login).status_code == 200
+        assert not cancel.done() and not deploy.done()
+        release.set()
+        assert (await status).json()["status"] == "idle"
+    assert cancel.result().json()["status"] == "idle"
+    assert deploy.result().status_code == 409
+    api.plan.close.assert_awaited_once()
+    api.plan.deploy.assert_not_called()
+
+
+async def test_close_drains_stop_queued_behind_host_poll_when_setup_finishes(api):
+    host = await _deploy(api)
+    browser = api.app.state.browser
+    other, selection = _other_team(api)
+    review = (await api.http.post(other["id"], json={**selection, "action": "plan"})).json()
+    command = {"action": "lookup_account", "url": "https://maps.example/mcp", "confirm": "sign in maps.example"}
+    entered, finish = asyncio.Event(), asyncio.Event()
+    polling, release = asyncio.Event(), asyncio.Event()
+    stopping, closing = asyncio.Event(), asyncio.Event()
+
+    async def lookup(command):
+        entered.set()
+        await finish.wait()
+        return {"result": {}}
+
+    async def control(digest, command, instance=None):
+        if command["action"] == "status":
+            polling.set()
+            await release.wait()
+            return host
+        assert command["action"] == "stop"
+        await asyncio.Future()
+
+    async def stop():
+        stopping.set()
+        return await api.post("stop", instance=host["instance"])
+
+    async def close():
+        closing.set()
+        await browser.close()
+
+    api.plan.setup.side_effect = lookup
+    api.client.control.side_effect = control
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        login = tasks.create_task(api.http.post(other["id"], json={
+            **selection, "action": "setup", "review_id": review["review_id"], "command": command}))
+        await entered.wait()
+        poll = tasks.create_task(api.get())
+        await polling.wait()
+        queued = tasks.create_task(stop())
+        await stopping.wait()
+        shutdown = tasks.create_task(close())
+        await closing.wait()
+        finish.set()
+        assert (await login).status_code == 200
+        assert not shutdown.done() and not queued.done()
+        release.set()
+        assert (await poll).json()["status"] == "running"
+    assert queued.result().json()["status"] == "stopping"
+    assert not browser._stopping and not browser._reviews
+    api.plan.close.assert_awaited_once()
+    assert (await api.post("stop", instance=host["instance"])).status_code == 409
+    assert not browser._stopping
 
 
 async def test_closing_forge_during_stop_preserves_uncertainty(api):

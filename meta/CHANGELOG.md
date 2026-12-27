@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   can record the action that used a one-time approval. The ledger retains
   earlier decisions and the reasons for withdrawal and deletion.
 - Python and TypeScript hosts can link a new standing instruction to
-  one authenticated message on the stock stdio gateway (#4156). The
+  one authenticated message on the stock stdio gateway. The
   host keeps the original and authorizes each reader. Reserve submits
   the edit, completion checks the applied instruction, and verification
   rechecks both the current member and the reader's access.
@@ -25,7 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   directory and lifetime to enable it. Withdrawal stops private reads
   and leaves the ordinary instruction in place.
 
+### Fixed
+
+- The Console keeps the RPC timeout active while reading the response
+  body. When an agent change needs a schedule preview, **Confirm** stays
+  disabled until the preview finishes or fails. **Cancel** remains available.
+- The gateway honors the configured model's inline video support,
+  including explicit refusals for self-hosted models.
+
 ### Upgrade
+
+- Before enabling Console grants or member register tools on a durable
+  gateway, stop other writers and back up the WorkGraph database. Keep
+  the register witness outside the backup. An older gateway cannot
+  enforce the witness check or interpret all new ruling states.
 
 - Use matching SDK and gateway versions for stdio verification. Existing
   edits stay unattributed. Multiple sections are preserved and reported

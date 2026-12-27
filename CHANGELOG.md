@@ -37,6 +37,14 @@ them.
 
 ### Breaking
 
+- **Rust hosts replaying supervisor inputs (behavior change).** While
+  a rotation is waiting to revoke the previous supervisor, the machine
+  rejects `RevokeSupervisor` and `SupervisorTrustEdgeRevoked` for that
+  step. Retry with `ResumeSupervisorRotation` and acknowledge removal
+  with `SupervisorRotationPreviousRevoked`. Use the original operation
+  ID for both. A later binding change preserves the rotation receipt,
+  so start a new rotation with a fresh ID.
+
 - Rust hosts matching `WorkRegisterToolContract` exhaustively must handle
   `Revoke`, `Spend` and `Delete`. Hosts that opt in to register tools can
   restrict each operation by tool name.
@@ -127,8 +135,22 @@ them.
   `workgraph_register_spend` and `workgraph_register_delete` on their own
   rulings through the opt-in register tools. All three are deferred in
   adaptive catalogs and require the current responsibility version.
+- A Rust host can use `PersistentRuntimeExecutor::with_decision_digest_selector`
+  to show a replacement session a summary of rulings for one input.
+  The executor checks access at dispatch. The digest excludes the
+  original message and grants no permission to act.
 
 ### Fixed
+
+- Python and TypeScript SDKs no longer fall back to running `rkat rpc`
+  when they cannot find `rkat-rpc`. The current CLI treats `rpc` as a
+  prompt. The SDKs report installation failures, reject malformed
+  contract versions and stop the child process if initialization fails.
+- A process shutting down or recovering a stale realm lease now checks
+  which file it owns before updating or removing it. A delayed heartbeat
+  or cleanup cannot overwrite a successor's lease.
+- The CLI warns when resuming a standalone session installs a replacement
+  comms identity. Peers may need to trust the new identity.
 
 - When stored settings cannot be restored, session reads and turn starts
   now return a `session_restore_rejected` error through JSON-RPC, REST and

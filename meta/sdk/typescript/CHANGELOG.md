@@ -13,6 +13,15 @@
   instruction takes effect. Verify checks access for one named reader
   and returns no message text.
 
+### Upgrade
+
+- Existing 0.9.33 clients can keep using ordinary instruction edits.
+  To opt in, obtain consent to replace the instruction with one whole
+  message, including forks (`includeForks: true`). Save the request ID
+  before submitting. After a timeout, compare the archive with
+  `await runtime.identities.operation({ requestId })`
+  before retrying.
+
 ## 0.9.33
 
 ### Upgrade

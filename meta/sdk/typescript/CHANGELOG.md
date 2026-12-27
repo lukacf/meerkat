@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Upgrade
+
+- Pair this SDK with the 0.9.35 gateway. To keep using a specific
+  Anthropic model, supply its ID explicitly. The gateway now selects
+  `claude-opus-5-6` when only the provider is specified.
+
 ## 0.9.34
 
 ### Added

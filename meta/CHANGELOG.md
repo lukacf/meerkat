@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Forge selects Claude Opus 5.6 (`claude-opus-5-6`) when you choose
+  Anthropic without specifying a model. Saved profiles and explicit model
+  choices still take precedence.
+
+### Fixed
+
+- Forge can start when its usual port is busy and can open paths containing
+  an equals sign. You can stop other colonies while signing in to a service.
+- After an interrupted approval, Forge checks the host for the outcome
+  before offering another action. A rejected cloud path no longer
+  prevents local use.
+
 ## [0.9.34] - 2026-12-27
 
 ### Added

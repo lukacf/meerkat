@@ -82,6 +82,21 @@ email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
 
+## Upgrading to 0.9.35
+
+Follow the [upgrade steps](#steps) for Core and Meta together. Update
+exact Rust pins to `=0.9.35` and pair your SDKs with the 0.9.35 binaries.
+
+If you select Anthropic and leave the model unset, new sessions and
+Forge setups now use `claude-opus-5-6`. Check access to Opus 5.6 before
+upgrading. To keep using another model, set its ID explicitly. Saved
+model choices and the global default are unchanged.
+
+If a session restore is rejected, preserve the stored state and inspect
+the [rejected record](#check-sdk-startup-and-session-recovery) before
+retrying. For rollback, restore the pre-upgrade backup with matching
+0.9.34 binaries and SDKs. Check external actions before resuming work.
+
 ## Upgrading to 0.9.34
 
 Upgrade Core and Meta together using the [usual steps](#steps). Pin the

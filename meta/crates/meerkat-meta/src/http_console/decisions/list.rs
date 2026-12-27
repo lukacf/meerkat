@@ -85,7 +85,7 @@ fn row(
             WorkDecisionDuration::Once | WorkDecisionDuration::Standing => Some(terms.duration.as_str()),
             _ => None,
         }),
-        "expires_at": terms.and_then(|terms| terms.deadline()),
+        "expires_at": terms.and_then(meerkat::WorkDecisionTerms::deadline),
         "review_at": terms.and_then(|terms| terms.review_at),
         "supersedes": ruling.supersedes,
         "superseded_by": ruling.superseded_by,
@@ -366,7 +366,7 @@ impl Ledger {
             .decider
             .party
             .owner_key()
-            .and_then(|key| key.as_mob_agent())
+            .and_then(meerkat::WorkOwnerKey::as_mob_agent)
         else {
             return Ok(true);
         };

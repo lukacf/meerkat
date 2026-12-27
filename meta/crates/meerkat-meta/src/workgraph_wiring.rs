@@ -569,9 +569,9 @@ impl WorkGraphStores {
             return None;
         }
         if let RegisterBackend::Durable(store) = &self.register
-            && !directory()
+            && directory()
                 .and_then(|dir| register_witness_path(store.path(), state_dir, &dir))
-                .is_some_and(|path| store.claim_register_writer(path).is_ok())
+                .is_none_or(|path| store.claim_register_writer(path).is_err())
         {
             tracing::warn!(
                 "work register unavailable: cannot establish continuity with its independent \

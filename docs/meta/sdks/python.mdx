@@ -4,7 +4,7 @@ description: "Meta Python SDK — typed builder API, async runtime, and streamin
 icon: "python"
 ---
 
-*Mirrored from Meerkat Meta main at [3f33e079b033](https://github.com/lukacf/meerkat/commit/3f33e079b033718d1923f579310eb97d0364ad57) on 2026-12-26; Meta version 0.9.33 at that commit.*
+*Mirrored from Meerkat Meta main at [b440074f3f72](https://github.com/lukacf/meerkat/commit/b440074f3f72e0f052506c1da401402aa342192d) on 2026-12-27; Meta version 0.9.34 at that commit.*
 
 The Meta Python SDK provides a typed host API for launching and operating
 Meerkat mobs through the SDK-facing gateway. Apps own policy. Meerkat and
@@ -880,8 +880,76 @@ and no 0.9.14 runtime was exercised. Of the tests in that run that start a
 real gateway, the five that existed at 0.9.14 and need no provider key
 passed; the failures were in tests new in 0.9.15 (the identity methods and
 cross-mob delivery between gateways) or in tests that need a provider key.
-The methods for agents created at run time (meta/identity) need a 0.9.15
-gateway: upgrade the gateway before the SDKs that call them.
+Basic identity operations require a 0.9.15 or later gateway. For the
+newer operations below, upgrade the gateway and SDK together.
+
+#### Verify an instruction from chat
+
+Use the 0.9.34 SDK and matching `rpc_gateway` from a trusted stdio host.
+Follow the [setup and consent checks](/meta/concepts/roster#verify-an-instruction-from-a-stdio-host)
+first. In this example the host has authenticated and archived the
+[original message](/meta/api/rpc#source-and-reader) and obtained permission to
+replace the editor's standing instructions with those exact words,
+including forks. Record a fresh request ID before calling `save`.
+
+The three functions run at different times. Supply your own
+[archive callback](/meta/api/rpc#archive-callback) on each call. It must
+independently check the original and permissions, persist the reservation,
+commit and completion, and reauthorize each disclosure. Reserve submits
+the edit. Keep its pending link until the editor applies the instruction.
+After a restart, load the completed link from that same private archive.
+
+```python
+async def save(runtime, request_id, source, words, archive):
+    ids = runtime.identities
+    prior = await ids.get("editor")
+    saved = await ids.instruction_origin_reserve(
+        name="editor", request_id=request_id,
+        expected_spec_digest=prior.spec_digest,
+        source=source, words=words, include_forks=True, archive=archive,
+    )
+    if saved["pending"] is None:
+        # The instruction can already be saved. Inspect both stores.
+        operation = await ids.operation(request_id=request_id)
+        return saved, operation
+    return saved, None
+
+
+async def finish(runtime, pending, archive):
+    # After delivery and a normal run have applied this generation.
+    result = await runtime.identities.instruction_origin_complete(
+        pending=pending, archive=archive,
+    )
+    return result["link"]
+
+
+async def check_read(runtime, reader, link, archive):
+    # Use the authenticated reader and the archive's completed link.
+    result = await runtime.identities.instruction_origin_verify(
+        reader=reader, link=link, archive=archive,
+    )
+    return result["verified"] is True
+```
+
+The methods return dictionaries. `source`, `reader`, the link and
+`change` use the wire field names. `archive(event)` can be synchronous
+or asynchronous and must return exactly `{"accepted": True}` to accept.
+Use thread-safe storage for synchronous callbacks. Keep blocking work off
+the event loop in an async callback.
+
+Invalid local input can raise `ValueError`. Gateway refusals raise
+`RpcError` (inspect `error.data["kind"]` when present). On a
+`TransportError` or cancellation, reconcile the archive and
+`await runtime.identities.operation(request_id=request_id)` before
+considering another save.
+
+Treat every failed check as no disclosure. Only after a successful
+verification may the host show this reader the permitted original from
+its own archive. See [application and recovery](/meta/api/rpc#application-and-recovery)
+for checking delivery, superseded links and timeouts. The
+[SQLite archive example](https://github.com/lukacf/meerkat/blob/main/meta/sdk/python/tests/test_instruction_origin_gateway.py)
+shows the callback sequence with simulated permissions across a gateway
+restart.
 
 #### Group agents in the Console
 

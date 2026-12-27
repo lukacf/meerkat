@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [3f33e079b033](https://github.com/lukacf/meerkat/commit/3f33e079b033718d1923f579310eb97d0364ad57) on 2026-12-26; Meta version 0.9.33 at that commit.*
+*Mirrored from Meerkat Meta main at [b440074f3f72](https://github.com/lukacf/meerkat/commit/b440074f3f72e0f052506c1da401402aa342192d) on 2026-12-27; Meta version 0.9.34 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -348,6 +348,7 @@ the ends of the top bar to open either side.
 | What you want to do | Where to start |
 | --- | --- |
 | Answer a request | Open **Needs you** for the [Approvals inbox](#approvals). Choose **Review** on a signal to jump straight to that request. |
+| Check or change a ruling | Open [Decision Ledger](#decision-ledger) and search for the work ID. |
 | Find a temporary worker | In **Roster**, select **Helpers** and choose the parent agent. Use **Topology** to follow the worker’s connections. |
 | Find what’s holding up other work | In **WorkGraph**, open [Graph](#graph) and choose **Impact**. Select a bar to trace the dependencies. |
 | Investigate a burst of activity | Select a mark in [Today](#today-and-logs-in-a-large-colony) for the events behind it. Use **Logs** to search the loaded events. |
@@ -693,7 +694,7 @@ the console offers them only to a signed-in person. A WorkGraph claim is owned
 by the caller who makes it, so the WorkGraph panel offers Claim only to a
 caller with a token, and Release on the caller's own claims and, to an access
 admin, on anyone's: the work graph records an admin's release with the admin
-and the claim released. Claims the stock console makes carry no lease, so
+and the claim released. Claims made with **Claim** in the WorkGraph panel carry no lease, so
 someone else's claim ends when an access admin releases it, when the host
 releases it on its stdio RPC gateway (`rpc_gateway`; `meta_gateway` serves
 none), or when its item is closed.
@@ -2158,6 +2159,149 @@ checks a five-second summary budget while retaining exact context values:
 ./scripts/repo-cargo test -p meerkat-meta --features openai-live --lib \
   console_voice_summary_live_latency_and_context_retention -- --ignored --nocapture
 ```
+
+### Decision Ledger
+
+Use **Workbench → Decision Ledger** to see what a team decided about its
+work. A ruling answers a question for specific topics. Its verdict tells
+you the answer. Its state tells you whether that answer still stands.
+Use [Approvals](#approvals) for actions waiting for a person.
+
+Choose a running mob in the roster and check the team name in the panel.
+The Console checks access for that team. A hosted team can offer the ledger
+even when the launch team doesn't. **All mobs** shows the launch team
+here. Use the team's own Console with its WorkGraph register enabled.
+Shared panels that combine several gateways don't offer the ledger.
+Sign in with a personal account. You can read decisions on responsibilities
+you participate in when you can see the work involved. An empty result
+doesn't establish that nobody has decided the question.
+
+#### Record the first decision
+
+Suppose the release team needs a ruling on a pilot. Use an open WorkGraph
+item without a responsibility and have the operator
+[grant you the release topic](/meta/reference/configuration#console-decision-grants)
+for that item. You also need permission to manage work on a writable Console.
+
+1. Choose **New decision**. Under **Authorized work and scope**, choose
+   the pilot item with the `release` topic and **Available to claim**.
+   Check the **Work ID** and **Scope**. You can also enter them manually.
+   To find the ID and revision, select the item in **WorkGraph → Graph**
+   and expand **Item details**.
+2. Choose **Claim work as decider**. Check the **Work revision** and
+   **Lease in seconds** (1–31,536,000, default 600), then choose
+   **Confirm claim**.
+   Selecting a grant alone never claims work. This claim uses your
+   verified issuer and subject. The ordinary WorkGraph **Claim** uses
+   your access principal and doesn't establish this identity.
+3. Enter “May we start the pilot?” under **Question**. Choose **Approved**
+   and enter “Start with the internal test group” under **Statement**.
+   Add a reason or exceptions as needed. An exception can name an
+   affected work item. Use one exact granted topic per line in **Scope**.
+4. Choose **Review decision**. Check the team, work, scope and verdict.
+   Under **Host grant**, check **Subject**, **Duration** (**One-time**
+   or **Standing**) and any **Review date** and **Valid until** dates.
+   The host sets these terms. Select **I reviewed the subject and duration.**
+   and choose **Confirm creation**.
+5. Search for the work ID and open the ruling. Check **Operative**, the
+   decider, the statement and the work under **Sources**. Choose
+   **Refresh decisions** to verify the saved result.
+6. When finished with the claim, return to **New decision → Work item**,
+   enter the same ID, choose **Release claim** and use the latest **work**
+   revision. Choose **Confirm release**. Claim and release take effect
+   independently of the draft. Cancelling the form leaves a claim in place.
+   Releasing the work leaves the ruling in the ledger.
+
+For another question, select an **Existing responsibility** in the
+picker. This fills in the responsibility ID, revision and scope. For
+manual entry, choose **New decision → Responsibility** and copy
+**Responsibility** and **Revision** from **Sources** into
+**Responsibility ID** and **Revision**. This revision belongs to the
+responsibility. You must be its bound decider for the scope, or the
+responsible party if no decider has been bound.
+
+Check the current host grant before confirming any change. Creation,
+updates and new decisions from history ask you to acknowledge the subject
+and duration on review. If the grant changes, refresh and review it again.
+If an older gateway omits the terms, verify them with the host before
+confirming.
+
+#### Find a ruling and follow its history
+
+Search by words, person, topic or ID. For example, `release pilot`
+matches a ruling with `release` in its scope and “pilot” in the question.
+Choose a single state to narrow the search and choose it again to see all
+states. Use **Load more decisions** to continue. **Spent** marks a recorded
+use of a one-time approval. Check **Lifecycle** for the actor, time and
+action ID. **Expired** marks a decision that reached its deadline.
+
+Select a row to read its reason, scope, affected work and exceptions.
+**Lifecycle** shows who decided, when, and any replacement, revocation
+or deletion. **Copy citation** copies the responsibility and ruling IDs
+for an authorized `workgraph_register_read` in the same team if member
+tools are enabled. A citation conveys no access. Search for the ID under
+**Replaced by** to follow a replacement.
+
+**Export decision** downloads the selected ruling as a JSON file. The
+Console first reads the ruling again with your current permissions. If
+the responsibility revision or ruling state changed, or access was lost,
+the download stops. Refresh and review the record before trying again.
+Handle the file as a copy of the work it describes. Later changes to
+access or the ruling won't update downloaded files.
+
+| To change a decision | What to do |
+| --- | --- |
+| Replace the answer | Choose **Update decision**. Edit the verdict, statement, reason or exceptions, then **Review decision → Confirm update**. The question, scope and affected work stay fixed. The new ruling links to the **Superseded** one under **Replaces**. |
+| Withdraw the answer | Choose **Revoke decision**, give a reason and choose **Confirm revocation**. The ruling moves to **Revoked** without a replacement. |
+| Mark a record deleted | Choose **Delete decision**, give a reason and choose **Confirm deletion**. This is a soft delete. **Deleted** still shows the original record and its history. |
+
+Only the original decider can change a ruling. The grant must still cover
+the same subject and scope. Update and revoke apply to operative rulings. A soft delete can also mark an earlier ruling
+without removing its replacement or revocation history.
+
+To revisit a ruling that no longer stands, choose **Use as new decision**
+when offered. **New decision from history** keeps the responsibility,
+revision and scope fixed. Review the question and answer. The new ruling
+covers only **Target work**, so remove or correct exceptions that refer to
+other items. Choose **Review decision → Confirm new decision**. The
+gateway checks your current grant and records a separate ruling. The
+source remains unchanged, including any recorded use of an approval.
+
+#### Record use of a one-time approval
+
+To record which action used an approval, open an **Operative** decision
+with verdict **Approved**, duration **One-time** and no exceptions.
+You must be the original decider, still bound for the scope, with a
+current grant for the same subject. A standing approval has no single use
+to record.
+
+1. Choose **Record use…**. Under **Action ID**, enter the stable identifier
+   from the system performing the action, such as `pilot-deploy-42`.
+2. Choose **Review use**. Check the decision, **Host grant** and action ID
+   before choosing **Confirm use**. This consumes the approval. The
+   Console does not execute the action.
+3. Refresh the ledger and find the decision under **Spent**. Verify the
+   action ID, actor and time under **Lifecycle**. If the response was
+   lost, check this history before retrying with the same action ID.
+
+#### If a change doesn't finish
+
+- If only part of the change was saved, note the responsibility ID,
+  revision and last saved step. When the panel asks you to retry, keep
+  the same draft open and send the same details. For a conflict or stale
+  revision, refresh and review the current history before making a new
+  change. If the outcome is unknown, check the history first.
+- If a control is missing, check your team, sign-in, grant and the ruling's
+  state. Being an administrator alone gives no right to decide.
+- If **Release claim** appears in the header in place of **New decision**,
+  enter the work ID and current **Work revision**, then **Confirm release**.
+  You can return work you claimed as decider after your grant ends if the
+  register is still available and you retain WorkGraph access.
+
+See the [Decision Ledger RPCs](/meta/api/rpc#decision-ledger-on-the-console)
+for receipts and refusal codes and
+[Console decision grants](/meta/reference/configuration#console-decision-grants)
+for register availability.
 
 ### Work orders
 

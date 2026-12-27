@@ -4,7 +4,7 @@ description: "Why the gateways bind loopback, how to publish them behind a rever
 icon: "server"
 ---
 
-*Mirrored from Meerkat Meta main at [3f33e079b033](https://github.com/lukacf/meerkat/commit/3f33e079b033718d1923f579310eb97d0364ad57) on 2026-12-26; Meta version 0.9.33 at that commit.*
+*Mirrored from Meerkat Meta main at [b440074f3f72](https://github.com/lukacf/meerkat/commit/b440074f3f72e0f052506c1da401402aa342192d) on 2026-12-27; Meta version 0.9.34 at that commit.*
 
 Both bundled gateways, the console/admin `meta_gateway` and the SDK-facing
 `rpc_gateway`, bind `127.0.0.1` on an ephemeral port unless the launch selects
@@ -397,6 +397,13 @@ store, the session comms identity directory and any host store realm are kept
 outside it: back them up with it, and move them with it. A gateway started
 without the session comms identity directory brings every restored member up
 broken (see [Keeping a Meta realm in your own database](/meta/guides/unified-runtime#keeping-a-meta-realm-in-your-own-database)).
+
+For a durable Decision Ledger, keep the [register writer’s witness](/meta/reference/configuration#register-writer-and-recovery)
+outside the backup set. Restoring it alongside an old database can make a
+spent approval usable again. During recovery, keep the current witness and
+verify that the restored register opens against it before relying on any
+decision. If the two disagree, recover the matching database from independent
+history. Preserve both files while investigating.
 
 ## Lifecycle side effects across a restart
 

@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   record a ruling, supersede it, revoke it or mark it deleted. A decider
   can record the action that used a one-time approval. The ledger retains
   earlier decisions and the reasons for withdrawal and deletion.
+  On a gateway serving multiple mobs, select the mob that owns the
+  decision. A grant for one mob does not apply to another.
 - Python and TypeScript hosts can link a new standing instruction to
   one authenticated message on the stock stdio gateway. The
   host keeps the original and authorizes each reader. Reserve submits

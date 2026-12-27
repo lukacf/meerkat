@@ -128,7 +128,9 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.workflow_sha }}
-          fetch-depth: 0
+          # A candidate reads only its dispatch commit. Other modes may resolve
+          # a tag from the workflow checkout.
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.release_mode == 'candidate' && 1 || 0 }}
 
       - name: Resolve release mode and source
         id: resolve
@@ -1208,7 +1210,9 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve_release.outputs.sha }}
-          fetch-depth: 0
+          # Only the resolved commit is built. The resolver supplies its timestamp
+          # and promotion compares its Core tree with the release tag.
+          fetch-depth: 1
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
@@ -1301,7 +1305,7 @@ jobs:
             cargo_cmd=(cargo)
           fi
           "${cargo_cmd[@]}" build -p meerkat-meta --bin meta_gateway --bin rpc_gateway --bin meta_repair \
-            --features openai-live --locked --profile release-meta --target "${{ matrix.target }}"
+            --features openai-live --locked --profile release-meta --timings --target "${{ matrix.target }}"
 
       # Also after a build that failed or was cancelled: that is the build
       # whose readings are wanted most.
@@ -1336,6 +1340,39 @@ jobs:
           bash "${sampler}" once "Gateway build ${TARGET}" "${samples}" >>"${readings}" 2>&1 || true
           cat "${readings}" 2>/dev/null || echo "no memory reading was taken"
           bash "${sampler}" summary "Gateway build ${TARGET}" "${samples}" >>"${GITHUB_STEP_SUMMARY}" 2>/dev/null || true
+
+      # Cargo's package line covers the library and all three binaries. Read
+      # their individual times on the same build, including Windows. The units
+      # can overlap. Only the packaged archives are attested and uploaded.
+      - name: Report gateway compile times
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" -I - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          report = Path("target/cargo-timings/cargo-timing.html")
+          try:
+              match = re.search(rb"UNIT_DATA\s*=\s*(\[.*?\]);\s*\n", report.read_bytes(), re.S)
+              units = json.loads(match[1]) if match else []
+          except (OSError, ValueError):
+              units = []
+          packages = {"meerkat-meta", "meerkat-mob", "meerkat-mob-mcp", "meerkat-runtime", "meerkat-core"}
+          reported = 0
+          for unit in units:
+              if unit["name"] in packages:
+                  target = re.sub(r'[^a-zA-Z0-9_ ."-]', "", unit["target"]) or "lib"
+                  print(f'{unit["name"]} {target.strip()} start={unit["start"]:.1f}s duration={unit["duration"]:.1f}s')
+                  reported += 1
+          if not reported:
+              print("No gateway compile times available")
+          PY
 
       - name: Check Linux binary portability
         if: runner.os == 'Linux'
@@ -1516,7 +1553,9 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve_release.outputs.sha }}
-          fetch-depth: 0
+          # Collection rechecks CI evidence with the first parent's reader and
+          # compares the candidate against that parent.
+          fetch-depth: 2
 
       - name: Collect verified original artifacts
         env:

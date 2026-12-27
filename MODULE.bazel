@@ -34,6 +34,12 @@ bazel_dep(name = "toolchains_buildbuddy", version = "0.0.4")
 
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
+web_wasm_archives = use_repo_rule("//tools/buildbuddy:release_web_wasm.bzl", "web_wasm_archives")
+web_wasm_archives(
+    name = "release_web_crates",
+    lock = "//:Cargo.lock",
+)
+
 http_archive(
     name = "cargo_deny_darwin_arm64",
     build_file_content = 'exports_files(["cargo-deny"])',

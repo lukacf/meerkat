@@ -1906,6 +1906,7 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
+          COMPOSITION_TESTS: ${{ matrix.composition_tests }}
           # The build jobs of a row that builds meerkat-meta follow the
           # runner's memory (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
@@ -1978,10 +1979,17 @@ jobs:
             export TOOLKIT_SHARED_TEST_PYTHON="${connect_python}" TOOLKIT_D5_TEST_PYTHON="${connect_python}"
             echo "Connect test Python: ${connect_python}"
           fi
+          # Only a push with both Console suites shares the build. Still
+          # run the unit tests if the composition tests fail.
+          composition_rc=0
+          if [[ -n "${COMPOSITION_TESTS:-}" ]]; then
+            bash scripts/ci-connect-composition.sh || composition_rc=$?
+          fi
           rc=0
           # shellcheck disable=SC2086
           ./scripts/repo-cargo nextest run ${PACKAGES} ${TARGETS} --profile ci-pr "${partition_args[@]}" "${filter_args[@]}" \
             --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail || rc=$?
+          if (( composition_rc != 0 )); then exit "$composition_rc"; fi
           if (( rc != 0 )); then
             # Only nextest's no-tests exit can be a planned empty unit row.
             [[ $rc == 4 && -n "${EMPTY_UNITS}" && -z "${PARTITION}${FILTER}${KNOWN_REDS}" ]] || exit "$rc"
@@ -3004,6 +3012,7 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
+          COMPOSITION_TESTS: ${{ matrix.composition_tests }}
           # True for a row that builds meerkat-meta: the rows of the swap step
           # above (the part rows of meta, meta[openai-live] and
           # meta[extension-state]). Such a row's build-job count follows the
@@ -3110,10 +3119,17 @@ jobs:
             export TOOLKIT_SHARED_TEST_PYTHON="${connect_python}" TOOLKIT_D5_TEST_PYTHON="${connect_python}"
             echo "Connect test Python: ${connect_python}"
           fi
+          # Only a push with both Console suites shares the build. Still
+          # run the unit tests if the composition tests fail.
+          composition_rc=0
+          if [[ -n "${COMPOSITION_TESTS:-}" ]]; then
+            bash scripts/ci-connect-composition.sh || composition_rc=$?
+          fi
           rc=0
           # shellcheck disable=SC2086
           ./scripts/repo-cargo nextest run ${PACKAGES} ${TARGETS} --profile ci-pr "${partition_args[@]}" "${filter_args[@]}" \
             --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail || rc=$?
+          if (( composition_rc != 0 )); then exit "$composition_rc"; fi
           if (( rc != 0 )); then
             # Only nextest's no-tests exit can be a planned empty unit row.
             [[ $rc == 4 && -n "${EMPTY_UNITS}" && -z "${PARTITION}${FILTER}${KNOWN_REDS}" ]] || exit "$rc"
@@ -3312,6 +3328,7 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           TARGETS: ${{ matrix.targets }}
+          COMPOSITION_TESTS: ${{ matrix.composition_tests }}
           # The build jobs of a row that builds meerkat-meta follow the
           # runner's memory (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
@@ -3377,10 +3394,17 @@ jobs:
             export TOOLKIT_SHARED_TEST_PYTHON="${connect_python}" TOOLKIT_D5_TEST_PYTHON="${connect_python}"
             echo "Connect test Python: ${connect_python}"
           fi
+          # Only a push with both Console suites shares the build. Still
+          # run the unit tests if the composition tests fail.
+          composition_rc=0
+          if [[ -n "${COMPOSITION_TESTS:-}" ]]; then
+            bash scripts/ci-connect-composition.sh || composition_rc=$?
+          fi
           rc=0
           # shellcheck disable=SC2086
           ./scripts/repo-cargo nextest run ${PACKAGES} ${TARGETS} --profile ci-pr "${partition_args[@]}" "${filter_args[@]}" \
             --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail || rc=$?
+          if (( composition_rc != 0 )); then exit "$composition_rc"; fi
           if (( rc != 0 )); then
             # Only nextest's no-tests exit can be a planned empty unit row.
             [[ $rc == 4 && -n "${EMPTY_UNITS}" && -z "${PARTITION}${FILTER}${KNOWN_REDS}" ]] || exit "$rc"

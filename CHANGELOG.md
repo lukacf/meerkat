@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.34] - 2026-12-27
+
 ### Breaking
 
 - **Rust hosts replaying supervisor inputs (behavior change).** While
@@ -64664,7 +64666,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.33...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.34...HEAD
+[0.9.34]: https://github.com/lukacf/meerkat/compare/v0.9.33...v0.9.34
 [0.9.33]: https://github.com/lukacf/meerkat/compare/v0.9.32...v0.9.33
 [0.9.32]: https://github.com/lukacf/meerkat/compare/v0.9.31...v0.9.32
 [0.9.31]: https://github.com/lukacf/meerkat/compare/v0.9.30...v0.9.31

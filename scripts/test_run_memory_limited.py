@@ -25,7 +25,9 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -817,8 +819,80 @@ class RunMemoryLimitedTests(unittest.TestCase):
         action = WINDOWS_ACTION.read_text()
         self.assertIn("        MEMORY_LIMITED: ${{ github.action_path }}/../../../scripts/run-memory-limited\n", action)
         self.assertIn('        bash "${MEMORY_LIMITED}" "Windows cross-build" \\\n'
+                      '          python3 "${WINDOWS_JOBS}" "${jobs}" "${late_jobs}" \\\n'
                       "          cargo xwin build --locked --release --target x86_64-pc-windows-msvc \\\n", action)
         self.assertEqual(action.count("cargo xwin build"), 1)
+
+
+
+class WindowsJobsTests(unittest.TestCase):
+    def test_grant_more_jobs_only_after_all_three_windows_rlibs(self):
+        # Stand in for Cargo and observe the actual inherited jobserver pipe.
+        # The child owns one implicit slot, so a 2 -> 4 build gets 1 + 2 tokens.
+        probe = """
+import json, os, select, sys
+assert sys.argv[1:] == ["--message-format=json-render-diagnostics"]
+assert os.environ["CARGO_BUILD_JOBS"] == "2"
+reader, writer = map(int, os.environ["CARGO_MAKEFLAGS"].split("auth=")[1].split(","))
+assert os.read(reader, 10) == b"+"
+def emit(name, root="x86_64-pc-windows-msvc", ext=".rlib"):
+    print(json.dumps({"reason": "compiler-artifact", "target": {"name": name, "kind": ["lib"]},
+                      "filenames": [f"target/{root}/release/deps/lib{name}-hash{ext}"]}), flush=True)
+emit("meerkat_runtime")
+emit("meerkat_machine_schema")
+emit("meerkat_runtime")
+emit("meerkat_mob", root="host")
+emit("meerkat_mob", ext=".rmeta")
+assert not select.select([reader], [], [], 0.1)[0]
+emit("meerkat_mob")
+assert select.select([reader], [], [], 4)[0]
+assert os.read(reader, 10) == b"++"
+emit("meerkat_mob")
+assert not select.select([reader], [], [], 0.1)[0]
+sys.exit(37)
+"""
+        result = subprocess.run([sys.executable, REPO / "scripts/windows-cross-jobs.py", "2", "4",
+                                 sys.executable, "-c", probe], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("large libraries complete"), 1)
+
+    def test_missing_artifacts_keep_the_initial_limit_and_small_runners_keep_explicit_jobs(self):
+        for maximum in ("2", "4"):
+            with self.subTest(maximum=maximum):
+                result = subprocess.run([sys.executable, REPO / "scripts/windows-cross-jobs.py", "2", maximum,
+                                         sys.executable, "-c", "import sys; print('args', *sys.argv[1:])"],
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "args --jobs 2" if maximum == "2"
+                                 else "args --message-format=json-render-diagnostics")
+
+    @unittest.skipUnless(shutil.which("zip"), "requires the release zip tool")
+    def test_windows_packaging_waits_for_all_checks_and_propagates_one_failure(self):
+        script = textwrap.dedent(WINDOWS_ACTION.read_text().split("    - name: Package Windows archives\n")[1]
+                                 .split("      run: |\n")[1])
+        target = "x86_64-pc-windows-msvc"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binaries = root / "target" / target / "release"
+            binaries.mkdir(parents=True)
+            for name in ("rkat", "rkat-rpc", "rkat-rest", "rkat-mcp"):
+                (binaries / (name + ".exe")).write_bytes(b"version 0.9.34")
+            check = root / "check.py"
+            check.write_text(
+                'import pathlib, sys, time\n'
+                'name = pathlib.Path(sys.argv[1]).name\n'
+                'if name.startswith("rkat-rpc-"): sys.exit(9)\n'
+                'time.sleep(0.1)\n'
+                'pathlib.Path(name + ".checked").touch()\n'
+            )
+            output = root / "result"
+            env = dict(os.environ, TARGET=target, VERSION="v0.9.34", GITHUB_OUTPUT=str(output),
+                       SHAPE_CHECK=str(check), MARKER_GUARD=str(REPO / "scripts/check-release-binary-markers"))
+            result = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True,
+                                    text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(len(list(root.glob("*.checked"))), 3, result.stdout + result.stderr)
+            self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

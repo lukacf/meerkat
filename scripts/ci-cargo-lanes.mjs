@@ -1755,6 +1755,7 @@ function isLaneDefinitionPath(path) {
     path === "scripts/ci-cargo-lanes.mjs" ||
     path === "scripts/ci-cargo-lanes-selftest.mjs" ||
     path === "scripts/ci-hook-coverage.mjs" ||
+    path === "scripts/ci-connect-composition.sh" ||
     path === "scripts/ci-verify-row-binaries.mjs" ||
     path === "scripts/ci-non-rust-readers.mjs" ||
     path === "scripts/ci-release-evidence.mjs" ||
@@ -1858,6 +1859,7 @@ function isGlobalPath(path) {
     path === "scripts/ci-cargo-lanes.mjs" ||
     path === "scripts/ci-cargo-lanes-selftest.mjs" ||
     path === "scripts/ci-hook-coverage.mjs" ||
+    path === "scripts/ci-connect-composition.sh" ||
     path === "scripts/ci-verify-row-binaries.mjs" ||
     path === "scripts/ci-non-rust-readers.mjs" ||
     path === "scripts/ci-release-evidence.mjs" ||
@@ -4075,6 +4077,7 @@ function plan(args) {
       return { ...row, ...empty, package_flags: withTestFeatures(row.package_flags, byName), targets: flags.join(" ") };
     });
   }
+  pairConnectConsole(result);
   // Long rows first (see the header).
   const durations = readRowDurations(args.rowDurations || resolve(root, ROW_DURATIONS));
   result.waves = {
@@ -4109,7 +4112,7 @@ function plan(args) {
     main_unit: rowsOf([...result.main_unit_shards, ...result.main_feature_unit_shards]),
     main_archive_build: rowsOf(result.main_archive_builds),
     main_archive_run: result.main_archive_runs.map((row) => ({ name: row.name, product: archiveProducts.get(row.archive) ?? null })),
-    integration: rowsOf([...result.integration_suites, ...result.reader_rows]),
+    integration: rowsOf(integrationJobs(result)),
     closure_tests: rowsOf(result.closure_test_rows),
     feature_check: rowsOf(result.feature_check_jobs),
     closure_check: rowsOf(result.closure_check_rows ?? [], downstreamOfCore),
@@ -4318,6 +4321,27 @@ function archiveMatrixOf(rows) {
   });
 }
 
+// RC2 52120610289 spent 93m31 and 85m30 building on two runners for
+// 41s of tests. Pair only independently selected suites with the exact
+// same Cargo features. Preserve the logical suite for affected-tests and
+// reader coverage. The matrix and product evidence use integrationJobs.
+export function pairConnectConsole(result) {
+  if (result.event !== "push" || !result.rust_changed) return;
+  const composition = result.integration_suites.find((row) => row.name === "connect-console-composition");
+  if (composition?.test_flags !== "--test mobkit_setup_member" || composition.transition_exclusivity_mode) return;
+  const units = result.main_feature_unit_shards.filter((row) => row.name === "connect[console]");
+  if (units.length !== 1) return;
+  const unit = units[0];
+  if (unit.package_flags !== "-p meerkat-connect --features console" || unit.package_flags !== composition.package_flags ||
+      unit.targets !== "--lib --bins" || unit.partition || unit.rust_min_stack || unit.known_reds) return;
+  unit.composition_tests = composition.test_flags;
+  composition.paired_with = unit.name;
+}
+
+function integrationJobs(result) {
+  return [...result.integration_suites.filter((suite) => !suite.paired_with), ...result.reader_rows];
+}
+
 function matrixOf(shards, { placeholder = true } = {}) {
   const include = shards.map((shard) => ({
     name: shard.name,
@@ -4325,6 +4349,7 @@ function matrixOf(shards, { placeholder = true } = {}) {
     ...(shard.targets ? { targets: shard.targets } : {}),
     ...(shard.empty_units ? { empty_units: shard.empty_units } : {}),
     ...(shard.test_flags ? { tests: shard.test_flags } : {}),
+    ...(shard.composition_tests ? { composition_tests: shard.composition_tests } : {}),
     ...(shard.transition_exclusivity_mode ? { transition_exclusivity_mode: shard.transition_exclusivity_mode } : {}),
     ...(shard.rust_min_stack ? { rust_min_stack: String(shard.rust_min_stack) } : {}),
     ...(shard.partition ? { partition: shard.partition } : {}),
@@ -4480,7 +4505,7 @@ function githubOutput(result) {
   scalar("main_archive_run_count", String(result.main_archive_runs.length));
   scalar("main_archive_run_matrix", archiveMatrixOf(result.main_archive_runs));
   // The integration lane runs the selected suites and the reader rows.
-  const integrationRows = [...result.integration_suites, ...result.reader_rows];
+  const integrationRows = integrationJobs(result);
   scalar("integration_count", String(integrationRows.length));
   scalar("reader_not_run", result.reader_not_run.join(" "));
   // The reader rows that keep a split library's whole test binary, each with

@@ -43,6 +43,7 @@ import {
   MOB_CHAIN_CLIPPY_HEADS,
   MOB_CHAIN_INVALIDATED,
   PARTITIONED_UNIT_PACKAGES,
+  pairConnectConsole,
   PR_UNIT_BUDGET_MINUTES,
   RELEASE_CANDIDATE_PATHS,
   ROW_DURATIONS,
@@ -1357,6 +1358,7 @@ for (const path of [
   "scripts/cargo-fast-nextest",
   "scripts/ci-cargo-lanes.mjs",
   "scripts/ci-hook-coverage.mjs",
+  "scripts/ci-connect-composition.sh",
   "scripts/ci-verify-row-binaries.mjs",
   "scripts/ci-non-rust-readers.mjs",
   // They decide when a release projection reuses its parent's evidence.
@@ -3686,12 +3688,33 @@ if (section()) {
     "connect/crates/meerkat-connect/tests/mobkit_setup_member.rs",
     "meta/crates/meerkat-meta/src/lib.rs",
   ]) {
-    const console = planFor([path], ["--event", "push"]).integration_suites.find(
-      (suite) => suite.name === "connect-console-composition",
-    );
+    const push = planFor([path], ["--event", "push"]);
+    const console = push.integration_suites.find((suite) => suite.name === "connect-console-composition");
     assert.ok(console, `${path} runs the Connect console composition suite`);
     assert.equal(console.package_flags, "-p meerkat-connect --features console");
     assert.equal(console.test_flags, "--test mobkit_setup_member");
+    assert.equal(console.paired_with, "connect[console]");
+    assert.ok(!push.row_products.integration.some((row) => row.name === console.name));
+    assert.ok(push.row_products.main_unit.some((row) => row.name === console.paired_with && row.product === "connect"));
+    const github = run(["--format", "github", "--event", "push", "--", path]);
+    assert.equal(github.status, 0, github.stderr);
+    const lines = Object.fromEntries(github.stdout.trim().split("\n").map((line) =>
+      [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+    const paired = bothWaves(lines, "main_unit_shard_matrix", "main_unit_rest_shard_matrix")
+      .filter((row) => row.composition_tests);
+    assert.deepEqual(paired.map((row) => [row.name, row.packages, row.targets, row.composition_tests]), [
+      [console.paired_with, console.package_flags, "--lib --bins", console.test_flags],
+    ]);
+    assert.ok(!JSON.parse(lines.integration_matrix).include.some((row) => row.name === console.name));
+    // Any change in selection must leave the original integration job intact.
+    const { paired_with, ...suite } = console;
+    const { composition_tests, ...unit } = push.main_feature_unit_shards.find((row) => row.name === paired_with);
+    assert.equal(composition_tests, suite.test_flags);
+    for (const units of [[], [unit, unit], [{ ...unit, partition: "count:1/2" }], [{ ...unit, package_flags: "-p meerkat-connect" }]]) {
+      const separate = { ...suite };
+      pairConnectConsole({ event: "push", rust_changed: true, integration_suites: [separate], main_feature_unit_shards: units });
+      assert.equal(separate.paired_with, undefined);
+    }
   }
   const consolePr = planFor(["connect/crates/meerkat-connect/tests/mobkit_setup_member.rs"], ["--event", "pull_request"]);
   assert.ok(!names(consolePr).includes("meerkat-connect"), "a pull request runs no suite that compiles meerkat-mob");
@@ -3970,9 +3993,12 @@ if (section()) {
     const stub = (name, script) => writeFileSync(join(scratch, "scripts", name), `#!/usr/bin/env bash\n${script}\n`, { mode: 0o755 });
     assert.equal(spawnSync("git", ["init", "-q", scratch]).status, 0);
     symlinkSync(resolve(here, "ci-verify-row-binaries.mjs"), join(scratch, "scripts/ci-verify-row-binaries.mjs"));
+    symlinkSync(resolve(here, "ci-connect-composition.sh"), join(scratch, "scripts/ci-connect-composition.sh"));
     stub("repo-cargo", [
       'if [[ $2 == list ]]; then echo "$INVENTORY"; exit 0; fi',
       'echo "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"',
+      'if [[ " $* " == *" --no-run "* ]]; then exit "${BUILD_RC:-0}"; fi',
+      'if [[ " $* " == *" --test mobkit_setup_member "* ]]; then exit "${COMPOSITION_RC:-0}"; fi',
       'exit "${RUN_RC:-0}"',
     ].join("\n"));
     // Each prints a path for a row that needs it, and nothing for any other.
@@ -4013,6 +4039,29 @@ if (section()) {
             ...overrides,
           },
         });
+        if (job !== "unit") {
+          assert.ok(lines.includes("          COMPOSITION_TESTS: ${{ matrix.composition_tests }}"));
+          const pair = (overrides) => empty({
+            PACKAGES: "-p meerkat-connect --features console", TARGETS: "--lib --bins", EMPTY_UNITS: "",
+            FILTER: "not test(=flaky)", COMPOSITION_TESTS: "--test mobkit_setup_member", RUN_RC: "0",
+            ...overrides,
+          });
+          const success = pair({});
+          assert.equal(success.status, 0, success.stderr);
+          const prefix = "nextest run -p meerkat-connect --features console";
+          assert.deepEqual(success.stdout.trim().split("\n"), [
+            prefix + " --lib --bins --test mobkit_setup_member --profile ci-pr --no-run",
+            prefix + " --test mobkit_setup_member --profile ci-pr --no-tests=fail --no-fail-fast --status-level slow --final-status-level slow",
+            prefix + " --lib --bins --profile ci-pr -E not test(=flaky) --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail",
+          ]);
+          assert.equal(pair({ BUILD_RC: "101" }).status, 101);
+          for (const code of [4, 100]) {
+            assert.equal(pair({ RUN_RC: String(code) }).status, code);
+            const red = pair({ COMPOSITION_RC: String(code) });
+            assert.equal(red.status, code);
+            assert.equal(red.stdout.trim().split("\n").length, 3, "unit tests still ran");
+          }
+        }
         const planned = empty({});
         assert.equal(planned.status, 0, planned.stderr);
         assert.match(planned.stdout, /::notice::0 selected by plan .*meta-store-conformance/);
@@ -4605,6 +4654,7 @@ if (section()) {
     "scripts/ci-cargo-lanes.mjs",
     "scripts/ci-cargo-lanes-selftest.mjs",
     "scripts/ci-hook-coverage.mjs",
+    "scripts/ci-connect-composition.sh",
     "scripts/ci-verify-row-binaries.mjs",
     "scripts/ci-non-rust-readers.mjs",
   ]) {
@@ -5795,7 +5845,7 @@ if (section()) {
     const sizes = {
       clippy: plan.shards.length,
       main_unit: plan.main_unit_shards.length + plan.main_feature_unit_shards.length,
-      integration: plan.integration_suites.length + plan.reader_rows.length,
+      integration: plan.integration_suites.filter((row) => !row.paired_with).length + plan.reader_rows.length,
       closure_tests: plan.closure_test_rows.length,
       feature_check: plan.feature_check_jobs.length,
       main_archive_build: plan.main_archive_builds.length,

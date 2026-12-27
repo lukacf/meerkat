@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,7 @@ const LOCK_HEARTBEAT_FILE = path.join(LOCK_DIR, "heartbeat");
 const CRATE_DIR = path.resolve(SDK_DIR, "../../crates/meerkat-web-runtime");
 const WORKSPACE_DIR = path.resolve(SDK_DIR, "../..");
 const CACHE_MANIFEST = path.join(OUT_DIR, ".meerkat-wasm-build.json");
+const RELEASE_WASM = process.env.MEERKAT_WEB_RELEASE_WASM;
 const WASM_PACK_BIN =
   process.env.RKAT_WASM_PACK_BIN || process.env.WASM_PACK || "wasm-pack";
 const CARGO_BIN = process.env.CARGO || "cargo";
@@ -308,7 +310,9 @@ async function collectPackageInputs(packageRoot) {
 }
 
 async function localCargoGraphInputs() {
-  const metadataText = await runCapture(CARGO_BIN, ["metadata", "--format-version", "1"], {
+  const args = ["metadata", "--format-version", "1"];
+  if (RELEASE_WASM !== undefined) args.push("--locked");
+  const metadataText = await runCapture(CARGO_BIN, args, {
     cwd: WORKSPACE_DIR,
   });
   const metadata = JSON.parse(metadataText);
@@ -350,7 +354,7 @@ async function localCargoGraphInputs() {
   return [...new Set(inputs)].sort();
 }
 
-async function computeSourceHash() {
+async function computeSourceHash(linkedHash) {
   const hash = createHash("sha256");
   hash.update("meerkat-web-runtime-wasm-v1\n");
   hash.update(`rustflags=${JSON.stringify(WASM_RUSTFLAGS)}\n`);
@@ -361,7 +365,14 @@ async function computeSourceHash() {
   for (const [key, value] of Object.entries(RELEASE_CARGO_PROFILE_ENV).sort()) {
     hash.update(`${key}=${value}\n`);
   }
-  hash.update(`wasm-pack=${(await runCapture(WASM_PACK_BIN, ["--version"])).trim()}\n`);
+  const version = (await runCapture(WASM_PACK_BIN, ["--version"])).trim();
+  hash.update(`wasm-pack=${version}\n`);
+  if (linkedHash) {
+    if (version !== "wasm-pack 0.13.1") {
+      throw new Error(`prelinked release needs wasm-pack 0.13.1, found ${version}`);
+    }
+    hash.update(`linked_sha256=${linkedHash}\n`);
+  }
   const inputs = await localCargoGraphInputs();
   for (const filePath of inputs) {
     const relativePath = path.relative(WORKSPACE_DIR, filePath);
@@ -373,7 +384,7 @@ async function computeSourceHash() {
 }
 
 async function cacheIsValid(sourceHash) {
-  if (FORCE_REBUILD) {
+  if (RELEASE_WASM !== undefined || FORCE_REBUILD) {
     return false;
   }
   for (const output of REQUIRED_OUTPUTS) {
@@ -424,20 +435,49 @@ async function verifySpawnFrames() {
     "release",
     "meerkat_web_runtime.wasm",
   );
-  const { largest, instances } = assertSpawnFrameBudget(
-    new Uint8Array(await readFile(linked)),
-    undefined,
-    linked,
-  );
+  checkFrames(await readFile(linked), linked);
+}
+
+function checkFrames(bytes, linked) {
+  const { largest, instances } = assertSpawnFrameBudget(bytes, undefined, linked);
   console.log(
     `meerkat web wasm spawn frames: largest ${largest.frameBytes} bytes of ${instances} instances`,
   );
 }
 
+// Use the same wasm-pack pipeline (bindgen, wasm-opt, npm metadata and
+// licenses) on a linked module from the release job. The temporary Cargo
+// adapter is visible only to wasm-pack, never to the source graph query.
+async function prepareReleaseWasm(target) {
+  if (!path.isAbsolute(RELEASE_WASM) || !(await lstat(RELEASE_WASM)).isFile()) {
+    throw new Error("MEERKAT_WEB_RELEASE_WASM must name an absolute regular file");
+  }
+  if (
+    WASM_PACK_MODE !== "no-install" || !WASM_OPT ||
+    BUILD_PROFILE !== "release" || BUILD_SETTINGS.opt_level !== "s" ||
+    BUILD_SETTINGS.codegen_units !== "256" ||
+    WASM_BUILD.cargoArgs[1] !== wasmBuildEnv({}).cargoArgs[1]
+  ) {
+    throw new Error("prelinked wasm requires the pinned release settings and no-install mode");
+  }
+  const bytes = await readFile(RELEASE_WASM);
+  assertWasmStack(bytes, undefined, RELEASE_WASM);
+  checkFrames(bytes, RELEASE_WASM);
+  await writeFile(path.join(target, "linked.wasm"), bytes);
+  const adapter = path.join(target, "cargo");
+  await symlink(path.join(WORKSPACE_DIR, "scripts/release-web-wasm-cargo.sh"), adapter);
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
 async function run() {
   const heartbeat = await acquireLock();
+  let target;
   try {
-    const source = await computeSourceHash();
+    if (RELEASE_WASM !== undefined) {
+      target = await mkdtemp(path.join(tmpdir(), "meerkat-web-release-"));
+    }
+    const linkedHash = target && await prepareReleaseWasm(target);
+    const source = await computeSourceHash(linkedHash);
     if (await cacheIsValid(source.hash)) {
       await verifyWasmStack();
       console.log(
@@ -458,6 +498,18 @@ async function run() {
       }
     }
 
+    const env = wasmBuildEnv(wasmPackEnv(RELEASE_CARGO_PROFILE_ENV)).env;
+    if (target) {
+      Object.assign(env, {
+        WEB_REAL_CARGO: CARGO_BIN,
+        WEB_CARGO_PATH: env.PATH,
+        WEB_CARGO_CONFIG: WASM_BUILD.cargoArgs[1],
+        WEB_RUNTIME_CRATE: CRATE_DIR,
+        CARGO_TARGET_DIR: target,
+        CARGO: path.join(target, "cargo"),
+        PATH: `${target}${path.delimiter}${env.PATH}`,
+      });
+    }
     await new Promise((resolve, reject) => {
       const profileArgs =
         BUILD_PROFILE === "release" ? [] : [`--${BUILD_PROFILE}`];
@@ -479,7 +531,7 @@ async function run() {
         {
           cwd: SDK_DIR,
           stdio: "inherit",
-          env: wasmBuildEnv(wasmPackEnv(RELEASE_CARGO_PROFILE_ENV)).env,
+          env,
         },
       );
       child.on("error", (error) => {
@@ -507,7 +559,15 @@ async function run() {
     await rm(path.join(OUT_DIR, ".gitignore"), { force: true });
     // Before the cache manifest: a module that fails is rebuilt next time.
     await verifyWasmStack();
-    await verifySpawnFrames();
+    if (target) {
+      const linked = path.join(target, "wasm32-unknown-unknown/release/meerkat_web_runtime.wasm");
+      if (await fileExists(path.join(target, "linked.wasm")) ||
+          createHash("sha256").update(await readFile(linked)).digest("hex") !== linkedHash) {
+        throw new Error("wasm-pack did not consume the supplied release wasm");
+      }
+    } else {
+      await verifySpawnFrames();
+    }
     await writeFile(
       CACHE_MANIFEST,
       JSON.stringify(
@@ -524,6 +584,7 @@ async function run() {
   } finally {
     clearInterval(heartbeat);
     await releaseLock();
+    if (target) await rm(target, { recursive: true, force: true });
   }
 }
 

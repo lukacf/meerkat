@@ -22,6 +22,19 @@ if [[ -n "${version}" && "${package_version}" != "${version}" ]]; then
   exit 1
 fi
 
+# A release job may supply the linked runtime from its separate compile.
+# Keep npm's input directory fixed and fail before installing anything if the
+# handoff is missing. Only an unset variable selects the normal Cargo build.
+if [[ -n "${MEERKAT_WEB_RELEASE_WASM+x}" ]]; then
+  if [[ "${MEERKAT_WEB_RELEASE_WASM}" != /* || ! -f "${MEERKAT_WEB_RELEASE_WASM}" ||
+        -L "${MEERKAT_WEB_RELEASE_WASM}" || ! -s "${MEERKAT_WEB_RELEASE_WASM}" ]]; then
+    echo "MEERKAT_WEB_RELEASE_WASM must name an absolute, nonempty regular file" >&2
+    exit 1
+  fi
+  export MEERKAT_WEB_WASM_PACK_MODE=no-install
+  export MEERKAT_WEB_WASM_OUT_DIR="${root}/sdks/web/wasm"
+fi
+
 npm install --ignore-scripts
 
 npm run build &

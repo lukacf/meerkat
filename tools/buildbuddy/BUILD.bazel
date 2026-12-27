@@ -1,4 +1,5 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load(":release_web_wasm.bzl", "release_web_wasm")
 
 filegroup(
     name = "build_file",
@@ -37,6 +38,32 @@ RUST_TOOLCHAIN_DATA = [
     "@@rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools//:rustdoc",
     "@@rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools//:rustfmt",
 ]
+
+# The remote link uses the release Linux platform's pinned Bullseye image
+# and the same host tools and wasm32 standard library as the browser lanes.
+# Four workers with the release catalog lock avoid overlapping the largest
+# compilers. Reserve extra space above the measured single-rustc peak.
+release_web_wasm(
+    name = "release_web_wasm",
+    archives = "@release_web_crates//:archives",
+    builder = "release_web_wasm.py",
+    exec_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    exec_properties = {
+        "EstimatedCPU": "4",
+        "EstimatedMemory": "32GB",
+        # Leave ten minutes under the submitter RPC timeout for transfer.
+        "default-timeout": "80m",
+        "dockerNetwork": "off",
+    },
+    node = "@node_linux_x86_64//:bin/node",
+    python = "@python_linux_x86_64//:python/bin/python3",
+    tags = ["manual"],
+    tools = [tool for tool in RUST_TOOLCHAIN_DATA if "rust_linux_x86_64" in tool] + [
+        "@python_linux_x86_64//:python",
+        "@rust_std_wasm32_unknown_unknown_1_97_0//:rust_std",
+    ],
+    workspace = "//:workspace_runfiles",
+)
 
 WASM_RUST_TOOLCHAIN_DATA = [
     "@@rules_rust++rust+rust_macos_aarch64__wasm32-unknown-unknown__stable_tools//:cargo",

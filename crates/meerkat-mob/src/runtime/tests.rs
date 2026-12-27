@@ -17791,6 +17791,21 @@ async fn create_test_mob_with_persistent_service(definition: MobDefinition) -> M
         .expect("create mob with persistent session service")
 }
 
+const CORRUPT_SESSION_METADATA: &str = "invalid-typed-session-metadata";
+
+fn assert_metadata_restore_rejected(error: &SessionError) {
+    assert!(error.is_restore_rejected());
+    assert_eq!(
+        error.structured_data(),
+        Some(serde_json::json!({
+            "kind": "session_restore_rejected",
+            "record": meerkat_core::service::SessionRestoreRecord::Metadata,
+            "retryable": false,
+        }))
+    );
+    assert!(!error.to_string().contains(CORRUPT_SESSION_METADATA));
+}
+
 #[cfg(feature = "runtime-adapter")]
 #[tokio::test]
 async fn test_persistent_shutdown_visibility_preserves_authority_archive_and_metadata_faults() {
@@ -17864,7 +17879,7 @@ async fn test_persistent_shutdown_visibility_preserves_authority_archive_and_met
     let corrupt_id = corrupt.id().clone();
     let mut corrupt_wire = serde_json::to_value(&corrupt).unwrap();
     corrupt_wire["metadata"][meerkat_core::session::SESSION_METADATA_KEY] =
-        serde_json::json!("invalid-typed-session-metadata");
+        serde_json::json!(CORRUPT_SESSION_METADATA);
     runtime_store
         .commit_session_snapshot(
             &meerkat_runtime::LogicalRuntimeId::for_session(&corrupt_id),
@@ -17882,11 +17897,8 @@ async fn test_persistent_shutdown_visibility_preserves_authority_archive_and_met
         .session_projection_visible(&corrupt_id)
         .await
         .expect_err("default visibility must preserve metadata faults");
-    assert!(
-        metadata_error
-            .to_string()
-            .contains("durable metadata failed typed restore")
-    );
+    assert_metadata_restore_rejected(&metadata_error);
+    assert_metadata_restore_rejected(&visibility_error);
     assert_eq!(visibility_error.to_string(), metadata_error.to_string());
 }
 

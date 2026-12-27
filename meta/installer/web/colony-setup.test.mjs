@@ -109,6 +109,80 @@ async function withSetup(t, props, fetch, check) {
   }
 }
 
+for (const outcome of ["saved", "unchanged", "refused", "changed review", "planner unavailable"]) {
+  test(`service approval recovery checks the selected team without replay (${outcome})`, async t => {
+    const read = { member: "writer:main", operation: "map.read", resource: "trail-map", purpose: "update" };
+    const team = JSON.stringify({ roster: [{ identity: read.member }], requirements: { project: "trails", needs: [read], may_request: [] } });
+    const file = { portable_team: team, portable_team_sha256: "a".repeat(64) };
+    const selection = { version: 1, sha256: file.portable_team_sha256 };
+    const review = { ...selection, status: "review", review_id: "first", team,
+      services: { authorized: false, ready: false, required: [{ ...read, tool: "map" }], servers: [] } };
+    const destination_sha256 = "b".repeat(64);
+    const approved = { ...review, services: { ...review.services, authorized: true, ready: true, destination_sha256 } };
+    const calls = [];
+    await withSetup(t, { version: 1, plan: { project: { name: "Trails", slug: "trails" } },
+      review: { file, ownsSelection: () => true } }, async (url, options) => {
+      const body = options.body && JSON.parse(options.body);
+      calls.push(body?.command?.action ?? body?.action ?? "GET");
+      if (!body) {
+        assert.equal(url, "/api/guide/example/colony?" + new URLSearchParams(selection));
+        if (calls.length === 1) return Response.json(review);
+        if (outcome === "saved" || outcome === "planner unavailable") return Response.json(approved);
+        if (outcome === "changed review") return Response.json({ ...review, review_id: "new" });
+        if (calls.length === 4) return Response.json({ ...approved, version: 2 });
+        return Response.json(review);
+      }
+      if (body.command.action === "prepare") return Response.json({ ...review, result: {
+        review_id: "preview", destination_sha256, review: { project: "trails", snapshots: [
+          { ...read, tool: "map", operator_reviewed: false, data: { text: "Path closed" } },
+        ] },
+      } });
+      if (outcome === "refused") return Response.json({ detail: "Review these choices again." }, { status: 409 });
+      if (outcome === "changed review") return Response.json({ ...approved, review_id: "new" });
+      if (outcome === "planner unavailable") return Response.json({ detail: "Planner reply lost." }, { status: 502 });
+      throw new Error("Connection lost");
+    }, async (button, click) => {
+      const field = selector => document.querySelector(".colony-services " + selector);
+      const edit = async (selector, value) => act(async () => {
+        const input = field(selector);
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
+        input.dispatchEvent(new window.Event(selector === "select" ? "change" : "input", { bubbles: true }));
+      });
+      await edit("select", "text");
+      await edit("textarea", "Path closed");
+      await click("Review service access");
+      await edit("input", "trails");
+      await click("Approve service setup");
+      assert.deepEqual(calls, ["GET", "prepare", "authorize"]);
+      assert.ok(!button("Approve service setup"));
+      assert.ok(button("Deploy").disabled);
+      if (outcome === "refused") {
+        assert.match(document.body.textContent, /Review these choices again/);
+        assert.equal(field("textarea").matches(":disabled"), false);
+        assert.ok(!button("Check setup status"));
+        return;
+      }
+      assert.ok(button("Review service access").matches(":disabled"));
+      await click("Check setup status");
+      if (outcome === "unchanged") {
+        assert.match(document.body.textContent, /could not verify this setup/);
+        assert.ok(button("Deploy").disabled && field("textarea").matches(":disabled"));
+        await click("Check setup status");
+        assert.equal(field("textarea").value, "Path closed");
+        assert.equal(field("textarea").matches(":disabled"), false);
+      }
+      if (outcome === "changed review") assert.ok(!field("textarea"));
+      assert.ok(!button("Check setup status"));
+      assert.equal(button("Deploy").disabled, outcome !== "saved" && outcome !== "planner unavailable");
+      assert.deepEqual(calls, ["GET", "prepare", "authorize", "GET", ...(outcome === "unchanged" ? ["GET"] : [])]);
+      if (outcome === "unchanged") {
+        await click("Review service access");
+        assert.ok(button("Approve service setup").disabled, "A fresh approval needs a fresh confirmation");
+      }
+    });
+  });
+}
+
 test("a stopped team with no original reads offers setup and pauses deployment while adding one", async t => {
   const member = "writer:main";
   const team = JSON.stringify({ roster: [{ identity: member }], requirements: { project: "trails", needs: [], may_request: [] } });

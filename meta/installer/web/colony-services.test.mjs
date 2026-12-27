@@ -48,7 +48,7 @@ test("only the chosen bindings travel in host order, with exact public argument 
 
 // Exercise the mounted controls at their host request boundary. No provider,
 // account, file or network is touched.
-async function mount(t, initial = services) {
+async function mount(t, initial = services, refresh) {
   const { window } = new JSDOM("<main></main>", { url: "http://localhost/" });
   const { document } = window;
   const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true };
@@ -73,7 +73,7 @@ async function mount(t, initial = services) {
   };
   const onReady = value => ready.push(value);
   const render = (value, requestedRead) => act(async () => root.render(React.createElement(ColonyServices,
-    { services: value, project: "trails", request, busy: false, onReady, requestedRead })));
+    { services: value, project: "trails", request, refresh, busy: false, onReady, requestedRead })));
   await render(initial);
   const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
   const click = async (label, response) => {
@@ -622,6 +622,41 @@ test("a pending update can be discarded after refresh without exposing prior cho
   await render(stopped);
   assert.equal(ready.at(-1), true);
   assert.deepEqual(calls, [{ action: "skip" }, { action: "skip" }]);
+});
+
+test("a lost discard reply cannot restore a source or confirmation when the same optional slot reopens", async t => {
+  let checks = 0;
+  const ui = await mount(t, stopped, async () => {
+    checks++;
+    await ui.render(stopped);
+  });
+  const { click, edit, document, render, ready, button, calls } = ui;
+  await click("Add optional services");
+  await edit("Source", "public");
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  await inspectPublic(ui, operation, { type: "object" });
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  const row = { ...skipped, url: endpoint, raw_operation: operation, public_definition_sha256: definition_sha256,
+    public_arguments: {} };
+  await click("Review additional services", { ...update, review: { project: "trails", http_reads: [row] } });
+  await render(pending);
+  await edit(`Type apply ${epoch} to approve this service setup`, "apply " + epoch);
+  assert.equal(button("Apply additional services").disabled, false);
+  await click("Discard service update", new Error("Reply lost"));
+  assert.equal(ready.at(-1), false);
+  assert.ok(!button("Apply additional services"));
+  await click("Check setup status");
+  assert.equal(checks, 1);
+  assert.equal(ready.at(-1), true);
+  await click("Add optional services");
+  assert.equal(document.querySelector("select").value, "");
+  assert.ok(button("Review additional services").disabled);
+  assert.ok(!document.querySelector('[type="checkbox"]'));
+  await edit("Source", "public");
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  assert.ok(button("List tools at maps.example").disabled);
+  assert.ok(!button("Review tool definition"));
+  assert.deepEqual(calls.map(row => row.action), ["discover", "inspect", "prepare", "skip"]);
 });
 
 test("interrupted additions require exact re-entry and refuse a different revision, digest or scope", async t => {

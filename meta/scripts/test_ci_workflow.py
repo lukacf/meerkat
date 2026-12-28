@@ -135,14 +135,20 @@ LIB_TEST_STEPS = {
     "rust-voice-lib": (
         "Voice lib cases",
         f"cases='{VOICE_CASES}'\n"
+        'inventory="${RUNNER_TEMP}/voice-nextest-list.json"\n'
+        'list_voice() {\n'
+        '  ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"\n'
+        '}\n'
         'if [[ "${PART}" == voice ]]; then\n'
-        '  inventory="${RUNNER_TEMP}/voice-nextest-list.json"\n'
-        '  ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" '
-        '--message-format json --lib -E "${cases}" > "${inventory}"\n'
+        '  list_voice\n'
         '  python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"\n'
         'else\n'
         '  own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
         '  if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
+        '  report="${CARGO_TARGET_DIR}/cargo-timings/voice-${GITHUB_SHA}-part${PART}.json"\n'
+        '  if ! list_voice || ! test -s "${inventory}" || ! mv "${inventory}" "${report}"; then\n'
+        '    echo "::warning::Could not retain voice inventory for part ${PART}"\n'
+        '  fi\n'
         'fi\n'
         './scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" '
         '--lib -E "${cases}" --no-tests=fail --no-fail-fast',
@@ -573,7 +579,7 @@ class CiWorkflowTests(unittest.TestCase):
         # own (each of the two jobs gained one build command), one fewer
         # since the voice lib job runs its two cases in one nextest command,
         # one more for the SDK productization row that ends test-python,
-        # and one inventory listing for the dedicated voice harness.
+        # and one inventory command shared by the voice harnesses.
         self.assertEqual(len(commands), 27, commands)
         self.assertNotIn("repo-cargo", INSTALLER_WORKFLOW.read_text())
 
@@ -1428,6 +1434,67 @@ class CiWorkflowTests(unittest.TestCase):
         # The step passes one --test per pattern, without letting the shell
         # expand them against the checkout.
         self.assertIn('read -r -a patterns <<< "${TESTS}"\n', job_block("rust-integration"))
+
+    def test_each_integration_shard_keeps_its_cargo_timing_report(self):
+        jobs = load(CI_WORKFLOW)["jobs"]
+        job = jobs["rust-integration"]
+        self.assertEqual(len(job["strategy"]["matrix"]["include"]), 6)
+        steps = steps_of(job)
+        (build,) = [step for step in steps if step.get("name") == "Integration tests"]
+        self.assertEqual(build["env"]["TESTS"], "${{ matrix.tests }}")
+        self.assertEqual(build["run"].splitlines(), [
+            'read -r -a patterns <<< "${TESTS}"',
+            'tests=()',
+            'for pattern in "${patterns[@]}"; do tests+=(--test "${pattern}"); done',
+            './scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" --timings '
+            "-E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-tests=fail --no-fail-fast",
+        ])
+        self.assertNotIn("continue-on-error", build)
+        self.assertNotIn("if", build)
+        stage, upload = steps[-2:]
+        self.assertEqual(stage["id"], "timings")
+        self.assertEqual(stage["if"], "${{ !cancelled() }}")
+        self.assertEqual(upload["if"], "${{ !cancelled() && steps.timings.outputs.ready == 'true' }}")
+        for step in (stage, upload):
+            self.assertIs(step["continue-on-error"], True)
+        self.assertEqual(upload["uses"], steps_of(jobs["rust-unit-build"])[-1]["uses"])
+        self.assertEqual(upload["with"], {
+            "name": "meta-ci-timings-${{ github.job }}-shard${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ runner.temp }}/cargo-timing.html",
+            "if-no-files-found": "ignore",
+            "retention-days": 7,
+        })
+
+        # The upload must never see a directory of arbitrary test outputs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            report = target / "cargo-timings" / "cargo-timing.html"
+            staged = root / report.name
+            output = root / "output"
+            env = {**os.environ, "RUNNER_TEMP": tmp, "CARGO_TARGET_DIR": str(target),
+                   "SCCACHE_GCS_BUCKET_NAME": FIXTURE_LOCATION_NAME, "GITHUB_OUTPUT": str(output)}
+
+            def collect():
+                result = subprocess.run(["bash", "-e", "-c", stage["run"]], env=env,
+                                        capture_output=True, text=True, check=True)
+                self.assertNotIn(FIXTURE_LOCATION_NAME, result.stdout + result.stderr)
+
+            collect()
+            report.parent.mkdir(parents=True)
+            other = report.with_name("unrelated.html")
+            other.write_text("unrelated")
+            report.symlink_to(other)
+            collect()
+            report.unlink()
+            report.write_text(f"<html>{FIXTURE_LOCATION_NAME}</html>")
+            collect()
+            self.assertFalse(staged.exists())
+            self.assertFalse(output.exists())
+            report.write_text("<html>timings</html>")
+            collect()
+            self.assertEqual(staged.read_bytes(), report.read_bytes())
+            self.assertEqual(output.read_text(), "ready=true\n")
 
     def test_the_machine_shard_installs_the_pinned_checker_and_runs_it(self):
         job = load(CI_WORKFLOW)["jobs"]["rust-integration"]

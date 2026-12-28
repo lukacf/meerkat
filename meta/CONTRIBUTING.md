@@ -288,6 +288,13 @@ edit to an omitted module or a local macro can generate a new test name
 that a source scan would miss. The fast lane also checks the selected
 names against the recorded union before running tests.
 
+When the numbered jobs run, their existing timing artifacts also retain
+`voice-<GITHUB_SHA>-part<N>.json` for seven days. For a refresh on the
+same tested tree, use those three lists from one successful run and
+attempt as `1.json`, `2.json` and `3.json` below and skip the numbered
+build loop. Check the PR merge tree against your checkout first. If a
+list is missing or stale, build it locally. PASS logs omit ignored tests.
+
 To refresh that evidence, run the following from the repository root
 on Linux after `scripts/unit-test-parts.py apply`. Review the resulting
 diff and commit the inventory with the change. If a generated name

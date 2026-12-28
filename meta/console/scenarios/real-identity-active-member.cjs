@@ -262,20 +262,33 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   assert.equal((await read("meta/identity/get", { name: "router:main" })).spec_digest, sibling.spec_digest);
 
   if (timing !== "idle") return;
-  // The activity timestamp can include the follow-up while idle progress
-  // still belongs to the preceding turn. Catching up during the check
-  // invalidates its answers, even when the session never changed.
   const resumedRun = await event(continuation, "run_started");
   assert.equal(resumedRun.run_id, next.run_id);
-  const settled = row => row?.session_id === start.session_id
-    && row.last_activity_ms >= next.timestamp_ms
-    && row.progress?.run_state === "idle" && row.progress.in_flight_work === 0
-    && row.progress.last_progress_at_ms >= resumedRun.timestamp_ms;
-  await eventually(async () => {
+  const { identity } = await read("meta/console/inspect_identity", { identity: name });
+  assert.equal(identity.session_id, next.session_id);
+  assert(identity.runtime_member_id);
+  const status = () => read("meta/member_status", { member_id: identity.runtime_member_id });
+  const idle = progress => progress?.run_state === "idle" && progress.in_flight_work === 0;
+  const settled = (row, progress) => row?.session_id === next.session_id
+    && row.last_activity_ms >= next.timestamp_ms && idle(row.progress)
+    && row.progress.last_progress_at_ms === progress.last_progress_at_ms;
+
+  // A status read can start before the turn and observe its completion.
+  // Its progress stamp need not follow run_started. The first read may join
+  // that observation. Compare the roster with a fresh read of the same member.
+  await status();
+  const progress = await eventually(async () => {
+    const member = await status();
+    assert.equal(member.current_session_id, next.session_id);
+    assert(idle(member.progress) && Number.isFinite(member.progress.last_progress_at_ms),
+      "the member has not reported idle progress");
     const response = await fetch(`${fixture.baseUrl}/console/experience?mobs=*`);
     assert.equal(response.status, 200);
-    return (await response.json()).agent_sidebar.live_snapshot.agents
-      .some(row => row.identity === name && settled(row));
+    const row = (await response.json()).agent_sidebar.live_snapshot.agents.find(row => row.identity === name);
+    assert(settled(row, member.progress),
+      `roster activity ${row?.last_activity_ms} vs completion ${next.timestamp_ms}, `
+      + `roster progress ${JSON.stringify(row?.progress)} vs member ${JSON.stringify(member.progress)}`);
+    return member.progress;
   }, "the reviewer is idle after the follow-up turn");
   await openAgent(name);
   await page.getByTestId(`roster-detail:${name}`).getByRole("button", { name: "Details", exact: true }).click();
@@ -289,7 +302,7 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   const roster = (await experience.json()).agent_sidebar.live_snapshot.agents;
   const reviewer = roster.find(row => row.identity === name);
   assert.equal(reviewer?.session_id, start.session_id);
-  assert(settled(reviewer), "the roster has observed the completed turn and its idle progress");
+  assert(settled(reviewer, progress), "the roster has observed the completed turn and its idle progress");
   await panel.locator(`[data-testid="inspect-refresh:${name}"]:enabled`).waitFor();
   await panel.getByTestId(`inspect-check:${name}`).click();
   // Require all three settings in the same observation.

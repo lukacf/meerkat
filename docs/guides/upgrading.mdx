@@ -12,6 +12,12 @@ release is in
 
 ## How to upgrade
 
+These notes follow `main`. A section can appear before its downloads are
+ready. Check the [release list](https://github.com/lukacf/meerkat/releases)
+for the matching `vX.Y.Z` and `meta-vX.Y.Z` assets for your platform.
+Keep your current installation until the SDKs and crates you use are
+also available at that version.
+
 Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 
 - **Keep everything on the same patch version.** The SDK handshake accepts
@@ -84,13 +90,21 @@ history before allowing new work.
 
 ## Upgrading to 0.9.36
 
-Follow the [upgrade steps](#steps) for Core and Meta together. Update
+Before moving from 0.9.35, [check availability](#how-to-upgrade) and
+follow the [upgrade steps](#steps) for Core and Meta together. Update
 exact Rust pins to `=0.9.36` and use the matching SDKs and binaries.
+This update does not require a storage migration from 0.9.35.
+
+The Forge Guide built from this source uses Core and Meta 0.9.36. The
+installer inputs for the Guide and agent teams reference published
+0.9.35 components. Check the [runtime versions in your Forge installation](/meta/forge/reference#version-and-runtimes)
+separately. A Core release does not upgrade a downloaded Forge package.
 
 If a GPT Live playback command loses its receipt, the owner of the
-original channel handles cleanup. A missing receipt does not establish
-whether anyone heard the audio. Check the session history before
-repeating an action.
+original channel handles cleanup without resending the command. A late
+close for that channel leaves its replacement open. A missing receipt
+does not establish whether anyone heard the audio. Check the session
+history before repeating an action.
 
 To roll back, restore your pre-upgrade backup with the matching 0.9.35
 binaries and SDKs.

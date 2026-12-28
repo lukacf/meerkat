@@ -329,8 +329,9 @@ choose whether to expose their services and tools.
 
 Meerkat is pre-1.0 and patch releases can contain declared public API breaks.
 Pin the Meerkat crate family together. The example tracks `main`, which can
-be ahead of crates.io. If 0.9.35 is unavailable, use `=0.9.34` throughout
-and follow the [0.9.34 Quickstart](https://github.com/lukacf/meerkat/blob/v0.9.34/docs/quickstart.mdx).
+be ahead of crates.io. If Cargo cannot find the version shown, [choose a
+published version](https://docs.rkat.ai/rust/overview#choose-a-published-version)
+for all Meerkat crates and use the examples from that release.
 
 ```toml
 meerkat = { version = "=0.9.36", features = ["sqlite-store", "session-store"] }

@@ -51,10 +51,11 @@ Meerkat? Read the [upgrade guide](/guides/upgrading) before replacing binaries.
   </Tab>
   <Tab title="Rust">
     Pin all Meerkat crates to the same exact version. The example tracks
-    `main`, which can be ahead of crates.io. **If Cargo cannot find 0.9.35**,
-    use the [0.9.34 Quickstart](https://github.com/lukacf/meerkat/blob/v0.9.34/docs/quickstart.mdx):
-    change `meerkat`, `meerkat-store` and `meerkat-tools` together to
-    `=0.9.34`. Keep the feature flags and Tokio version unchanged.
+    `main`, which can be ahead of crates.io. **If Cargo cannot find a pin**,
+    [choose a published version](/rust/overview#choose-a-published-version)
+    for `meerkat`, `meerkat-store` and `meerkat-tools` together. For example,
+    the [0.9.35 Quickstart](https://github.com/lukacf/meerkat/blob/v0.9.35/docs/quickstart.mdx)
+    uses `=0.9.35` for all three with the same feature flags and Tokio version.
 
     ```toml
     [dependencies]

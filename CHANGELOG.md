@@ -35,6 +35,11 @@ them.
 
 ## [Unreleased]
 
+### Documentation
+
+- The Meta quickstart and Rust SDK guide now use the published
+  `meerkat-meta` 0.9.37 crate in their examples.
+
 ## [0.9.37] - 2026-12-28
 
 ### Documentation

@@ -4,7 +4,7 @@ description: "Release packages, the Forge launcher and its settings, terminal co
 icon: "book"
 ---
 
-*Mirrored from Meerkat Meta main at [b440074f3f72](https://github.com/lukacf/meerkat/commit/b440074f3f72e0f052506c1da401402aa342192d) on 2026-12-27; Meta version 0.9.34 at that commit.*
+*Mirrored from Meerkat Meta main at [ed488068909d](https://github.com/lukacf/meerkat/commit/ed488068909d8c0e28a79a500d98bd4a1978ad48) on 2026-12-28; Meta version 0.9.35 at that commit.*
 
 ## Releases
 
@@ -65,6 +65,12 @@ Press Ctrl+C to stop a running Forge.
 
 Set these in the environment before running `start.sh`.
 
+For a new setup using Anthropic, the Linux 0.3.2 ZIP defaults to
+`claude-sonnet-4-6`. Forge built from the Meta 0.9.35 source defaults to
+`claude-opus-5-6`. Updating Core separately does not change the model
+in an extracted ZIP. To choose a model explicitly, set `MOBKIT_ARCHITECT_MODEL`
+to an ID available to your provider.
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `PYTHON_BIN` | `.venv/bin/python` if it exists, else `python3` | Python for setup checks and for creating a new `.venv`. It does not upgrade an existing `.venv`. |
@@ -72,7 +78,7 @@ Set these in the environment before running `start.sh`.
 | `META_FORGE_HOME` | `.studio` in the Forge folder | Private state folder. Keep using the same one when you return; separate running copies need separate state folders. |
 | `MOBKIT_LAUNCH_PORT`, `MOBKIT_LAUNCH_HOME` | none | Compatibility aliases. When both names are set, the `META_FORGE_*` value wins. |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | none | Model provider keys for Forge's own agents. Keys from the environment are read-only in **Guide settings**. A fresh setup uses the first configured provider in this order. |
-| `MOBKIT_ARCHITECT_MODEL` | `gpt-6.1-sol`, `claude-sonnet-4-6` or `gemini-3.1-pro-preview` for the provider | Model of the setup team. It must belong to the configured provider. |
+| `MOBKIT_ARCHITECT_MODEL` | OpenAI: `gpt-6.1-sol`. Anthropic: see above. Gemini: `gemini-3.1-pro-preview`. | Model of the setup team. It must belong to the configured provider. |
 | `MOBKIT_VISUALIZER_MODEL` | The setup team's model | Model of the animation programmer. |
 | `MOBKIT_VISUALIZER_REASONING` | `medium` | Reasoning effort of the OpenAI animation programmer: `low`, `medium` or `high`. |
 | `MOBKIT_IMPLEMENTATION_MODEL` | As for the setup team | Model of the application builder. |

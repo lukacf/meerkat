@@ -52444,12 +52444,48 @@ mod tests {
         assert_eq!(settled.evidence, LiveAssistantPlaybackEvidence::Unmeasured);
         assert!(settled.authoritative_final.is_none());
         assert!(settled.completion.is_none());
+        // A duplicate start after a cold restore must not resurrect A even
+        // while the slot is empty. Otherwise B loses to a settled item.
+        assert!(matches!(
+            fixture.admit().await,
+            Err(SessionError::Agent(AgentError::ConfigError(_)))
+        ));
+        assert_eq!(
+            service.live_assistant_playback_owner(id).await.unwrap(),
+            None
+        );
         let target_b = admit_b().await.expect("the freed slot accepts B");
         assert_eq!(target_b.channel_id(), channel_b.as_str());
         assert_eq!(target_b.interaction_id(), interaction_b);
         assert_eq!(
             service.live_assistant_playback_owner(id).await.unwrap(),
-            Some(channel_b)
+            Some(channel_b.clone())
+        );
+
+        // A delayed retry of A's close can race B. Check the persisted
+        // identity after replacing the actor, not just the in-memory owner.
+        assert!(
+            service
+                .resolve_live_assistant_playback_on_channel_close(id, channel_a.clone())
+                .await
+                .expect("a repeated close for A is harmless")
+                .is_none()
+        );
+        reload_actor(service, id).await;
+        let after_retry = service.export_live_session(id).await.unwrap();
+        assert_eq!(
+            after_retry.live_assistant_playback_target_for_channel(&channel_b),
+            Some(target_b)
+        );
+        assert_eq!(
+            after_retry.live_assistant_playback_settlement(
+                channel_a,
+                fixture.interaction,
+                "response",
+                "item",
+                0,
+            ),
+            Some(settled)
         );
     }
 

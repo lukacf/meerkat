@@ -638,6 +638,17 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # guidance_state_maps_lockstep among them).
 printf '%s\n' \
   '#!/bin/sh' \
+  'case "$*" in *"live_playback_composition.tla")' \
+  '  for arg in "$@"; do case "$arg" in *.cfg) cfg="$arg" ;; esac; done' \
+  '  case "$cfg" in' \
+  '    safety.cfg) echo "Model checking completed. No error has been found."; echo "1 states generated"; exit 0 ;;' \
+  '    skipFinal.cfg) expected=RetiredOwnerGone ;;' \
+  '    wrongOwner.cfg) expected=ReplacementOwnsSlot ;;' \
+  '    skipRecovery.cfg) expected=ReopenAfterRepair ;;' \
+  '    forgiveFailure.cfg) expected=FailureKeepsDebt ;;' \
+  '    *) expected="Never${cfg%.cfg}" ;;' \
+  '  esac' \
+  '  echo "Error: Invariant $expected is violated."; echo "State 2: witness"; exit 12 ;; esac' \
   'case "$*" in *"finite_admission_audit.tla")' \
   '  cfg=""; prev=""' \
   '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \

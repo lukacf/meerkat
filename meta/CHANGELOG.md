@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - GPT Live hands playback cleanup to the owner of the affected channel
   when a receipt goes missing. Reopening voice preserves the session.
+  A missing receipt leaves it uncertain whether the audio played. Check
+  the session history before repeating an action.
 
 ### Changed
 

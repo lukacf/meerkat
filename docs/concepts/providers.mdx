@@ -420,11 +420,11 @@ for all Meerkat crates. For example, use `=0.9.34` if 0.9.35 is unavailable.
 <CodeGroup>
 
 ```toml Anthropic-only feature selection
-meerkat = { version = "=0.9.35", default-features = false, features = ["anthropic", "jsonl-store"] }
+meerkat = { version = "=0.9.36", default-features = false, features = ["anthropic", "jsonl-store"] }
 ```
 
 ```toml All providers
-meerkat = { version = "=0.9.35", features = ["all-providers", "jsonl-store"] }
+meerkat = { version = "=0.9.36", features = ["all-providers", "jsonl-store"] }
 ```
 
 </CodeGroup>
@@ -1409,7 +1409,7 @@ for all Meerkat crates. For example, use `=0.9.34` if 0.9.35 is unavailable.
 
 ```toml
 # Exactly pin the pre-1.0 Meerkat crate family.
-meerkat = { version = "=0.9.35", features = ["sqlite-store", "session-store"] }
+meerkat = { version = "=0.9.36", features = ["sqlite-store", "session-store"] }
 ```
 
 The `meerkat` facade enables `anthropic`, `openai`, and `gemini` by

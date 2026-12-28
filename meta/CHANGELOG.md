@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.36] - 2026-12-28
+
+### Fixed
+
+- GPT Live hands playback cleanup to the owner of the affected channel
+  when a receipt goes missing. Reopening voice preserves the session.
+
+### Changed
+
+- Forge now records the published 0.9.35 gateway and Python SDK for its
+  Guide and agent team. The recorded Anthropic default is Claude Opus 5.6.
+
 ## [0.9.35] - 2026-12-27
 
 ### Changed

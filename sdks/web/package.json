@@ -1,6 +1,6 @@
 {
   "name": "@rkat/web",
-  "version": "0.9.35",
+  "version": "0.9.36",
   "description": "Browser SDK for Meerkat agent runtime (WASM)",
   "type": "module",
   "main": "./dist/index.js",

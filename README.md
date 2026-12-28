@@ -333,7 +333,7 @@ be ahead of crates.io. If 0.9.35 is unavailable, use `=0.9.34` throughout
 and follow the [0.9.34 Quickstart](https://github.com/lukacf/meerkat/blob/v0.9.34/docs/quickstart.mdx).
 
 ```toml
-meerkat = { version = "=0.9.35", features = ["sqlite-store", "session-store"] }
+meerkat = { version = "=0.9.36", features = ["sqlite-store", "session-store"] }
 ```
 
 ### Architecture

@@ -34,7 +34,10 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
    Keep the attention ledger and responsibility register witnesses
    outside the backup. Verify the copy before opening the state with a
    new version.
-3. Run `rkat storage doctor` (read-only) and keep its report.
+3. Run `rkat storage doctor` (read-only) and keep its report. If it finds
+   a realm in a parent project, [name that root explicitly](/guides/storage-operations#select-roots-and-realms)
+   for migration and pruning. Neither command searches parent directories
+   by default.
 4. Upgrade the binaries and SDKs (table below).
 5. Start the new version. It migrates durable state on first open. To
    migrate offline instead, run `rkat storage migrate` as a dry run, then

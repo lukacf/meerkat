@@ -822,6 +822,10 @@ class RunMemoryLimitedTests(unittest.TestCase):
                       '          python3 "${WINDOWS_JOBS}" "${jobs}" "${late_jobs}" \\\n'
                       "          cargo xwin build --locked --release --target x86_64-pc-windows-msvc \\\n", action)
         self.assertEqual(action.count("cargo xwin build"), 1)
+        # The Rust target alone does not narrow cargo-xwin's SDK download.
+        step = action.split("    - name: Cross-compile surface binaries\n", 1)[1].split("    - name:", 1)[0]
+        self.assertIn("        XWIN_ARCH: x86_64\n", step.split("      run: |", 1)[0])
+        self.assertIn("            -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server\n", step)
 
 
 

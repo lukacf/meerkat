@@ -44,6 +44,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   semver:
@@ -119,8 +120,11 @@ jobs:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
       - name: Measure and verify declared breaks
+        id: measure
         if: ${{ steps.unpublished.outputs.needed == 'true' }}
         env:
+          MEERKAT_META_BASELINE_TOKEN: ${{ github.token }}
+          MEERKAT_KEEP_META_RUSTDOC: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           MEERKAT_SEMVER_REPORT_OUT: ${{ runner.temp }}/semver-evidence/report.txt
         run: make semver-breaks-meta
 
@@ -188,5 +192,20 @@ jobs:
         with:
           name: ${{ github.event_name == 'push' && format('meta-semver-attestation-main-{0}', steps.candidate.outputs.tree_sha) || format('meta-semver-attestation-preview-{0}', steps.candidate.outputs.tree_sha) }}
           path: ${{ runner.temp }}/semver-evidence
+          if-no-files-found: error
+          retention-days: 30
+
+      # A separate optional artifact keeps both the attestation and the
+      # closed inventory of a Meta release unchanged. Only a later release
+      # whose baseline tag peels to this exact commit can use these docs.
+      - name: Retain measured Meta rustdoc for the next baseline
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.notes.outputs.baseline == 'published' && steps.measure.outputs.rustdoc_dir != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: meta-semver-rustdoc-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.measure.outputs.rustdoc_dir }}
           if-no-files-found: error
           retention-days: 30

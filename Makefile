@@ -1341,6 +1341,8 @@ semver-breaks-selftest:
 	@echo "$(GREEN)Self-testing the semver-breaks gates...$(NC)"
 	@$(PYTHON) scripts/test_check_semver_breaks.py
 	@$(PYTHON) scripts/test_semver_changed_crates.py
+	@$(PYTHON) scripts/test_meta_semver_baseline.py
+	@$(PYTHON) scripts/test_core_semver_baseline.py
 	@$(PYTHON) scripts/test_verify_semver_recovery_evidence.py
 	@PYTHON=$(PYTHON) scripts/test-semver-baseline.sh
 	@PYTHON=$(PYTHON) scripts/test-semver-readiness-workflow-contract.sh

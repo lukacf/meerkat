@@ -118,8 +118,8 @@
 // reliable order: a long row picked late set the run's wall time. Each of
 // those lanes is planned in two waves (waves): the rows that took
 // WAVE_FIRST_SECONDS or more on a green run, or were never measured, start
-// right after this classification; the rest also wait for ci.yml's stagger
-// job, a short sleep that lets the first wave take runners first. The
+// right after this classification. On pushes and dispatches the rest wait
+// for ci.yml's stagger job. Pull requests skip the wait entirely. The
 // closure check's product parts (closure_check_rows), each a job of its
 // own, start with the first wave too. The measurements are ROW_DURATIONS
 // (--row-durations), regenerated from green runs with
@@ -2231,7 +2231,7 @@ export function readerRowIgnored(tests, texts) {
 // (scripts/ci-non-rust-readers.mjs) the targets no other lane of the plan
 // runs, as one integration-lane row. A pull request leaves the readers that
 // compile meerkat-mob to the push (named in `deferred.reader_rows`). The
-// integration lane waits for ci.yml's stagger job (the rest wave), so a
+// push integration lane waits for ci.yml's stagger job (the rest wave), so a
 // reader row, such as the whole-checkout one every push plans, never takes
 // a runner before the long rows.
 // `targetTexts(pkg, target)` gives a test target's sources (none when the
@@ -3282,7 +3282,11 @@ function plan(args) {
     result.examples_browser = false;
     result.example_web = false;
   } else if (changed !== null) {
-    result.generated_contract = runClassifier("scripts/generated-contract-ratchet-changed", changed);
+    // A candidate correction can move the marker without touching generated files.
+    // Run freshness checks on that push so the tag can verify full CI coverage.
+    result.generated_contract =
+      runClassifier("scripts/generated-contract-ratchet-changed", changed) ||
+      (args.event === "push" && changed.includes("ci/release-candidate"));
     result.machine_authority = runClassifier("scripts/machine-authority-changed", changed);
     result.machine_posters = runClassifier("scripts/machine-posters-changed", changed);
     result.governance_gates = result.machine_authority || changed.some(isGovernanceDocPath);

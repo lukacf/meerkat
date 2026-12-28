@@ -36,6 +36,9 @@ set -euo pipefail
 # Bash >= 4.4 (see scripts/lib/require-bash.sh).
 . "$(dirname "${BASH_SOURCE[0]}")/lib/require-bash.sh"
 
+# The optional release lookup alone uses the token. Keep it out of Cargo.
+core_baseline_token="${MEERKAT_CORE_RUSTDOC_TOKEN:-}"
+unset MEERKAT_CORE_RUSTDOC_TOKEN
 source_root=""
 out_dir=""
 crates=()
@@ -155,6 +158,16 @@ done <"$plan_file"
 if [[ ${#generated[@]} -eq 0 ]]; then
     echo "error: no library crate to document" >&2
     exit 1
+fi
+# Use this checkout's actual library/feature plan for both paths. Only an
+# exact tag push can reuse a successful pre-tag measurement.
+if [[ -n "$core_baseline_token" && "$version_crate" == meerkat-core &&
+      "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == "refs/tags/v$workspace_version" ]]; then
+    if GH_TOKEN="$core_baseline_token" timeout 90s "$PYTHON" scripts/core_semver_baseline.py \
+        restore "$out_dir" "$plan_file" "$workspace_version"; then
+        exit 0
+    fi
+    echo "semver-rustdoc: no matching pre-tag docs, generating from the tag" >&2
 fi
 echo "semver-rustdoc: documenting ${#generated[@]} crate(s) in one build"
 RUSTC_BOOTSTRAP=1 \

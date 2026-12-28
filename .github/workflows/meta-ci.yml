@@ -1154,9 +1154,9 @@ jobs:
   # request that reaches the integration lane (the root CI's closure-tests
   # rows run them on the push), in six shards by test target name. Each
   # shard builds the library and links only its own targets. In run
-  # 51802161894, shards 1 and 2 spent 388 and 593 seconds running
-  # tests after the build. Split the console and identity targets and
-  # put the attention ledger and host tool timeouts on different shards.
+  # 52181188869, shard 1 built 43 binaries in 86 minutes and hit the
+  # job limit during tests. Spread its cross-mob and identity targets
+  # across shards 2 and 6, which finished in 62 and 56 minutes.
   # Keep meta_machines and decision_notice_at_opening together on shard 4
   # for the checker and the SDK seeds.
   # Selecting meerkat-meta alone, as
@@ -1175,9 +1175,9 @@ jobs:
       matrix:
         include:
           - shard: 1
-            tests: "i* cr*"
+            tests: "idle* in* identity_r* identity_first_[d-z]*"
           - shard: 2
-            tests: "gateway_[!ah]* gating* go*"
+            tests: "gateway_[!ah]* gating* go* cr*"
           - shard: 3
             tests: "[abfhlnsuvxyz]* gateway_a*"
           - shard: 4
@@ -1185,7 +1185,7 @@ jobs:
           - shard: 5
             tests: "c[!r]* meta_[a-i]* [ejkpqt]*"
           - shard: 6
-            tests: "w*"
+            tests: "w* identity_first_[a-c]*"
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -1231,7 +1231,7 @@ jobs:
         uses: ./.github/actions/setup-cargo-tool-ci
         with:
           tool: nextest
-      # The runtimes of the SDK step that ends this shard (the SDK jobs' own
+      # The runtimes of the SDK step on shard 4 (the SDK jobs' own
       # versions), set up BEFORE the shard's build: a setup action exports
       # variables, and one that a build script tracks would make the SDK
       # step's Cargo calls rebuild from that crate up if it changed between
@@ -1261,7 +1261,7 @@ jobs:
           read -r -a patterns <<< "${TESTS}"
           tests=()
           for pattern in "${patterns[@]}"; do tests+=(--test "${pattern}"); done
-          ./scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" -E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-tests=fail --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" --timings -E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-tests=fail --no-fail-fast
       # The held-question rows of the two SDKs (three each) need a question
       # set that is pending before a gateway starts, which no SDK call opens,
       # so test-python and test-typescript skip them. They run here, in the
@@ -1280,6 +1280,39 @@ jobs:
           python -m pip install 'sdk/python[dev]'
           npm --prefix sdk/typescript ci --silent --no-fund --no-audit
           PYTHON=python scripts/run-sdk-held-question-rows.sh --built-already
+      # One compile per shard. Keep only its canonical report, even after a
+      # test failure. As in rust-unit-build, withhold the cache's name.
+      - name: Stage the integration shard's Cargo timing report
+        id: timings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+
+          target = Path(os.environ["CARGO_TARGET_DIR"])
+          report = target / "cargo-timings" / "cargo-timing.html"
+          if any(path.is_symlink() for path in (target, report.parent, report)) or not report.is_file():
+              raise SystemExit
+          data = report.read_bytes()
+          bucket = os.environ.get("SCCACHE_GCS_BUCKET_NAME", "").encode()
+          if not data or (bucket and bucket in data):
+              raise SystemExit
+          with (Path(os.environ["RUNNER_TEMP"]) / report.name).open("xb") as staged:
+              staged.write(data)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("ready=true", file=output)
+          PY
+      - name: Retain the integration shard's Cargo timing report
+        if: ${{ !cancelled() && steps.timings.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: meta-ci-timings-${{ github.job }}-shard${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-timing.html
+          if-no-files-found: ignore
+          retention-days: 7
 
   # meerkat-meta without its default features, which no other lane
   # compiles (a check). Not a duplicate of the push's root rows, so it runs
@@ -2161,6 +2194,8 @@ jobs:
       # Check the dedicated harness's actual nextest inventory before
       # running the same filter. A discrepancy or an empty selection fails.
       # Each numbered part must also run cases under its ownership filter.
+      # Keep its list with the timing reports. A failed listing must neither
+      # publish a partial file nor skip the numbered tests.
       - name: Voice lib cases
         working-directory: .
         env:
@@ -2168,13 +2203,20 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           cases='test(console_voice) | test(gateway_openai_live_registration)'
-          if [[ "${PART}" == voice ]]; then
-            inventory="${RUNNER_TEMP}/voice-nextest-list.json"
+          inventory="${RUNNER_TEMP}/voice-nextest-list.json"
+          list_voice() {
             ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"
+          }
+          if [[ "${PART}" == voice ]]; then
+            list_voice
             python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"
           else
             own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
             if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
+            report="${CARGO_TARGET_DIR}/cargo-timings/voice-${GITHUB_SHA}-part${PART}.json"
+            if ! list_voice || ! test -s "${inventory}" || ! mv "${inventory}" "${report}"; then
+              echo "::warning::Could not retain voice inventory for part ${PART}"
+            fi
           fi
           ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib -E "${cases}" --no-tests=fail --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence

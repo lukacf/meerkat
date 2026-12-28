@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Upgrade
+
+- Use this SDK with the 0.9.36 gateway to pick up the GPT Live playback
+  recovery fix. The client API is unchanged.
+
 ## 0.9.35
 
 ### Upgrade

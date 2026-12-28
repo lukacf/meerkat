@@ -82,6 +82,19 @@ email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
 
+## Upgrading to 0.9.36
+
+Follow the [upgrade steps](#steps) for Core and Meta together. Update
+exact Rust pins to `=0.9.36` and use the matching SDKs and binaries.
+
+If a GPT Live playback command loses its receipt, the owner of the
+original channel handles cleanup. A missing receipt does not establish
+whether anyone heard the audio. Check the session history before
+repeating an action.
+
+To roll back, restore your pre-upgrade backup with the matching 0.9.35
+binaries and SDKs.
+
 ## Upgrading to 0.9.35
 
 Check the [release downloads](https://github.com/lukacf/meerkat/releases)

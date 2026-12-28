@@ -35,6 +35,13 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- If GPT Live accepts a playback command but its receipt is lost, Meerkat
+  now asks the owner of that channel to close it. A delayed close for the
+  old channel leaves the replacement channel alone. Recovery keeps the
+  original playback record without sending the command again.
+
 ## [0.9.35] - 2026-12-27
 
 ### Changed

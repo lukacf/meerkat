@@ -108,6 +108,9 @@ runs:
       env:
         CARGO_TARGET_DIR: target
         CARGO_INCREMENTAL: "0"
+        # cargo-xwin otherwise downloads both x64 and ARM64 SDK and CRT
+        # libraries even with the explicit x86_64 Rust target below.
+        XWIN_ARCH: x86_64
         XWIN_CACHE_DIR: ${{ runner.temp }}/xwin-cache
         # The workflow-ref checkout this action is loaded from.
         MEMORY_LIMITED: ${{ github.action_path }}/../../../scripts/run-memory-limited

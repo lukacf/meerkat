@@ -61,7 +61,7 @@ Do not loosen one requirement to make Cargo resolve a mixed set.
   <Step title="Add the dependency">
     ```toml
     [dependencies]
-    meerkat = "=0.9.35"
+    meerkat = "=0.9.36"
     tokio = { version = "1", features = ["full"] }
     ```
   </Step>
@@ -71,17 +71,17 @@ Do not loosen one requirement to make Cargo resolve a mixed set.
     <CodeGroup>
     ```toml Default (all providers, no storage)
     [dependencies]
-    meerkat = "=0.9.35"
+    meerkat = "=0.9.36"
     ```
 
     ```toml Add persistence
     [dependencies]
-    meerkat = { version = "=0.9.35", features = ["sqlite-store", "session-store"] }
+    meerkat = { version = "=0.9.36", features = ["sqlite-store", "session-store"] }
     ```
 
     ```toml Full native harness
     [dependencies]
-    meerkat = { version = "=0.9.35", features = [
+    meerkat = { version = "=0.9.36", features = [
         "sqlite-store", "session-store", "session-compaction",
         "memory-store-session", "atif", "comms", "mcp", "skills",
         "schedule", "workgraph", "openai-realtime", "live",
@@ -91,7 +91,7 @@ Do not loosen one requirement to make Cargo resolve a mixed set.
 
     ```toml Minimal (single provider)
     [dependencies]
-    meerkat = { version = "=0.9.35", default-features = false, features = ["anthropic"] }
+    meerkat = { version = "=0.9.36", default-features = false, features = ["anthropic"] }
     ```
     </CodeGroup>
   </Step>
@@ -151,8 +151,8 @@ transitive dependencies are not available as direct crate imports.
 
 ```toml
 [dependencies]
-meerkat = { version = "=0.9.35", features = ["sqlite-store", "session-store"] }
-meerkat-store = "=0.9.35"
+meerkat = { version = "=0.9.36", features = ["sqlite-store", "session-store"] }
+meerkat-store = "=0.9.36"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -474,8 +474,8 @@ direct crate imports. The `meerkat_core` imports under
 
 ```toml
 [dependencies]
-meerkat = "=0.9.35"
-meerkat-core = "=0.9.35"
+meerkat = "=0.9.36"
+meerkat-core = "=0.9.36"
 tokio = { version = "1", features = ["full"] }
 ```
 

@@ -855,9 +855,14 @@ means no error-severity findings; exit 1 means errors were found.
 rkat storage migrate [--apply] [--bridge-pre-0-8-10] [--json] [--root PATH]... [--adopt-root PATH] [--fence-wait-secs SECS]
 ```
 
-`migrate` is dry-run by default, offline, resumable, and fail-closed. It
-sweeps the same roots (and honors the same `--realm` filter) as `storage
-doctor`. The dry run reads each realm's schema-ledger baseline read-only —
+`migrate` is dry-run by default, offline, resumable, and fail-closed.
+Unlike `storage doctor`, it does not search parent directories by default.
+If the doctor found a realm in a parent project, pass the parent project's
+`.rkat/realms` directory with `--root` for both the dry run and `--apply`.
+`--realm` filters the realms in the selected roots; it does not add any roots.
+See [Select roots and realms](/guides/storage-operations#select-roots-and-realms).
+
+The dry run reads each realm's schema-ledger baseline read-only —
 no fence, no store opens, no mutation. `--apply` acquires the realm's
 exclusive maintenance fence (`--fence-wait-secs`, default 10, bounds the
 wait for in-flight store operations to drain and kept connections to close),

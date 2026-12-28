@@ -84,6 +84,14 @@ rkat --realm home storage doctor \
   --root /srv/generation-b/realms
 ```
 
+For example, from a subdirectory of a project, `storage doctor` can find
+`home` in a parent directory while a migration dry run returns an empty
+`realms` list. That does not mean `home` is up to date.
+Check `swept_roots` in the JSON output of `storage migrate` or
+`storage prune`. Pass the directory **containing** `home`, not the realm
+directory itself. If the `inventory` from `storage doctor` shows a `root`
+ending in `.rkat/realms/home`, pass the path ending in `.rkat/realms`.
+
 Storage commands dispatch before a model or session runtime is built, so
 runtime-only flags such as `--default-model` are rejected.
 
@@ -717,7 +725,9 @@ For an unreadable or refused realm:
 
 1. Stop writers if any mutation may be needed.
 2. Run `storage doctor --json` against an explicit root set and save the
-   report with the deployment evidence.
+   report. Use the same roots and realm filter for each step. Before
+   applying changes, stop all writers and verify a [pre-upgrade backup](/guides/upgrading#steps)
+   of the affected state.
 3. If the issue is split-brain, identify the authoritative generation from
    external provenance, then use `--apply --adopt-root`. Do not choose by
    newest timestamp alone.

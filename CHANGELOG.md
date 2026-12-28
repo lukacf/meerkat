@@ -35,6 +35,18 @@ them.
 
 ## [Unreleased]
 
+### Documentation
+
+- The Rust setup guide explains how to choose a matching set of published
+  crate versions when the main branch is ahead of the registry.
+- The storage guide explains how to compare a realm found by `storage doctor`
+  with the roots checked by a migration dry run.
+
+### Build
+
+- Short pull request checks can start as soon as classification finishes.
+  Release checks can reuse compatible Rust API documentation from the same commit.
+
 ## [0.9.36] - 2026-12-28
 
 ### Fixed

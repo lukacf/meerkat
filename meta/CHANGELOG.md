@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Forge now uses the published 0.9.36 gateway and Python SDK as inputs for
+  the Guide and agent teams.
+- The integration test jobs redistribute work across shards. Release checks
+  can reuse a compatible API baseline from the tagged commit.
+- The standalone wheel reader recognizes the 0.9.37 Python SDK. The set of
+  approved native host pairs is unchanged.
+
 ## [0.9.36] - 2026-12-28
 
 ### Fixed

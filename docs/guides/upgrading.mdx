@@ -91,6 +91,24 @@ email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
 
+## Upgrading to 0.9.37
+
+[Check availability](#how-to-upgrade), then follow the [upgrade steps](#steps)
+for Core and Meta together. Set exact Rust pins to `=0.9.37` and install the
+matching SDKs and binaries. No storage migration is required from 0.9.36.
+
+If a migration dry run lists no realms, compare its `swept_roots` with the
+inventory from `storage doctor`. The [storage guide](/guides/storage-operations)
+shows how to select the directory containing the realm.
+
+The Forge Guide built from this source uses Core and Meta 0.9.37. The
+installer inputs for the Guide and agent teams reference published
+0.9.36 components. Check the [installed runtime versions](/meta/forge/reference#version-and-runtimes)
+separately.
+
+To roll back, restore your pre-upgrade backup with the matching 0.9.36
+binaries and SDKs.
+
 ## Upgrading to 0.9.36
 
 Before moving from 0.9.35, [check availability](#how-to-upgrade) and

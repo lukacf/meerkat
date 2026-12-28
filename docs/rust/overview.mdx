@@ -53,9 +53,16 @@ adapter types remain owned by `meerkat-live`.
 The examples follow `main`. During publication, Cargo may not yet find
 all the crates at the version shown. Use one [published release](https://github.com/lukacf/meerkat/releases)
 for the whole Meerkat crate family, its examples and any binaries you run.
-For example, if 0.9.35 is unavailable, use `=0.9.34` for every Meerkat
-crate and follow the [0.9.34 Rust examples](https://github.com/lukacf/meerkat/blob/v0.9.34/docs/rust/overview.mdx).
-Do not loosen one requirement to make Cargo resolve a mixed set.
+
+If Cargo reports that no candidate matches an exact pin, check the
+release you want on crates.io. For example, run
+`cargo info --registry crates-io meerkat@0.9.35`. Repeat for each Meerkat
+crate you need, keeping the version the same.
+For a new project, use the examples from that release tag. For instance,
+the [0.9.35 Rust examples](https://github.com/lukacf/meerkat/blob/v0.9.35/docs/rust/overview.mdx)
+use `=0.9.35` throughout. For an existing project, keep your working pins
+until the full set is available. Do not loosen one requirement to resolve
+a mixed set.
 
 <Steps>
   <Step title="Add the dependency">

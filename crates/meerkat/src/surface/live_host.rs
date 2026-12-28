@@ -1078,6 +1078,44 @@ pub struct ExperimentalGptLiveContextMirrorHost<
 
 #[cfg(all(feature = "live-webrtc", feature = "openai-live"))]
 impl<B: SessionAgentBuilder + 'static> ExperimentalGptLiveContextMirrorHost<B> {
+    async fn retire_bound_channel(
+        &self,
+        binding: &meerkat_runtime::live_execution::LiveDelegationRuntimeBinding,
+        reason: meerkat_core::LiveChannelCloseReason,
+    ) -> Result<(), crate::experimental_gpt_live::ExperimentalLivePumpRetirementError> {
+        let close = self
+            .member_host
+            .close_live_channel_for(
+                Some(self.open_authority.as_ref()),
+                binding.channel_id(),
+                reason,
+            )
+            .await;
+        match close {
+            Ok(_) => {}
+            Err(ExperimentalLiveChannelCloseError::BindingMismatch)
+                if self
+                    .runtime
+                    .live_session_for_active_channel(binding.channel_id())
+                    .await
+                    .is_none() =>
+            {
+                // An exact concurrent close already committed and unbound
+                // this channel. Pump retirement is idempotently complete.
+            }
+            Err(error) => {
+                return Err(classify_pump_retirement_failure(
+                    &self.runtime,
+                    binding.channel_id(),
+                    error,
+                ));
+            }
+        }
+        self.runtime
+            .retire_live_assistant_output_handles(binding.session_id(), binding.channel_id());
+        Ok(())
+    }
+
     #[must_use]
     pub fn new(
         runtime: Arc<MeerkatMachine>,
@@ -1367,37 +1405,19 @@ impl<B: SessionAgentBuilder + 'static>
         &self,
         binding: &meerkat_runtime::live_execution::LiveDelegationRuntimeBinding,
     ) -> Result<(), crate::experimental_gpt_live::ExperimentalLivePumpRetirementError> {
-        let close = self
-            .member_host
-            .close_live_channel_for(
-                Some(self.open_authority.as_ref()),
-                binding.channel_id(),
-                meerkat_core::LiveChannelCloseReason::ProviderClosed,
-            )
-            .await;
-        match close {
-            Ok(_) => {}
-            Err(ExperimentalLiveChannelCloseError::BindingMismatch)
-                if self
-                    .runtime
-                    .live_session_for_active_channel(binding.channel_id())
-                    .await
-                    .is_none() =>
-            {
-                // An exact concurrent close already committed and unbound
-                // this channel. Pump retirement is idempotently complete.
-            }
-            Err(error) => {
-                return Err(classify_pump_retirement_failure(
-                    &self.runtime,
-                    binding.channel_id(),
-                    error,
-                ));
-            }
-        }
-        self.runtime
-            .retire_live_assistant_output_handles(binding.session_id(), binding.channel_id());
-        Ok(())
+        self.retire_bound_channel(
+            binding,
+            meerkat_core::LiveChannelCloseReason::ProviderClosed,
+        )
+        .await
+    }
+
+    async fn retire_bound_channel_after_playback_failure(
+        &self,
+        binding: &meerkat_runtime::live_execution::LiveDelegationRuntimeBinding,
+    ) -> Result<(), crate::experimental_gpt_live::ExperimentalLivePumpRetirementError> {
+        self.retire_bound_channel(binding, meerkat_core::LiveChannelCloseReason::Error)
+            .await
     }
 
     async fn await_pump_retirement_retry(

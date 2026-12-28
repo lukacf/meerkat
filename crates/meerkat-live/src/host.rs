@@ -2471,6 +2471,19 @@ impl LiveAdapterHost {
         }
     }
 
+    /// Give the exact channel's bound owner the first and only attempt at
+    /// ambiguous playback cleanup. Release the host lock before reentry.
+    pub async fn retire_after_playback_failure(
+        &self,
+        session: &SessionId,
+        channel_id: &LiveChannelId,
+    ) -> Option<Result<(), LiveAdapterError>> {
+        let adapter = self.adapter_for(channel_id, false).await.ok()?;
+        adapter
+            .retire_after_playback_failure(session, channel_id)
+            .await
+    }
+
     /// Fail every unsettled playback terminal for a retiring external pump.
     /// Callers still own the generated Unmeasured close path before resource
     /// retirement.

@@ -2224,6 +2224,17 @@ pub trait ExperimentalLiveBoundChannelActivator: Send + Sync {
         binding: &meerkat_runtime::live_execution::LiveDelegationRuntimeBinding,
     ) -> Result<(), String>;
 
+    /// Request close from the existing owner of this exact binding. A
+    /// missing owner cannot confirm either physical or semantic retirement.
+    async fn retire_bound_channel_after_playback_failure(
+        &self,
+        _binding: &meerkat_runtime::live_execution::LiveDelegationRuntimeBinding,
+    ) -> Result<(), ExperimentalLivePumpRetirementError> {
+        Err(ExperimentalLivePumpRetirementError::Permanent(
+            "bound playback close owner unavailable".to_string(),
+        ))
+    }
+
     /// Retire one externally failed bound channel through its shared physical
     /// and generated semantic close owner. The default is sufficient only for
     /// nonshipping compositions that have no provider transport custody.
@@ -3952,9 +3963,26 @@ struct ActiveExperimentalGptLiveBinding {
     drain: Arc<ExperimentalGptLiveDrain>,
 }
 
+/// A failed publication already applied the observation. Only its existing
+/// retry owner may re-enter the publisher, which can wait for its consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedProjection {
+    Observation,
+    Publication,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProjectionReceipt {
+    Finished(Result<(), ProviderWebrtcBrokerError>),
+    Retained(RetainedProjection),
+}
+
 /// Receipts from provider ingress and both consumers, not a turn deadline.
 #[derive(Default)]
 struct ExperimentalGptLiveDrain {
+    // The active binding owns its activation. This back-reference must not
+    // keep the member host, adapter and its transport alive in a cycle.
+    activation: std::sync::Weak<ExperimentalGptLiveActivationGate>,
     requested: AtomicBool,
     /// When closure was first requested by an owner. A provider that never
     /// accepts `session.close` (the remote already hung up) never sets
@@ -3968,13 +3996,12 @@ struct ExperimentalGptLiveDrain {
     reader: std::sync::Mutex<
         Option<Result<meerkat_live::ProviderWebrtcEofEvidence, ProviderWebrtcBrokerError>>,
     >,
-    projection: std::sync::Mutex<Option<Result<(), ProviderWebrtcBrokerError>>>,
+    projection: std::sync::Mutex<Option<ProjectionReceipt>>,
     terminal: std::sync::Mutex<Option<Arc<ExperimentalLiveTerminalCloseReceipt>>>,
     control_finished: AtomicBool,
     close_task: Mutex<Option<JoinHandle<Result<(), ProviderWebrtcBrokerError>>>>,
     retirement_task: Mutex<Option<JoinHandle<()>>>,
     projection_retry: AtomicU64,
-    projection_retryable: AtomicBool,
     changed: Notify,
 }
 
@@ -3993,6 +4020,11 @@ impl Drop for ExperimentalGptLiveDrain {
 }
 
 impl ExperimentalGptLiveDrain {
+    fn with_activation(mut self, gate: &Arc<ExperimentalGptLiveActivationGate>) -> Self {
+        self.activation = Arc::downgrade(gate);
+        self
+    }
+
     async fn await_physical_retirement(&self) -> Result<(), ProviderWebrtcBrokerError> {
         let mut pending = self.retirement_task.lock().await;
         if self.physically_retired.load(Ordering::Acquire) {
@@ -4017,10 +4049,10 @@ impl ExperimentalGptLiveDrain {
     }
 
     fn retry_projection(&self) {
-        if self.projection_retryable.swap(false, Ordering::AcqRel) {
-            if let Ok(mut receipt) = self.projection.lock() {
-                *receipt = None;
-            }
+        if let Ok(mut receipt) = self.projection.lock()
+            && matches!(*receipt, Some(ProjectionReceipt::Retained(_)))
+        {
+            *receipt = None;
             self.projection_retry.fetch_add(1, Ordering::AcqRel);
             self.changed.notify_waiters();
         }
@@ -4034,11 +4066,14 @@ impl ExperimentalGptLiveDrain {
         binding: &ProviderWebrtcBinding,
         gate: &ExperimentalGptLiveActivationGate,
         retry_sequence: u64,
+        retained: RetainedProjection,
         error: &str,
     ) -> bool {
         tracing::warn!(error, "live projection remains retained for exact retry");
-        self.projection_retryable.store(true, Ordering::Release);
-        self.finish_projection(Err(ProviderWebrtcBrokerError::Unavailable));
+        if let Ok(mut receipt) = self.projection.lock() {
+            *receipt = Some(ProjectionReceipt::Retained(retained));
+        }
+        self.changed.notify_waiters();
         host.fail_playback_waiters_for_channel(binding.channel_id(), error)
             .await;
         self.await_projection_retry(gate, retry_sequence).await
@@ -4123,7 +4158,10 @@ impl ExperimentalGptLiveDrain {
             Err(_) => return Some(Err(ProviderWebrtcBrokerError::Unavailable)),
         };
         let projection = match self.projection.lock() {
-            Ok(receipt) => *receipt,
+            Ok(receipt) => receipt.map(|receipt| match receipt {
+                ProjectionReceipt::Finished(result) => result,
+                ProjectionReceipt::Retained(_) => Err(ProviderWebrtcBrokerError::Unavailable),
+            }),
             Err(_) => return Some(Err(ProviderWebrtcBrokerError::Unavailable)),
         };
         let terminal = match self.terminal.lock() {
@@ -4198,7 +4236,7 @@ impl ExperimentalGptLiveDrain {
 
     fn finish_projection(&self, result: Result<(), ProviderWebrtcBrokerError>) {
         if let Ok(mut receipt) = self.projection.lock() {
-            *receipt = Some(result);
+            *receipt = Some(ProjectionReceipt::Finished(result));
         }
         self.changed.notify_waiters();
     }
@@ -4660,6 +4698,8 @@ enum ContinuationCommitSlot {
 }
 
 struct ExperimentalGptLiveDeferredAdapter {
+    #[cfg(test)]
+    terminal_sends: AtomicU64,
     context_observation_recorder: std::sync::OnceLock<
         Arc<crate::session_runtime::live_summary::LiveContextObservationRecorder>,
     >,
@@ -4841,6 +4881,8 @@ impl ExperimentalGptLiveDeferredAdapter {
             pending_local_observations: std::sync::Mutex::new(VecDeque::new()),
             pending_local_notify: Notify::new(),
             playback_by_item: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            terminal_sends: AtomicU64::new(0),
             drain: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             closed_notify: Notify::new(),
@@ -5936,6 +5978,14 @@ impl ExperimentalGptLiveDeferredAdapter {
 #[async_trait]
 impl LiveAdapter for ExperimentalGptLiveDeferredAdapter {
     async fn send_command(&self, command: LiveAdapterCommand) -> Result<(), LiveAdapterError> {
+        #[cfg(test)]
+        if matches!(
+            &command,
+            LiveAdapterCommand::CompleteAssistantPlayback { .. }
+                | LiveAdapterCommand::TruncateAssistantOutput { .. }
+        ) {
+            self.terminal_sends.fetch_add(1, Ordering::Relaxed);
+        }
         if self.playback_policy == PublicGptLivePlaybackPolicy::ProviderManagedUnmeasured
             && matches!(
                 command,
@@ -6180,6 +6230,63 @@ impl LiveAdapter for ExperimentalGptLiveDeferredAdapter {
 
     fn status(&self) -> LiveAdapterStatus {
         self.current_status()
+    }
+
+    async fn retire_after_playback_failure(
+        &self,
+        session: &meerkat_core::SessionId,
+        channel: &meerkat_core::LiveChannelId,
+    ) -> Option<Result<(), LiveAdapterError>> {
+        let failure = |message| LiveAdapterError::ProviderError {
+            code: LiveAdapterErrorCode::InternalError,
+            message,
+        };
+        let drain = match self.drain.lock() {
+            Ok(drain) => drain.clone()?,
+            Err(_) => return Some(Err(failure("playback drain unavailable".to_string()))),
+        };
+        let Some(gate) = drain
+            .activation
+            .upgrade()
+            .filter(|gate| gate.committed.load(Ordering::Acquire))
+        else {
+            return Some(Err(failure("playback activation unavailable".to_string())));
+        };
+        let activation = gate.prepared.lock().await.clone();
+        let Some(activation) = activation.filter(|owner| {
+            owner.runtime_binding.session_id() == session
+                && owner.runtime_binding.channel_id() == channel
+        }) else {
+            return Some(Err(failure("playback close binding mismatch".to_string())));
+        };
+        if drain.projection.lock().is_ok_and(|receipt| {
+            matches!(
+                *receipt,
+                Some(ProjectionReceipt::Retained(RetainedProjection::Publication))
+            )
+        }) {
+            return Some(Err(failure(
+                "output publication retained for explicit owner retry".to_string(),
+            )));
+        }
+        // An explicit drain or pump exit fails playback waiters too. Its
+        // owner still owes the terminal report. Retrying it here can consume
+        // that report's failure before the original closer observes it.
+        if drain.requested.load(Ordering::Acquire)
+            || gate.cancelled.load(Ordering::Acquire)
+            || activation.runtime.live_channel_close_in_flight(channel)
+        {
+            return Some(Err(failure(
+                "playback cleanup already owned by channel close".to_string(),
+            )));
+        }
+        Some(
+            activation
+                .activator
+                .retire_bound_channel_after_playback_failure(&activation.runtime_binding)
+                .await
+                .map_err(|error| failure(error.to_string())),
+        )
     }
 
     async fn close(&self) -> Result<(), LiveAdapterError> {
@@ -8365,7 +8472,7 @@ fn spawn_sideband_actors(
     >,
 ) -> ActiveExperimentalGptLiveBinding {
     let activation_gate = Arc::new(ExperimentalGptLiveActivationGate::new());
-    let drain = Arc::new(ExperimentalGptLiveDrain::default());
+    let drain = Arc::new(ExperimentalGptLiveDrain::default().with_activation(&activation_gate));
     if let Ok(mut adapter_drain) = adapter.drain.lock() {
         *adapter_drain = Some(Arc::clone(&drain));
     }
@@ -8924,6 +9031,7 @@ fn spawn_sideband_actors(
                             &pump_binding,
                             &pump_gate,
                             retry_sequence,
+                            RetainedProjection::Observation,
                             &error,
                         )
                         .await
@@ -9115,6 +9223,16 @@ fn spawn_sideband_actors(
                         &pump_binding,
                         &pump_gate,
                         retry_sequence,
+                        if matches!(
+                            applied,
+                            Some(meerkat_live::ObservationOutcome::AssistantOutputAvailable(
+                                _
+                            ))
+                        ) {
+                            RetainedProjection::Publication
+                        } else {
+                            RetainedProjection::Observation
+                        },
                         &error,
                     )
                     .await
@@ -12246,6 +12364,7 @@ mod tests {
     }
 
     struct ScriptedStrictOpenAuthority {
+        refuse_next_physical_close: AtomicBool,
         transport: Arc<ExperimentalGptLiveWebrtcTransport>,
         identity: meerkat_core::SessionLlmIdentity,
         latest_sideband: Mutex<Option<Arc<ControlledAmbiguousSideband>>>,
@@ -12279,6 +12398,7 @@ mod tests {
     impl ScriptedStrictOpenAuthority {
         fn new(identity: meerkat_core::SessionLlmIdentity) -> Self {
             Self {
+                refuse_next_physical_close: AtomicBool::new(false),
                 transport: Arc::new(ExperimentalGptLiveWebrtcTransport::new()),
                 identity,
                 latest_sideband: Mutex::new(None),
@@ -12396,6 +12516,12 @@ mod tests {
             channel_id: &meerkat_live::LiveChannelId,
             canonical_session_id: &meerkat_core::SessionId,
         ) -> Result<ExperimentalLivePhysicalClose, ExperimentalLiveOpenAuthorityError> {
+            if self
+                .refuse_next_physical_close
+                .swap(false, Ordering::AcqRel)
+            {
+                return Err(ExperimentalLiveOpenAuthorityError::ChannelBindingFailed);
+            }
             let physical = self
                 .transport
                 .close_physical_if_bound(channel_id, canonical_session_id)
@@ -23951,7 +24077,7 @@ mod tests {
                         let projection = drain.projection.lock().map(|receipt| *receipt);
                         if reader_ended && matches!(projection, Ok(Some(_))) {
                             assert!(
-                                matches!(projection, Ok(Some(Ok(())))),
+                                matches!(projection, Ok(Some(ProjectionReceipt::Finished(Ok(()))))),
                                 "the stream end settles its projection receipt: {projection:?}"
                             );
                             break;
@@ -24175,7 +24301,14 @@ mod tests {
                             .await
                             .get(&session_id)
                             .is_some_and(|active| {
-                                active.drain.projection_retryable.load(Ordering::Acquire)
+                                active.drain.projection.lock().is_ok_and(|receipt| {
+                                    matches!(
+                                        *receipt,
+                                        Some(ProjectionReceipt::Retained(
+                                            RetainedProjection::Publication
+                                        ))
+                                    )
+                                })
                             })
                         {
                             break;
@@ -24253,13 +24386,99 @@ mod tests {
                         .live_assistant_playback_target_for_channel(&channel_id)
                         .is_none()
                 );
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    member_host.close_live_channel(Some(authority.as_ref()), &channel_id),
-                )
-                .await
-                .expect("unmeasured internal retry must not poison close")
-                .expect("close recovers exact durable unmeasured settlement");
+                assert_eq!(adapter.terminal_sends.load(Ordering::Relaxed), 1);
+                assert!(
+                    authority
+                        .transport
+                        .active_binding(&session_id)
+                        .await
+                        .is_none()
+                );
+                assert!(
+                    !authority
+                        .transport
+                        .registered_by_channel
+                        .lock()
+                        .await
+                        .contains_key(&channel_id)
+                );
+                assert!(
+                    runtime
+                        .live_active_channel_for_session(&session_id)
+                        .await
+                        .is_none()
+                );
+                let reopened = member_host
+                    .open_with_execution_identity(
+                        authority.as_ref(),
+                        &session_id,
+                        &execution_identity,
+                        None,
+                        None,
+                        Some(LiveOpenTransport::Webrtc),
+                    )
+                    .await
+                    .expect("receipt failure releases the session without a manual close");
+                assert_ne!(reopened.channel_id(), &channel_id);
+                let WireLiveTransportBootstrap::Webrtc { token, .. } = &reopened.open().transport
+                else {
+                    panic!("reopen must remain WebRTC")
+                };
+                let binder = authority
+                    .bound_ready_binder_for(
+                        Arc::clone(&mirror_host) as Arc<dyn ExperimentalLiveBoundChannelActivator>,
+                        Arc::clone(&live_adapter_host),
+                        Arc::new(NoopPublicObservationPublisher),
+                    )
+                    .expect("same owner on reopen");
+                let ready = member_host
+                    .register_experimental_live_playback_owner(
+                        reopened.channel_id(),
+                        reopened.pending_receipt(),
+                    )
+                    .await
+                    .expect("reacquire playback custody");
+                let answer = member_host
+                    .answer_experimental_live_webrtc_offer(
+                        Arc::clone(&authority.transport) as Arc<dyn LiveWebrtcAnswerTransport>,
+                        binder,
+                        reopened.channel_id().clone(),
+                        reopened.pending_receipt(),
+                        ready.readiness_receipt(),
+                        token.clone(),
+                        "after-lost-receipt".into(),
+                    )
+                    .await
+                    .expect("fresh provider answer after retirement");
+                answer
+                    .delivery_custody
+                    .delivered()
+                    .await
+                    .expect("publish fresh answer");
+                member_host
+                    .close_live_channel(Some(authority.as_ref()), &channel_id)
+                    .await
+                    .expect("old close is idempotent after replacement");
+                assert_eq!(
+                    authority
+                        .transport
+                        .active_binding(&session_id)
+                        .await
+                        .expect("new transport")
+                        .channel_id(),
+                    reopened.channel_id()
+                );
+                assert_eq!(
+                    runtime
+                        .live_active_channel_for_session(&session_id)
+                        .await
+                        .as_ref(),
+                    Some(reopened.channel_id())
+                );
+                member_host
+                    .close_live_channel(Some(authority.as_ref()), reopened.channel_id())
+                    .await
+                    .expect("close replacement");
                 let after = service
                     .load_authoritative_session(&session_id)
                     .await
@@ -24271,6 +24490,19 @@ mod tests {
                     "retry cannot create heard text"
                 );
                 continue;
+            }
+            // Force the automatic owner attempt to fail in the retained-custody
+            // cases. The subsequent explicit close must retry the exact evidence
+            // without granting the caller permission to send another terminal.
+            if matches!(
+                exit,
+                ExitKind::LegacyCompleteRetry
+                    | ExitKind::LegacyPrefixRetry
+                    | ExitKind::ProjectionRetry
+            ) {
+                authority
+                    .refuse_next_physical_close
+                    .store(true, Ordering::Release);
             }
             if matches!(
                 exit,
@@ -24347,6 +24579,11 @@ mod tests {
                         .expect("report task")
                         .is_err()
                 );
+                assert!(
+                    !authority.refuse_next_physical_close.load(Ordering::Acquire),
+                    "ambiguous receipt reached the bound owner"
+                );
+                assert_eq!(adapter.terminal_sends.load(Ordering::Relaxed), 1);
                 let committed = service
                     .load_authoritative_session(&session_id)
                     .await
@@ -24413,6 +24650,11 @@ mod tests {
                         .is_err(),
                     "post-commit projection receipt failure stays explicit"
                 );
+                assert!(
+                    !authority.refuse_next_physical_close.load(Ordering::Acquire),
+                    "ambiguous receipt reached the bound owner"
+                );
+                assert_eq!(adapter.terminal_sends.load(Ordering::Relaxed), 1);
                 let committed = service
                     .load_authoritative_session(&session_id)
                     .await

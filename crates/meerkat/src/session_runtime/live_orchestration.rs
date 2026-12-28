@@ -5993,6 +5993,48 @@ mod orchestrator {
             }
         }
 
+        async fn retire_ambiguous_playback(
+            &self,
+            host: &LiveAdapterHost,
+            channel_id: &LiveChannelId,
+            session_id: &SessionId,
+            reservation: meerkat_runtime::meerkat_machine::LiveAssistantOutputTerminalReservation,
+            primary: impl std::fmt::Display,
+        ) -> LiveChannelVerbError {
+            // Spend caller permission before releasing any waiter. Only the
+            // projection owner may retry evidence already accepted here.
+            let burn = self
+                .runtime_adapter
+                .retain_live_assistant_output_terminal(reservation)
+                .map_err(|error| error.to_string());
+            host.fail_playback_waiters_for_channel(
+                channel_id,
+                "playback terminal became ambiguous after command acceptance",
+            )
+            .await;
+            let close = match host
+                .retire_after_playback_failure(session_id, channel_id)
+                .await
+            {
+                Some(result) => result.map_err(|error| error.to_string()),
+                None => self
+                    .close_live_channel_for(
+                        host,
+                        channel_id,
+                        Some(session_id),
+                        meerkat_core::LiveChannelCloseReason::Error,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+            };
+            LiveChannelVerbError::ResultProjection {
+                message: format!(
+                    "{primary}; ambiguous terminal cleanup burn={burn:?}, close={close:?}"
+                ),
+            }
+        }
+
         #[allow(
             clippy::too_many_arguments,
             reason = "this exact authority boundary carries command, reservation, and canonical live identity"
@@ -6013,30 +6055,9 @@ mod orchestrator {
             {
                 Ok(accepted) => accepted,
                 Err(error @ LiveAdapterHostError::PlaybackTerminalAcceptedButReceiptFailed(_)) => {
-                    let burn = self
-                        .runtime_adapter
-                        .retain_live_assistant_output_terminal(reservation)
-                        .map_err(|commit| commit.to_string());
-                    host.fail_playback_waiters_for_channel(
-                        channel_id,
-                        "playback terminal receipt failed after adapter acceptance",
-                    )
-                    .await;
-                    let close = self
-                        .close_live_channel_for(
-                            host,
-                            channel_id,
-                            Some(session_id),
-                            meerkat_core::LiveChannelCloseReason::Error,
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(|close| close.to_string());
-                    return Err(LiveChannelVerbError::ResultProjection {
-                        message: format!(
-                            "{error}; ambiguous terminal cleanup burn={burn:?}, close={close:?}"
-                        ),
-                    });
+                    return Err(self
+                        .retire_ambiguous_playback(host, channel_id, session_id, reservation, error)
+                        .await);
                 }
                 Err(error) => {
                     return Err(self
@@ -6081,32 +6102,9 @@ mod orchestrator {
                 Err(error) => Err(error),
             };
             if let Err(primary) = settlement_result {
-                // Spend caller permission but retain the exact target for
-                // projection-owner retry of already accepted evidence.
-                let burn = self
-                    .runtime_adapter
-                    .retain_live_assistant_output_terminal(reservation)
-                    .map_err(|error| error.to_string());
-                host.fail_playback_waiters_for_channel(
-                    channel_id,
-                    "playback terminal became ambiguous after command acceptance",
-                )
-                .await;
-                let close = self
-                    .close_live_channel_for(
-                        host,
-                        channel_id,
-                        Some(session_id),
-                        meerkat_core::LiveChannelCloseReason::Error,
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string());
-                return Err(LiveChannelVerbError::ResultProjection {
-                    message: format!(
-                        "{primary}; ambiguous terminal cleanup burn={burn:?}, close={close:?}"
-                    ),
-                });
+                return Err(self
+                    .retire_ambiguous_playback(host, channel_id, session_id, reservation, primary)
+                    .await);
             }
             self.runtime_adapter
                 .commit_live_assistant_output_terminal(reservation)

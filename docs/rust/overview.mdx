@@ -48,6 +48,15 @@ adapter types remain owned by `meerkat-live`.
 
 ## Installation
 
+### Choose a published version
+
+The examples follow `main`. During publication, Cargo may not yet find
+all the crates at the version shown. Use one [published release](https://github.com/lukacf/meerkat/releases)
+for the whole Meerkat crate family, its examples and any binaries you run.
+For example, if 0.9.35 is unavailable, use `=0.9.34` for every Meerkat
+crate and follow the [0.9.34 Rust examples](https://github.com/lukacf/meerkat/blob/v0.9.34/docs/rust/overview.mdx).
+Do not loosen one requirement to make Cargo resolve a mixed set.
+
 <Steps>
   <Step title="Add the dependency">
     ```toml

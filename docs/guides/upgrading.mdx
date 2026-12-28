@@ -86,7 +86,10 @@ history before allowing new work.
 
 Check the [release downloads](https://github.com/lukacf/meerkat/releases)
 for both Core (`v0.9.35`) and Meta (`meta-v0.9.35`). Confirm both
-are available for your platform before upgrading from 0.9.34.
+are available for your platform and that your package registries list the
+matching crates or SDKs. If any are missing, stay on 0.9.34. For Rust,
+keep every Meerkat crate pinned to `=0.9.34` until the full set resolves.
+
 Follow the [standard steps](#steps). Upgrade Core and Meta
 as a pair, including SDKs and the executables they start. Pin Rust crates
 together at `=0.9.35`. This update adds no Core or Meta storage migration

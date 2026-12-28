@@ -328,7 +328,9 @@ schedule, WorkGraph and durable-job substrates are always linked, and hosts
 choose whether to expose their services and tools.
 
 Meerkat is pre-1.0 and patch releases can contain declared public API breaks.
-Exactly pin the Meerkat crate family and bump deliberately:
+Pin the Meerkat crate family together. The example tracks `main`, which can
+be ahead of crates.io. If 0.9.35 is unavailable, use `=0.9.34` throughout
+and follow the [0.9.34 Quickstart](https://github.com/lukacf/meerkat/blob/v0.9.34/docs/quickstart.mdx).
 
 ```toml
 meerkat = { version = "=0.9.35", features = ["sqlite-store", "session-store"] }

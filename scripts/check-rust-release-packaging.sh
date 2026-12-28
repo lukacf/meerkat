@@ -282,6 +282,9 @@ space_boundary() {
     case "$boundary" in
         "packaging end")
             space_crate_lines "$boundary"
+            if [[ -n "$own_target_root" && -d "$own_target_root/.build" ]]; then
+                space_dir_line "$boundary" "worker intermediates" "$own_target_root/.build"
+            fi
             ;;
         "before the link smoke")
             space_dir_line "$boundary" "staged archive copies" "$package_target"
@@ -305,10 +308,9 @@ space_reading() {
 # reads them: the smoke and the checks before it read the staged copies. The
 # readings above measured why (Nightly run 46215863656): 47 per-crate
 # directories of 82655 MiB beside 25 MiB of staged archives, 2308 MiB free
-# when the smoke started, and the smoke ended for lack of space. Each crate's
-# build output is by now removed as its archive is written
-# (drop_own_package_build below), so what is left here is the archives and
-# whatever such a removal left behind.
+# when the smoke started, and the smoke ended for lack of space. Nightly keeps
+# worker intermediates here until this point. The per-crate cleanup leaves
+# the archives and anything it could not remove.
 #
 # What is removed is one directory, the one this run created for them under
 # its own temporary directory, and only when all of this holds: the caller
@@ -392,6 +394,24 @@ drop_own_package_build() {
     return 0
 }
 
+# Nightly gives each GNU xargs worker a private Cargo build directory.
+# Cargo can reuse matching dependency fingerprints between successive
+# packages on that worker. Cargo unpacks sources under build-dir/package,
+# so point that entry at the current crate's own package directory. This
+# preserves its meerkat-core link and keeps earlier unpacked crates out.
+# The archive still goes to the per-crate target. All worker state lives
+# under this run's temporary targets and goes away before the link smoke.
+prepare_package_build() {
+    [[ -n "${MEERKAT_PACKAGE_SLOT:-}" ]] || return 0
+    local slot="$MEERKAT_PACKAGE_SLOT"
+    [[ "$slot" =~ ^[0-9]+$ && "$OWN_TARGET_ROOT" == "$RUN_TMP_DIR/targets" &&
+        "$TARGET_ROOT" == "$OWN_TARGET_ROOT" && ! -L "$TARGET_ROOT" &&
+        ! -L "$TARGET_ROOT/.build" && ! -L "$TARGET_ROOT/.build/$slot" ]] || return 1
+    export CARGO_BUILD_BUILD_DIR="$TARGET_ROOT/.build/$slot"
+    mkdir -p "$CARGO_BUILD_BUILD_DIR" &&
+        ln -sfnT "../../$1/package" "$CARGO_BUILD_BUILD_DIR/package"
+}
+
 run_package() {
     crate="$1"
     cfg="$LOG_DIR/$crate.config.toml"
@@ -408,7 +428,8 @@ run_package() {
     ln -s "$ROOT/crates/meerkat-core" "$target_dir/package/meerkat-core"
 
     printf '  %-34sPACKAGING\n' "$crate"
-    if "$ROOT/scripts/generate-patch-config.sh" "$ROOT" "$crate" > "$cfg" &&
+    if prepare_package_build "$crate" &&
+        "$ROOT/scripts/generate-patch-config.sh" "$ROOT" "$crate" > "$cfg" &&
         CARGO_TARGET_DIR="$target_dir" RUST_LANE_ID="$lane_id" \
             "$CARGO" package -p "$crate" --locked --allow-dirty --config "$cfg" > "$log_file" 2>&1; then
         printf '%s:ok\n' "$crate" > "$result_file"
@@ -429,16 +450,27 @@ export LANE_PREFIX
 export OWN_TARGET_ROOT
 export RUN_TMP_DIR
 export -f drop_own_package_build
+export -f prepare_package_build
 export -f run_package
 
 space_reading "packaging start"
+
+# Slot IDs are unique among concurrent children. Never reuse an inherited
+# ID, a caller's target or a caller's build directory.
+unset MEERKAT_PACKAGE_SLOT
+package_args=(-I{} -P "$JOBS")
 
 # Whose the build output is, said once before the first package build (the
 # per-crate removal itself says nothing unless something is left).
 if [[ -z "$own_target_root" ]]; then
     echo "package build output: kept (it is in the caller's CARGO_TARGET_DIR, where this check removes only a crate's archives of earlier runs)"
 elif [[ "$own_target_root" == "$tmp_dir/targets" && "$TARGET_ROOT" == "$own_target_root" ]]; then
-    echo "package build output: each crate's is removed once its archive is written (this run's own, under its temporary directory)"
+    if [[ "${MEERKAT_PACKAGE_BUILD_SLOTS:-}" == 1 && -z "${CARGO_BUILD_BUILD_DIR:-}" ]]; then
+        package_args+=(--process-slot-var=MEERKAT_PACKAGE_SLOT)
+        echo "package build output: temporary workers reuse intermediates until archive checks finish"
+    else
+        echo "package build output: each crate's is removed once its archive is written (this run's own, under its temporary directory)"
+    fi
 else
     echo "package build output: kept (not this run's own temporary directory)"
 fi
@@ -446,7 +478,7 @@ fi
 # $1 expands in the child shell.
 # shellcheck disable=SC2016
 printf '%s\n' "${RELEASE_CRATES[@]}" |
-    xargs -I{} -P "$JOBS" bash -lc 'run_package "$1"' _ "{}"
+    xargs "${package_args[@]}" bash -lc 'run_package "$1"' _ "{}"
 
 space_reading "packaging end"
 

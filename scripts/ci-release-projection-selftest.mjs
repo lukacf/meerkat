@@ -603,7 +603,7 @@ if (args[0] === "api") {
   };
   const gate = (change) => spawnSync("bash", ["-c", gateCheck], { env: { ...process.env, ...waveEnv({ ...gateEnv, ...change }) }, encoding: "utf8" });
   assert.equal(gate({}).status, 0, `the gate accepts a release-projection main push: ${gate({}).stdout}`);
-  assert.equal(gate({ IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true" }).status, 0, "and a release-projection pull request");
+  assert.equal(gate({ IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", STAGGER_RESULT: "skipped" }).status, 0, "and a release-projection pull request");
   assert.equal(
     gate({ CLOSURE_TEST_COUNT: "13", CLOSURE_TESTS_RESULT: "success", INTEGRATION_COUNT: "1", INTEGRATION_RESULT: "success" }).status,
     0,
@@ -616,6 +616,10 @@ if (args[0] === "api") {
     ["a failed TLC lane selftest", { TLC_LANE_SELFTEST_RESULT: "failure" }],
     ["a TLC lane selftest that did not run", { TLC_LANE_SELFTEST_RESULT: "skipped" }],
     ["a failed stagger job", { STAGGER_RESULT: "failure" }],
+    ["a skipped push stagger", { STAGGER_RESULT: "skipped" }],
+    ["a skipped dispatch stagger", { IS_MAIN_PUSH: "false", STAGGER_RESULT: "skipped" }],
+    ["a failed PR stagger", { IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", STAGGER_RESULT: "failure" }],
+    ["a cancelled PR stagger", { IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", STAGGER_RESULT: "cancelled" }],
     ["a failed governance gate", { GOVERNANCE_GATES_RESULT: "failure" }],
     ["a governance change whose gates did not run", { GOVERNANCE_GATES: "true" }],
     ["a failed Bazel graph check", { BAZEL_GRAPH_RESULT: "failure" }],
@@ -650,7 +654,7 @@ if (args[0] === "api") {
     CORE_CHANGED: "true",
   };
   const pullRequestGate = {
-    ...rustGate, IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", PLAN_EVENT: "pull_request",
+    ...rustGate, IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", PLAN_EVENT: "pull_request", STAGGER_RESULT: "skipped",
     DEFERRED_TO_PUSH: "17 closure-tests rows; the closure check; governed JSONL; MCP confinement positive; the workspace rustdoc",
   };
   const pushGate = {
@@ -855,7 +859,17 @@ process.stdout.write(JSON.stringify(fixture[path]));
     );
     return { ...result, outputs };
   };
-  // A pull request on a busy account: the stagger job waited 700 s for a
+  // A skipped stagger contributes no runtime or queue to a PR. Keep
+  // classification and the short job's own runner wait in the path.
+  const direct = runBudget([0], [
+    job(budgetEnv.CLASSIFICATION_JOB_NAME, 0, 5, 35),
+    { ...job(budgetEnv.STAGGER_JOB_NAME, 35, 35, 35), conclusion: "skipped" },
+    job("Generation ratchets", 36, 46, 98),
+  ]);
+  assert.equal(direct.status, 0, direct.stdout + direct.stderr);
+  assert.match(direct.stdout, /^\| Generation ratchets \| 1 \| 10 \| 52 \| 82 \| 98 \| 83 \| success \|$/m);
+  assert.equal(direct.outputs.queue_seconds, "15");
+  // A historical pull request on a busy account: the stagger job waited 700 s for a
   // runner, the long first-wave row ran 900 s, the rest-wave row 470 s.
   const stagger = job(budgetEnv.STAGGER_JOB_NAME, 36, 736, 740);
   const busy = [

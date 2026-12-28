@@ -2025,6 +2025,9 @@ if (section()) {
     assert.deepEqual({ ...candidate, candidate: null }, plain, `${path}: a candidate's pull request is planned as without the flag`);
     assertLanes(candidate, `candidate pull request (${path})`);
   }
+  const marker = ["ci/release-candidate"];
+  assert.equal(planFor(marker, ["--event", "push", "--candidate-only"]).generated_contract, true);
+  assert.equal(planFor(marker, candidateArgs).generated_contract, false);
   // A push is never held back, and neither is a pull request whose diff is
   // unknown.
   const push = planFor([source], ["--event", "push", "--candidate-only"]);
@@ -2609,10 +2612,11 @@ if (section()) {
 
 // The two-wave lanes in ci.yml: each lane's rest wave is a copy of its job
 // that differs only in its key, its needs (the stagger job), its row count
-// and its matrix; the stagger job waits on a push only; the short lanes queue
-// behind it, the long single lanes do not; and the gate waits for every wave.
+// and its matrix. The short lanes wait for stagger on pushes and dispatches,
+// and accept its intentional skip on PRs. The gate waits for every wave.
 if (section()) {
   const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  const ready = "!cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success')";
   for (const [job, firstCount, restCount, matrix, restMatrix] of [
     ["clippy", "shard_first_count", "shard_rest_count", "shard_matrix", "shard_rest_matrix"],
     ["main-unit", "main_unit_first_count", "main_unit_rest_count", "main_unit_shard_matrix", "main_unit_rest_shard_matrix"],
@@ -2628,7 +2632,8 @@ if (section()) {
       if (line === "    needs: changes") return assert.equal(twin, "    needs: [changes, stagger]", `${job}: the rest wave waits for the stagger job`);
       if (line.startsWith("    if: ")) {
         assert.ok(line.includes(`needs.changes.outputs.${firstCount} != '0'`), `${job}: the first wave runs when it holds rows`);
-        return assert.equal(twin, line.replace(firstCount, restCount), `${job}: the rest wave runs when it holds rows, on the job's condition`);
+        const condition = line.slice("    if: ${{ ".length, -3).replace(/^needs\.changes\.result == 'success' && /, "");
+        return assert.equal(twin, "    if: ${{ " + ready + " && (" + condition.replace(firstCount, restCount) + ") }}", `${job}: the rest wave runs when it holds rows, on the job's condition`);
       }
       if (line.startsWith("      matrix: ")) {
         assert.equal(line, `      matrix: \${{ fromJSON(needs.changes.outputs.${matrix}) }}`, `${job}: first-wave matrix`);
@@ -2868,7 +2873,7 @@ if (section()) {
     );
     assert.ok(
       jobLines(workflow, "wasm-timers").includes(
-        "    if: ${{ (github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web_wasm == 'true' }}",
+        "    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && ((github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web_wasm == 'true') }}",
       ),
       "the WASM timer lane, which compiles the same closure, runs with the web wasm build (a push that changes only a product's tree runs neither)",
     );
@@ -2889,9 +2894,10 @@ if (section()) {
   );
   const stagger = jobLines(workflow, "stagger").join("\n");
   assert.match(stagger, /^    needs: changes$/m, "the stagger job follows the classification");
-  assert.match(stagger, /STAGGER_SECONDS: \$\{\{ github\.event_name == 'pull_request' && '0' \|\| '30' \}\}/, "it waits on a push only");
-  assert.match(stagger, /run: sleep "\$\{STAGGER_SECONDS\}"$/m);
-  for (const job of ["ratchets", "integration", "governed-jsonl", "sdk-host", "example-web", "wasm-timers", "bazel-graph"]) {
+  assert.match(stagger, /^    if: \$\{\{ github\.event_name != 'pull_request' \}\}$/m);
+  assert.match(stagger, /^        run: sleep 30$/m);
+  assert.ok(jobLines(workflow, "ratchets").includes("    if: ${{ " + ready + " }}"));
+  for (const job of ["ratchets", "integration", "governed-jsonl", "sdk-host", "example-web", "wasm-timers", "bazel-graph", "published-floor", "connect-checks"]) {
     assert.ok(jobLines(workflow, job).includes("    needs: [changes, stagger]"), `${job} is a short lane: it waits for the stagger job`);
   }
   for (const job of ["wasm-check", "governance-gates", "mcp-confinement-positive", "tlc-audits", "main-unit-archive-build", "clippy", "main-unit", "closure-tests", "feature-check", "rustdoc", "closure-check"]) {

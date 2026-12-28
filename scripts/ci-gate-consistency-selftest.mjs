@@ -47,7 +47,10 @@ const ALLOWED_UNNOTICED = new Map([
   ],
 ]);
 
-const SCENARIOS = [];
+const SCENARIOS = [
+  ["pull_request: ordinary PR", "pull_request", ["--candidate-only", "--", ".github/workflows/ci.yml"]],
+  ["pull_request: release candidate", "pull_request", ["--candidate-only", "--", "ci/release-candidate", ".github/workflows/ci.yml"]],
+];
 for (const event of ["pull_request", "push"]) {
   for (const [label, paths] of [
     ["docs only", ["docs/reference/build-and-ci.mdx"]],
@@ -506,10 +509,25 @@ assert.deepEqual(
 }
 const gate = readStep(workflow, "gate", "Check lane results");
 
+const afterStagger = jobs.filter((job) => job !== gateJob && job.needs.includes("stagger"));
 const unnoticedUsed = new Set();
 for (const [label, event, args] of SCENARIOS) {
   const outputs = planOutputs(event, args);
   const results = simulate(jobs, event, changes.outputs, outputs);
+  const pr = event === "pull_request";
+  assert.equal(results.get("stagger"), pr ? "skipped" : "success", label);
+  assert.equal(results.get("ratchets"), "success", label);
+  // A status function overrides GitHub's implicit success(). The only
+  // upstream skip that may admit these jobs is the PR's intentional one.
+  for (const need of ["changes", "stagger"]) {
+    for (const outcome of ["failure", "cancelled", "skipped"]) {
+      if (pr && need === "stagger" && outcome === "skipped") continue;
+      const blocked = simulate(jobs, event, changes.outputs, outputs, new Map([[need, outcome]]));
+      for (const job of afterStagger) {
+        assert.equal(blocked.get(job.name), "skipped", `${label}: ${job.name} ran after ${need} was ${outcome}`);
+      }
+    }
+  }
   const consistent = runGate(gate, event, changes.outputs, outputs, results);
   assert.equal(
     consistent.status,

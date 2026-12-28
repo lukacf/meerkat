@@ -282,6 +282,24 @@ class FloorNoBuild(FloorFixture, unittest.TestCase):
                 pcs.report_floor_timings(self.tmp, {"meerkat-meta"})
             self.assertIn("floor cargo timings unavailable", stdout.getvalue())
 
+    def test_floor_cpu_samples_are_host_wide_and_bounded_to_the_unit(self):
+        path = self.tmp / "cargo-timings" / "cargo-timing.html"
+        path.parent.mkdir()
+        unit = {"name": "meerkat-meta", "start": 2, "duration": 31}
+        for samples, expected in [
+            ([[1, 75], [2, 25], [3, 50], [33, 100]], {"samples": 2, "mean_pct": 37.5}),
+            ([[1, 75]], None), ([], None), (None, None), (["bad"], None),
+            ([[2, 101]], None), ([[2, True]], None),
+        ]:
+            with self.subTest(samples=samples), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                path.write_text("<td>4 (jobs=4 ncpu=4)</td>const UNIT_DATA = " + json.dumps([unit])
+                                + "; const CPU_USAGE = " + json.dumps(samples) + ";")
+                pcs.report_floor_timings(self.tmp, {"meerkat-meta"})
+                row = json.loads(stdout.getvalue().removeprefix("floor cargo unit (seconds) "))
+                self.assertEqual(row["name"], "meerkat-meta")
+                self.assertEqual(row.get("host_cpu"), expected)
+                self.assertEqual((row["jobs"], row["ncpu"]), (4, 4))
+
     def test_no_build_names_a_declaration_crates_io_cannot_resolve(self):
         error = "error: failed to select a version for the requirement `meerkat-core = \"=0.8.31\"`"
         status, report, calls, _, _ = self.run_floor("out", resolve_only=True, resolve_error=error)

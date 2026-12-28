@@ -1903,6 +1903,24 @@ def floor_needs_command(root: pathlib.Path, product_name: str, report: pathlib.P
     return 1 if unnamed else 0
 
 
+def floor_cpu_usage(html: str) -> list:
+    """Cargo's host-wide samples, independent of the unit data and optional."""
+    marker = re.search(r"\bconst\s+CPU_USAGE\s*=\s*", html)
+    if marker:
+        try:
+            samples, _ = json.JSONDecoder().raw_decode(html, marker.end())
+            if isinstance(samples, list) and all(
+                isinstance(pair, list) and len(pair) == 2
+                and type(pair[0]) in (int, float) and pair[0] >= 0
+                and type(pair[1]) in (int, float) and 0 <= pair[1] <= 100
+                for pair in samples
+            ):
+                return samples
+        except (ValueError, RecursionError):
+            pass
+    return []
+
+
 def report_floor_timings(target: pathlib.Path, in_repo: set[str]) -> None:
     """Log each in-repo unit and slow dependency separately, even for repeated crates.
 
@@ -1918,12 +1936,25 @@ def report_floor_timings(target: pathlib.Path, in_repo: set[str]) -> None:
         if not isinstance(units, list):
             raise ValueError("unexpected Cargo unit data")
         fields = ("name", "version", "target", "start", "duration", "sections")
+        cpu = floor_cpu_usage(html)
+        limits = re.search(r"\(jobs=([0-9]{1,6}) ncpu=([0-9]{1,6})\)", html)
         for unit in units:
             if not isinstance(unit, dict):
                 continue
             if unit["name"] in in_repo or unit["duration"] >= 30:
-                print("floor cargo unit (seconds) " + json.dumps({key: unit.get(key) for key in fields}))
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                row = {key: unit.get(key) for key in fields}
+                if limits:
+                    row.update(jobs=int(limits[1]), ncpu=int(limits[2]))
+                # Concurrent units share these observations. Never sum them
+                # or interpret the host's CPU load as this rustc's usage.
+                start, duration = row["start"], row["duration"]
+                if cpu and type(start) in (float, int) and type(duration) in (float, int) and duration >= 30:
+                    end = start + duration
+                    values = [pct for t, pct in cpu if start <= t < end]
+                    if values:
+                        row["host_cpu"] = {"samples": len(values), "mean_pct": round(sum(values) / len(values), 2)}
+                print("floor cargo unit (seconds) " + json.dumps(row))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
         print("floor cargo timings unavailable")
 
 

@@ -228,7 +228,8 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
     assert.equal(datetime(dormant).active, undefined);
     assert.equal(datetime(dormant).usable, undefined);
   }
-  const next = await completed(timing === "immediate" ? immediate : await send(followUp, "continue-review"));
+  const continuation = timing === "immediate" ? immediate : await send(followUp, "continue-review");
+  const next = await completed(continuation);
   assert.equal(next.session_id, start.session_id);
   assert(next.run_id && next.run_id !== start.run_id);
   if (timing === "immediate") {
@@ -261,12 +262,38 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   assert.equal((await read("meta/identity/get", { name: "router:main" })).spec_digest, sibling.spec_digest);
 
   if (timing !== "idle") return;
+  const resumedRun = await event(continuation, "run_started");
+  assert.equal(resumedRun.run_id, next.run_id);
+  const { identity } = await read("meta/console/inspect_identity", { identity: name });
+  assert.equal(identity.session_id, next.session_id);
+  assert(identity.runtime_member_id);
+  const status = () => read("meta/member_status", { member_id: identity.runtime_member_id });
+  const idle = progress => progress?.run_state === "idle" && progress.in_flight_work === 0;
+  const settled = (row, progress) => row?.session_id === next.session_id
+    && row.last_activity_ms >= next.timestamp_ms && idle(row.progress)
+    && row.progress.last_progress_at_ms === progress.last_progress_at_ms;
+
+  // A status read can start before the turn and observe its completion.
+  // Its progress stamp need not follow run_started. The first read may join
+  // that observation. Compare the roster with a fresh read of the same member.
+  await status();
+  const progress = await eventually(async () => {
+    const member = await status();
+    assert.equal(member.current_session_id, next.session_id);
+    assert(idle(member.progress) && Number.isFinite(member.progress.last_progress_at_ms),
+      "the member has not reported idle progress");
+    const response = await fetch(`${fixture.baseUrl}/console/experience?mobs=*`);
+    assert.equal(response.status, 200);
+    const row = (await response.json()).agent_sidebar.live_snapshot.agents.find(row => row.identity === name);
+    assert(settled(row, member.progress),
+      `roster activity ${row?.last_activity_ms} vs completion ${next.timestamp_ms}, `
+      + `roster progress ${JSON.stringify(row?.progress)} vs member ${JSON.stringify(member.progress)}`);
+    return member.progress;
+  }, "the reviewer is idle after the follow-up turn");
   await openAgent(name);
   await page.getByTestId(`roster-detail:${name}`).getByRole("button", { name: "Details", exact: true }).click();
   const panel = page.getByTestId(`inspect-panel:${name}`);
-  // The direct gateway reads above can finish before the Console observes
-  // the completed turn. Refresh both roster and Details first. A change in
-  // either source intentionally invalidates a session check in flight.
+  // Refresh both Console sources against the settled turn before checking.
   const [experience] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === "/console/experience"),
     panel.getByTestId(`inspect-refresh:${name}`).click(),
@@ -275,7 +302,7 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   const roster = (await experience.json()).agent_sidebar.live_snapshot.agents;
   const reviewer = roster.find(row => row.identity === name);
   assert.equal(reviewer?.session_id, start.session_id);
-  assert(reviewer.last_activity_ms >= next.timestamp_ms, "the roster has observed the completed turn");
+  assert(settled(reviewer, progress), "the roster has observed the completed turn and its idle progress");
   await panel.locator(`[data-testid="inspect-refresh:${name}"]:enabled`).waitFor();
   await panel.getByTestId(`inspect-check:${name}`).click();
   // Require all three settings in the same observation.

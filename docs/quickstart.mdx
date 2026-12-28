@@ -50,7 +50,11 @@ Meerkat? Read the [upgrade guide](/guides/upgrading) before replacing binaries.
     `rkat-rpc`. Continue with the [Web/WASM example](/examples/wasm).
   </Tab>
   <Tab title="Rust">
-    Meerkat is pre-1.0, so exactly pin the crate family and bump deliberately:
+    Pin all Meerkat crates to the same exact version. The example tracks
+    `main`, which can be ahead of crates.io. **If Cargo cannot find 0.9.35**,
+    use the [0.9.34 Quickstart](https://github.com/lukacf/meerkat/blob/v0.9.34/docs/quickstart.mdx):
+    change `meerkat`, `meerkat-store` and `meerkat-tools` together to
+    `=0.9.34`. Keep the feature flags and Tokio version unchanged.
 
     ```toml
     [dependencies]

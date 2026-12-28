@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.36
+
 ### Upgrade
 
 - Use this SDK with the 0.9.36 gateway to pick up the GPT Live playback

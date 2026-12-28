@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.36] - 2026-12-28
+
 ### Fixed
 
 - GPT Live hands playback cleanup to the owner of the affected channel

@@ -925,6 +925,35 @@ process.stdout.write(JSON.stringify(fixture[path]));
   assert.equal(budget.outputs.exec_path_seconds, "1081", "1046 s of the row, 30 s of classification, 5 s of stagger");
   assert.equal(budget.outputs.budget_verdict, "exec_over_budget");
 
+  // Both PR ratchet legs wait on the same classification and stagger. The
+  // slower path counts, not their sum, and either leg can break the budget.
+  const ratchetJobs = (contracts, drift) => [
+    job(budgetEnv.CLASSIFICATION_JOB_NAME, 0, 0, 48),
+    job(budgetEnv.STAGGER_JOB_NAME, 48, 48, 51),
+    job("Generation ratchets (contracts)", 51, 51, 51 + contracts),
+    job("Generation ratchets (drift)", 51, 51, 51 + drift),
+  ];
+  const atLimit = runBudget([0], ratchetJobs(1029, 1029));
+  assert.equal(atLimit.status, 0, atLimit.stdout);
+  assert.equal(atLimit.outputs.exec_path_seconds, "1080");
+  for (const slow of ["contracts", "drift"]) {
+    const rows = slow === "contracts" ? ratchetJobs(1030, 800) : ratchetJobs(800, 1030);
+    const over = runBudget([0], rows);
+    assert.equal(over.status, 1, over.stdout);
+    assert.equal(over.outputs.exec_path_seconds, "1081");
+    assert.equal(over.outputs.budget_verdict, "exec_over_budget");
+    assert.ok(over.stdout.includes(`execution critical path Generation ratchets (${slow})`), over.stdout);
+    // An arrival gap after stagger is not runner queue. Neither leg can
+    // exceed the terminal ceiling even when both execution paths fit.
+    const lateName = `Generation ratchets (${slow})`;
+    const late = ratchetJobs(800, 800).map((row) => row.name === lateName ? job(lateName, 401, 401, 1201) : row);
+    const runaway = runBudget([0], late);
+    assert.equal(runaway.status, 1, runaway.stdout);
+    assert.equal(runaway.outputs.exec_path_seconds, "851");
+    assert.equal(runaway.outputs.terminal_excluding_queue_seconds, "1201");
+    assert.equal(runaway.outputs.budget_verdict, "runaway");
+  }
+
   // An attempt's clock starts when the run is requested, but its first job
   // is created only when the Actions service lets the run in. A run that
   // waited 1209 s before that had no job in that time: nothing of it ran and

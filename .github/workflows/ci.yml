@@ -897,10 +897,19 @@ jobs:
         run: make tlc-lane-selftest
 
   ratchets:
-    name: Generation ratchets
+    name: Generation ratchets${{ matrix.part == 'contracts' && ' (contracts)' || matrix.part == 'drift' && ' (drift)' || '' }}
     needs: [changes, stagger]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    # The two cold builds together exceeded 19 GiB of anonymous memory.
+    # Give drift its own runner only on PRs needing both builds. Posters and
+    # source audits stay with contracts, sharing its default Cargo target;
+    # machine and protocol drift share the isolated xtask build. The gate
+    # requires the whole matrix. Push evidence keeps its single exact name.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event_name == 'pull_request' && needs.changes.outputs.generated_contract == 'true' && needs.changes.outputs.machine_authority == 'true' && '["contracts","drift"]' || '["all"]') }}
     env:
       RUSTC_WRAPPER: sccache
     steps:
@@ -949,13 +958,13 @@ jobs:
           echo "machine poster inputs changed: ${MACHINE_POSTERS}"
 
       - name: Verify schema freshness
-        if: ${{ needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ matrix.part != 'drift' && needs.changes.outputs.generated_contract == 'true' }}
         run: make verify-schema-freshness
         env:
           MEERKAT_SCHEMA_DIAGNOSTIC_DIR: ${{ github.workspace }}/schema-freshness-output
 
       - name: Upload fresh schemas after freshness failure
-        if: ${{ failure() && needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ failure() && matrix.part != 'drift' && needs.changes.outputs.generated_contract == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fresh-contract-schemas
@@ -964,27 +973,27 @@ jobs:
           retention-days: 1
 
       - name: Verify SDK codegen freshness
-        if: ${{ needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ matrix.part != 'drift' && needs.changes.outputs.generated_contract == 'true' }}
         run: make verify-sdk-codegen-freshness
 
       - name: Verify SDK event inventory
-        if: ${{ needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ matrix.part != 'drift' && needs.changes.outputs.generated_contract == 'true' }}
         run: make verify-sdk-event-inventory
 
       - name: Verify RPC surface alignment
-        if: ${{ needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ matrix.part != 'drift' && needs.changes.outputs.generated_contract == 'true' }}
         run: make verify-rpc-surface-alignment
 
       - name: Verify REST surface alignment
-        if: ${{ needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ matrix.part != 'drift' && needs.changes.outputs.generated_contract == 'true' }}
         run: make verify-rest-surface-alignment
 
       - name: Verify SDK wrapper freshness
-        if: ${{ needs.changes.outputs.generated_contract == 'true' }}
+        if: ${{ matrix.part != 'drift' && needs.changes.outputs.generated_contract == 'true' }}
         run: make verify-sdk-wrapper-freshness
 
       - name: Verify generated machine kernels are not stale
-        if: ${{ needs.changes.outputs.machine_authority == 'true' }}
+        if: ${{ matrix.part != 'contracts' && needs.changes.outputs.machine_authority == 'true' }}
         id: machine_drift
         shell: bash
         run: |
@@ -1009,7 +1018,7 @@ jobs:
           retention-days: 1
 
       - name: Verify generated protocol artifacts are not stale
-        if: ${{ needs.changes.outputs.machine_authority == 'true' }}
+        if: ${{ matrix.part != 'contracts' && needs.changes.outputs.machine_authority == 'true' }}
         id: protocol_drift
         shell: bash
         run: |
@@ -1043,7 +1052,7 @@ jobs:
       # starts the machine lanes). `make verify-machine-poster-coverage` is
       # the same command locally.
       - name: Verify machine poster coverage and freshness
-        if: ${{ needs.changes.outputs.machine_authority == 'true' || needs.changes.outputs.machine_posters == 'true' }}
+        if: ${{ matrix.part != 'drift' && (needs.changes.outputs.machine_authority == 'true' || needs.changes.outputs.machine_posters == 'true') }}
         run: make verify-machine-poster-coverage
 
       # The runtime authority bypass audit reads every production Rust source
@@ -1054,7 +1063,7 @@ jobs:
       # after the poster check it reuses that step's xtask build.
       # `make runtime-authority-bypass` is the same command locally.
       - name: Runtime authority bypass audit
-        if: ${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}
+        if: ${{ matrix.part != 'drift' && (needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true') }}
         run: make runtime-authority-bypass
 
       # The wrapper forwarding gate reads the declared traits and every
@@ -1066,7 +1075,7 @@ jobs:
       # the gate's own unit row through the reader inventory.
       # `make wrapper-forwarding-gate` is the same command locally.
       - name: Wrapper forwarding gate
-        if: ${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}
+        if: ${{ matrix.part != 'drift' && (needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true') }}
         run: make wrapper-forwarding-gate
 
   # The typed governance gates over the live workspace: the effect-authority,

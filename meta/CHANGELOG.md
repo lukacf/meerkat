@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.37] - 2026-12-28
+
 ### Changed
 
 - Forge now uses the published 0.9.36 gateway and Python SDK as inputs for

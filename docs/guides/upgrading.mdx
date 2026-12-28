@@ -84,18 +84,55 @@ history before allowing new work.
 
 ## Upgrading to 0.9.35
 
-Follow the [upgrade steps](#steps) for Core and Meta together. Update
-exact Rust pins to `=0.9.35` and pair your SDKs with the 0.9.35 binaries.
+Check the [release downloads](https://github.com/lukacf/meerkat/releases)
+for both Core (`v0.9.35`) and Meta (`meta-v0.9.35`). Confirm both
+are available for your platform before upgrading from 0.9.34.
+Follow the [standard steps](#steps). Upgrade Core and Meta
+as a pair, including SDKs and the executables they start. Pin Rust crates
+together at `=0.9.35`. This update adds no Core or Meta storage migration
+or new Rust match arms relative to 0.9.34. If you are skipping 0.9.34,
+review its [Rust changes](#update-rust-hosts) and
+[register writer requirements](#register-storage-and-recovery) first.
 
-If you select Anthropic and leave the model unset, new sessions and
-Forge setups now use `claude-opus-5-6`. Check access to Opus 5.6 before
-upgrading. To keep using another model, set its ID explicitly. Saved
-model choices and the global default are unchanged.
+### Check the selected model
 
-If a session restore is rejected, preserve the stored state and inspect
-the [rejected record](#check-sdk-startup-and-session-recovery) before
-retrying. For rollback, restore the pre-upgrade backup with matching
-0.9.34 binaries and SDKs. Check external actions before resuming work.
+When you choose Anthropic without specifying a model, Core selects
+`claude-opus-5-6` instead of `claude-opus-5-5`. The global default and
+explicit choices do not change. To stay on Opus 5.5, specify
+`--model claude-opus-5-5` or set that model in your configuration.
+Check availability and pricing with your provider before sending work.
+
+### Check Forge separately
+
+Installing Core and Meta does not upgrade Forge. In the 0.9.35 source
+tree a new Forge setup using Anthropic defaults to `claude-opus-5-6`
+instead of `claude-sonnet-4-6`. Saved model choices remain in effect.
+
+The source Guide selects matching Core and Meta 0.9.35 components. The
+public installer inputs for the Guide and agent teams still reference
+0.9.34. Neither tells you which components a downloaded package contains.
+Check the [Forge version and runtimes](/meta/forge/reference#version-and-runtimes)
+for your installation. Compare `guide_runtime` with `agent_team_runtime`
+and `ordinary_runtime` rather than assuming they match. Keep each SDK
+with its matching gateway.
+
+### Resume GPT Live after an interrupted close
+
+Reopen voice on the same session after upgrading. If an interrupted
+close left playback without a channel, the new open records that playback
+as unmeasured. It does not mark the speech as heard. You do not need to
+reset the session or discard its history.
+
+### If a session will not reopen
+
+As in 0.9.34, a `session_restore_rejected` response is not a missing
+session. [Record the rejected category](#check-sdk-startup-and-session-recovery)
+and preserve the store. Do not retry unchanged, replace settings with
+defaults or resend the prompt. If you need 0.9.34 again, follow the
+[rollback steps](#if-you-need-to-roll-back) with a verified pre-upgrade
+copy, not the state opened by 0.9.35. Keep current witnesses separate;
+if the register database does not match its writer witness, keep the
+register offline until you can recover a matching database.
 
 ## Upgrading to 0.9.34
 

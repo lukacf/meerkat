@@ -12728,13 +12728,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
 
         use meerkat_core::generated::session_document::RealtimeUserContentBlobStageDisposition;
         if let Some(observation_id) = event.context_observation_id() {
-            current.append_realtime_transcript_event(
+            current.try_append_realtime_transcript_event(
                 meerkat_core::RealtimeTranscriptEvent::ContextObservationBound {
                     channel_id: observation_id.channel_id().clone(),
                     item_id: prepared.pending.item_id.clone(),
                     observation_id: observation_id.clone(),
                 },
-            );
+            )?;
         }
         let stage = current
             .stage_pending_realtime_user_content_blob(prepared.pending.clone())
@@ -12940,6 +12940,21 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             return Err(error);
         }
         Ok(evidence)
+    }
+
+    /// The last playback owner published by the session actor. This read
+    /// never queues behind a member turn. It grants no right to retire a
+    /// channel. Open must check its lifecycle lease and replay custody first.
+    #[cfg(feature = "live")]
+    pub async fn live_assistant_playback_owner(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::LiveChannelId>, SessionError> {
+        Ok(self
+            .inner
+            .observe_published_session_transcript_authority(id)
+            .await?
+            .playback_owner())
     }
 
     /// Persist close-specific Unmeasured target resolution before channel
@@ -13475,7 +13490,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         prepared: &PreparedRealtimeUserContentBlob,
         save_view: &SessionSaveView,
     ) -> Result<meerkat_core::RealtimeTranscriptApplyOutcome, SessionError> {
-        let outcome = current.append_realtime_transcript_event(prepared.pending.canonical_event());
+        let outcome =
+            current.try_append_realtime_transcript_event(prepared.pending.canonical_event())?;
         let committed_matches = matches!(
             outcome.user_content.as_ref(),
             Some(meerkat_core::RealtimeUserContentApplyOutcome::Committed(identity))
@@ -32703,7 +32719,7 @@ mod tests {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            Ok(session.append_realtime_transcript_event(event))
+            session.try_append_realtime_transcript_event(event)
         }
 
         fn append_realtime_transcript_event_for_channel(
@@ -32717,7 +32733,7 @@ mod tests {
                 .session
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(session.append_realtime_transcript_event_for_channel(event, channel_id))
+            session.try_append_realtime_transcript_event_for_channel(event, channel_id)
         }
 
         fn admit_live_assistant_playback_target_with_context_observation(
@@ -32755,6 +32771,17 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .live_assistant_playback_target(channel_id, item_id, content_index)
+        }
+
+        fn live_assistant_playback_target_for_channel(
+            &self,
+            channel_id: &meerkat_core::LiveChannelId,
+        ) -> Option<meerkat_core::LiveAssistantPlaybackTarget> {
+            self.inner
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .live_assistant_playback_target_for_channel(channel_id)
         }
 
         fn interaction_event_injector(
@@ -52313,6 +52340,117 @@ mod tests {
                 .expect("committed session")
                 .live_assistant_playback_target(&self.channel, "item", 0)
         }
+    }
+
+    /// A different channel cannot claim a live target, even across actor
+    /// replacement. After open verifies that the old channel is orphaned,
+    /// close settles exactly that target before the new admission.
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn cold_restore_settles_orphaned_playback_before_a_new_channel_admits() {
+        use meerkat_core::{
+            LiveAssistantPlaybackEvidence, LiveAssistantPlaybackTruncationDisposition,
+            LiveChannelId,
+        };
+
+        async fn reload_actor(
+            service: &PersistentSessionService<CapabilityBuilder>,
+            id: &SessionId,
+        ) {
+            service
+                .discard_live_session(id)
+                .await
+                .expect("discard actor");
+            assert!(!service.inner.has_live_session(id).await.unwrap());
+            let stored = service
+                .load_committed_runtime_session_for_body(id, "cold playback restore")
+                .await
+                .expect("read committed SQLite head")
+                .expect("session still exists");
+            let resumed = service
+                .create_session(resume_request(stored))
+                .await
+                .expect("resume actor");
+            assert_eq!(&resumed.session_id, id);
+        }
+
+        let fixture = HeadCanonicalAdmissionFixture::new().await;
+        let service = fixture.service.as_ref();
+        let id = &fixture.session_id;
+        let channel_a = &fixture.channel;
+        let channel_b = LiveChannelId::new("replacement-channel");
+        let interaction_b = meerkat_core::InteractionId::new();
+        let admit_b = || {
+            service.admit_live_assistant_playback_target(
+                id,
+                channel_b.clone(),
+                interaction_b,
+                "new-response".into(),
+                "new-item".into(),
+                0,
+            )
+        };
+        let target_a = fixture.admit().await.expect("admit A");
+        assert_eq!(fixture.durable_target().await.as_ref(), Some(&target_a));
+
+        // A reducer refusal must leave the session task answering commands.
+        assert!(matches!(
+            admit_b().await,
+            Err(SessionError::Agent(AgentError::ConfigError(_)))
+        ));
+        let retained = service
+            .live_assistant_playback_target(id, channel_a.clone(), "item".into(), 0)
+            .await
+            .expect("actor still answers after refusing B");
+        assert_eq!(retained, Some(target_a));
+
+        reload_actor(service, id).await;
+        assert_eq!(
+            service.live_assistant_playback_owner(id).await.unwrap(),
+            Some(channel_a.clone())
+        );
+        let receipt = service
+            .resolve_live_assistant_playback_on_channel_close(id, channel_a.clone())
+            .await
+            .expect("settle the orphaned channel")
+            .expect("A owned a target");
+        assert_eq!(receipt.channel_id(), channel_a);
+        assert_eq!(receipt.interaction_id(), fixture.interaction);
+        assert_eq!(
+            receipt.disposition(),
+            LiveAssistantPlaybackTruncationDisposition::Unmeasured
+        );
+        assert!(!receipt.biological_hearing_claimed());
+        assert_eq!(receipt.canonical_prefix_chars(), None);
+
+        reload_actor(service, id).await;
+        assert_eq!(
+            service.live_assistant_playback_owner(id).await.unwrap(),
+            None
+        );
+        let restored = service
+            .export_live_session(id)
+            .await
+            .expect("read second restored actor");
+        let settled = restored
+            .live_assistant_playback_settlement(
+                channel_a,
+                fixture.interaction,
+                "response",
+                "item",
+                0,
+            )
+            .expect("A's exact settlement survived the second restore");
+        assert_eq!(settled.evidence, LiveAssistantPlaybackEvidence::Unmeasured);
+        assert!(settled.authoritative_final.is_none());
+        assert!(settled.completion.is_none());
+        let target_b = admit_b().await.expect("the freed slot accepts B");
+        assert_eq!(target_b.channel_id(), channel_b.as_str());
+        assert_eq!(target_b.interaction_id(), interaction_b);
+        assert_eq!(
+            service.live_assistant_playback_owner(id).await.unwrap(),
+            Some(channel_b)
+        );
     }
 
     /// B-1: the store commits an assistant admission and then reports an

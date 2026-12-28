@@ -16585,6 +16585,44 @@ impl MeerkatMachine {
             .await;
     }
 
+    /// Check a durable playback target before admitting the next live channel.
+    /// Keep the open lease through settlement. Any active channel prevents
+    /// repair, as does a deferred settlement for this specific target.
+    ///
+    /// A close takes process custody before unbinding, even when the machine
+    /// cannot record its replay. Sample both under the same authority lock so
+    /// a detached replay, including one from a prior registration, wins.
+    #[cfg(feature = "live")]
+    pub async fn live_playback_owner_is_orphaned(
+        &self,
+        lease: &crate::member_live::MemberLiveLifecycleLease,
+        channel_id: &meerkat_live::LiveChannelId,
+    ) -> bool {
+        let session_id = lease.session_id();
+        let sessions = self.sessions.read().await;
+        let Some(entry) = sessions.get(session_id) else {
+            return false;
+        };
+        if !lease.matches_gate(&entry.live_lifecycle_gate)
+            || entry.require_durability_ready().is_err()
+            || entry
+                .registration_blocked_by_unregister(session_id)
+                .is_some()
+        {
+            return false;
+        }
+        let Ok(authority) = entry.dsl_authority.lock() else {
+            return false;
+        };
+        let state = authority.state();
+        state.live_active_channel_by_session.is_empty()
+            && !state
+                .live_close_settlement_deferred_channels
+                .contains(channel_id.as_str())
+            && state.live_close_replay_running_channels.is_empty()
+            && !self.live_close_replay_custodies.any(session_id)
+    }
+
     #[cfg(feature = "live")]
     /// What the session shows of the replay a live channel's close detaches,
     /// or `None` when the session has no runtime entry. The value

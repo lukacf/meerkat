@@ -35,11 +35,20 @@ them.
 
 ## [Unreleased]
 
+## [0.9.35] - 2026-12-27
+
 ### Changed
 
 - Choosing Anthropic without specifying a model now selects Claude Opus
   5.6 (`claude-opus-5-6`). Explicit model choices, including Opus 5.5,
   and the global default stay unchanged.
+
+### Fixed
+
+- Reopening GPT Live while a previous voice channel finishes closing no
+  longer crashes the session or leaves the member unable to use tools.
+  A new open settles abandoned playback from the previous channel without
+  marking that speech as heard.
 
 ## [0.9.34] - 2026-12-27
 
@@ -64674,7 +64683,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.34...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.35...HEAD
+[0.9.35]: https://github.com/lukacf/meerkat/compare/v0.9.34...v0.9.35
 [0.9.34]: https://github.com/lukacf/meerkat/compare/v0.9.33...v0.9.34
 [0.9.33]: https://github.com/lukacf/meerkat/compare/v0.9.32...v0.9.33
 [0.9.32]: https://github.com/lukacf/meerkat/compare/v0.9.31...v0.9.32

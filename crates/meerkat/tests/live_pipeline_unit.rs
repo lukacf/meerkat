@@ -387,6 +387,78 @@ mod live_pipeline {
         );
     }
 
+    #[tokio::test]
+    async fn open_settles_an_orphan_but_an_already_bound_open_leaves_playback_intact() {
+        let fx = build_fixture().await;
+        let id = create_realtime_session(&fx).await;
+        let old = LiveChannelId::new("closed-before-restart");
+        fx.service
+            .admit_live_assistant_playback_target(
+                &id,
+                old.clone(),
+                meerkat_core::InteractionId::new(),
+                "old-response".into(),
+                "old-item".into(),
+                0,
+            )
+            .await
+            .expect("simulate an unresolved start left in the recovered session");
+        let factory = ScriptedRealtimeSessionFactory::new();
+        let ingress = RecordingIngress::default();
+        let open = orchestrator(&fx, Some(&ingress))
+            .open_live_channel(
+                &fx.host,
+                transport_ctx(&fx),
+                Some(&factory),
+                &id,
+                None,
+                None,
+            )
+            .await
+            .expect("the first open repairs the previous close");
+        assert!(
+            fx.service
+                .live_assistant_playback_target(&id, old, "old-item".into(), 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let current = LiveChannelId::new(open.channel_id);
+        let target = fx
+            .service
+            .admit_live_assistant_playback_target(
+                &id,
+                current.clone(),
+                meerkat_core::InteractionId::new(),
+                "current-response".into(),
+                "current-item".into(),
+                0,
+            )
+            .await
+            .expect("the new channel owns playback");
+        let refused = orchestrator(&fx, Some(&ingress))
+            .open_live_channel(
+                &fx.host,
+                transport_ctx(&fx),
+                Some(&factory),
+                &id,
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            refused,
+            Err(LiveOpenError::AdmissionRejectedAlreadyBound { .. })
+        ));
+        assert_eq!(
+            fx.service
+                .live_assistant_playback_target(&id, current, "current-item".into(), 0)
+                .await
+                .unwrap(),
+            Some(target)
+        );
+    }
+
     /// T-L6: #302 fires BEFORE any admission — no channel is minted.
     #[tokio::test]
     async fn missing_factory_fails_before_any_admission() {

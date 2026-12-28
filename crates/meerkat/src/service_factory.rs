@@ -1271,7 +1271,7 @@ impl SessionAgent for FactoryAgent {
         let outcome = self
             .agent
             .session_mut()
-            .append_realtime_transcript_event(event);
+            .try_append_realtime_transcript_event(event)?;
         self.account_realtime_transcript(&outcome);
         Ok(outcome)
     }
@@ -1284,7 +1284,7 @@ impl SessionAgent for FactoryAgent {
         let outcome = self
             .agent
             .session_mut()
-            .append_realtime_transcript_event_for_channel(event, channel_id);
+            .try_append_realtime_transcript_event_for_channel(event, channel_id)?;
         self.account_realtime_transcript(&outcome);
         Ok(outcome)
     }
@@ -1371,6 +1371,13 @@ impl SessionAgent for FactoryAgent {
         self.agent
             .session()
             .live_assistant_playback_target_for_channel(channel_id)
+    }
+
+    /// Check before retiring another target. Receipts are keyed by provider item.
+    fn has_live_assistant_playback_settlement(&self, item_id: &str) -> bool {
+        self.agent
+            .session()
+            .has_live_assistant_playback_settlement(item_id)
     }
 
     fn live_assistant_playback_settlement(

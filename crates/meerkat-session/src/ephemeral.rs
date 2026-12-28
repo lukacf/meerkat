@@ -1503,6 +1503,10 @@ type PublishedTranscriptAuthority = Result<SessionTranscriptAuthoritySnapshot, S
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionTranscriptAuthoritySnapshot {
+    // A lookup hint for the next Live open. No transcript or playback text
+    // crosses this boundary. Settlement rechecks the exact channel in the actor.
+    #[cfg(feature = "live")]
+    playback_owner: Option<meerkat_core::LiveChannelId>,
     session_id: SessionId,
     transcript_revision: String,
     message_count: usize,
@@ -1513,6 +1517,10 @@ impl SessionTranscriptAuthoritySnapshot {
     pub fn from_session(session: &meerkat_core::Session) -> Result<Self, AgentError> {
         Ok(Self {
             session_id: session.id().clone(),
+            #[cfg(feature = "live")]
+            playback_owner: session
+                .active_live_assistant_playback_target()
+                .map(|target| meerkat_core::LiveChannelId::new(target.channel_id())),
             transcript_revision: session.transcript_content_digest().map_err(|error| {
                 AgentError::InternalError(format!(
                     "failed to derive live transcript authority for session {}: {error}",
@@ -1564,6 +1572,11 @@ pub struct LiveSessionTranscriptAuthoritySnapshot {
 }
 
 impl LiveSessionTranscriptAuthoritySnapshot {
+    #[cfg(feature = "live")]
+    pub(crate) fn playback_owner(&self) -> Option<meerkat_core::LiveChannelId> {
+        self.authority.playback_owner.clone()
+    }
+
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
         self.authority.session_id()
@@ -5189,6 +5202,11 @@ pub trait SessionAgent: Send {
         _channel_id: &meerkat_core::LiveChannelId,
     ) -> Option<meerkat_core::LiveAssistantPlaybackTarget> {
         None
+    }
+
+    /// Check before retiring another target. Receipts are keyed by provider item.
+    fn has_live_assistant_playback_settlement(&self, _item_id: &str) -> bool {
+        false
     }
 
     fn live_assistant_playback_settlement(

@@ -272,6 +272,23 @@ pub(crate) fn admit_live_assistant_playback_target_with_context_observation(
             "assistant observation channel mismatch".into(),
         ));
     }
+    // A late start for a retired segment must neither evict the next
+    // segment nor authorize the projection to bind a new output handle.
+    if agent.has_live_assistant_playback_settlement(&item_id)
+        || agent
+            .live_assistant_playback_settlement(
+                &channel_id,
+                interaction_id,
+                &response_id,
+                &item_id,
+                content_index,
+            )
+            .is_some()
+    {
+        return Err(meerkat_core::error::AgentError::ConfigError(
+            "live assistant playback target already settled".into(),
+        ));
+    }
     if let Some(existing) =
         agent.live_assistant_playback_target(&channel_id, &item_id, content_index)
     {
@@ -290,9 +307,14 @@ pub(crate) fn admit_live_assistant_playback_target_with_context_observation(
             "live assistant playback target admission mismatch".to_string(),
         ));
     }
-    if let Some(superseded) = agent.live_assistant_playback_target_for_channel(&channel_id)
-        && (superseded.item_id() != item_id || superseded.content_index() != content_index)
-    {
+    if let Some(superseded) = agent.live_assistant_playback_target_for_channel(&channel_id) {
+        // Retiring the current segment would seal the entire item. Reject
+        // a conflicting index before consuming the existing target.
+        if superseded.item_id() == item_id {
+            return Err(meerkat_core::error::AgentError::ConfigError(
+                "live assistant playback target admission mismatch".into(),
+            ));
+        }
         // The provider started a new response before the caller reported
         // playback of the previous one: a barge-in, or a follow-up the model
         // volunteers. The generated machine admits the new output, so the
@@ -1558,6 +1580,11 @@ mod tests {
                 .live_assistant_playback_target_for_channel(channel_id)
         }
 
+        /// Check before retiring another target. Receipts are keyed by provider item.
+        fn has_live_assistant_playback_settlement(&self, item_id: &str) -> bool {
+            self.session.has_live_assistant_playback_settlement(item_id)
+        }
+
         fn live_assistant_playback_settlement(
             &self,
             channel_id: &LiveChannelId,
@@ -2173,6 +2200,32 @@ mod tests {
         )
         .expect("new provider output is admitted while the previous one is unreported");
         assert_eq!(second.item_id(), "item-1");
+        for (replay_interaction, response, item, index) in [
+            (interaction, "response-0", "item-0", 0),
+            (InteractionId::new(), "response-0", "item-0", 0),
+            (interaction, "response-1", "item-1", 1),
+        ] {
+            let replay = admit_live_assistant_playback_target(
+                &mut agent,
+                &session_id,
+                channel.clone(),
+                replay_interaction,
+                response.into(),
+                item.into(),
+                index,
+            );
+            assert!(matches!(
+                replay,
+                Err(meerkat_core::error::AgentError::ConfigError(_))
+            ));
+            assert_eq!(
+                agent
+                    .live_assistant_playback_target_for_channel(&channel)
+                    .as_ref(),
+                Some(&second),
+                "a rejected start must leave the current output intact"
+            );
+        }
         assert!(
             agent
                 .live_assistant_playback_target(&channel, "item-0", 0)

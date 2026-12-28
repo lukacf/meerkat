@@ -317,6 +317,12 @@ assert_file_contains "$BUILD_ACTION" "if: \${{ inputs.publish == 'true' }}"
 assert_file_contains "$BUILD_ACTION" 'value: ${{ steps.archive.outputs.path }}'
 assert_file_contains "$BUILD_ACTION" 'python3 scripts/restore-ci-unit-mob-archive.py'
 assert_file_contains "$BUILD_ACTION" 'if [[ "${ARCHIVE_REUSED}" != "true" ]]; then'
+assert_file_contains "$BUILD_ACTION" 'if [[ "${ARCHIVE_FAMILY}" == "unit-mob" ]]; then'
+assert_file_contains "$BUILD_ACTION" 'sccache --stop-server'
+assert_file_contains "$BUILD_ACTION" 'bash scripts/run-memory-limited "Dense Mob archive"'
+# The default mob archive restored by the dense job comes from this producer.
+assert_file_contains "$TOP_LEVEL_WORKFLOW" 'name: nextest-${{ matrix.archive }}-${{ github.run_id }}'
+assert_file_contains "$TOP_LEVEL_WORKFLOW" 'path: ${{ runner.temp }}/nextest-${{ matrix.archive }}.tar.zst'
 assert_file_contains "$RUN_ACTION" "name: ${stable_artifact_name}"
 assert_file_contains "$RUN_ACTION" 'uses: ./.github/actions/setup-rust-ci'
 assert_file_contains "$RUN_ACTION" 'components: rustfmt'

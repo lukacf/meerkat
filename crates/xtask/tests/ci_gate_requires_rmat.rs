@@ -475,7 +475,6 @@ fn pull_requests_leave_the_chain_and_closure_lanes_to_the_push() {
     for (job, flag) in [
         ("closure-check", "closure_check"),
         ("rustdoc", "rustdoc"),
-        ("governed-jsonl", "governed_jsonl"),
         ("mcp-confinement-positive", "mcp_confinement_positive"),
     ] {
         assert_eq!(
@@ -484,6 +483,11 @@ fn pull_requests_leave_the_chain_and_closure_lanes_to_the_push() {
             "{job} runs exactly when the plan selects it"
         );
     }
+    assert_eq!(
+        job_if("governed-jsonl"),
+        "${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.governed_jsonl == 'true') }}",
+        "governed-jsonl follows its plan after the event's stagger decision"
+    );
     // The rustdoc job runs one entry per row and leg of the plan's
     // rustdoc_matrix: Core's members with default features and with
     // --all-features, each product's packages the change reaches with
@@ -2503,9 +2507,12 @@ fn ci_runs_the_runtime_authority_bypass_audit_on_every_rust_change() {
         .get("ratchets")
         .and_then(serde_json::Value::as_object)
         .expect("ratchets job");
-    assert!(
-        ratchets.get("if").is_none(),
-        "the ratchets job runs on every pull request"
+    assert_eq!(
+        ratchets.get("if").and_then(serde_json::Value::as_str),
+        Some(
+            "${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') }}"
+        ),
+        "ratchets always run after successful classification and the expected stagger result"
     );
     let steps = ratchets
         .get("steps")

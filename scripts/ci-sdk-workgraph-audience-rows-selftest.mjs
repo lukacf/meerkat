@@ -121,7 +121,7 @@ const LANES_WITH_THE_ROWS = [
     file: "ci.yml",
     job: "sdk-host",
     jobCondition:
-      "    if: ${{ (github.event_name == 'push' && (needs.changes.outputs.core_changed == 'true' || needs.changes.outputs.sdk_host == 'true' || needs.changes.outputs.examples_browser == 'true')) || (github.event_name != 'push' && needs.changes.outputs.examples_browser == 'true') }}",
+      "    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && ((github.event_name == 'push' && (needs.changes.outputs.core_changed == 'true' || needs.changes.outputs.sdk_host == 'true' || needs.changes.outputs.examples_browser == 'true')) || (github.event_name != 'push' && needs.changes.outputs.examples_browser == 'true')) }}",
     // A pull request runs this job for the example suites only; the build
     // and the SDK suites are the push's.
     stepCondition: [PUSH_ONLY],

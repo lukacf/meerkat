@@ -3792,6 +3792,7 @@ jobs:
       - name: Generate rustdoc JSON for every publishable library crate
         shell: bash
         env:
+          MEERKAT_CORE_RUSTDOC_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail

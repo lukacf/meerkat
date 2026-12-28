@@ -1912,8 +1912,8 @@ jobs:
       - name: Check Rust release packaging
         # Without the workflow's CARGO_TARGET_DIR: the check then keeps its
         # per-crate package build directories under its own temporary
-        # directory, removes each crate's build output once its archive is
-        # written, and removes what is left before the link smoke. A
+        # directory, removes each crate's unpacked sources once its archive
+        # is written, and drops both workers' build output before the smoke. A
         # CARGO_TARGET_DIR is the caller's, and the check removes nothing
         # from it: run 46215863656 reached the smoke with 82655 MiB of those
         # directories on the disk and 2308 MiB free, and the smoke ended for
@@ -1930,11 +1930,14 @@ jobs:
         # Through scripts/run-memory-limited, as the workspace unit lane
         # (its step comment says what the script does and why sccache's
         # server is stopped first). The script's swap file takes up to
-        # 16 GiB of the disk the package builds use, which the per-crate
-        # removal more than gives back. A night whose two slots need more
+        # 16 GiB of the disk the package builds use. The check reports
+        # both workers' combined disk use. A night whose two slots need more
         # than the limit and the swap together loses one compiler: that
         # crate's package build fails and the check names it, with the
         # memory readings in the log and the summary.
+        env:
+          # Each worker keeps Cargo intermediates only until the link smoke.
+          MEERKAT_PACKAGE_BUILD_SLOTS: "1"
         run: |
           sccache --stop-server >/dev/null 2>&1 || true
           unset CARGO_TARGET_DIR

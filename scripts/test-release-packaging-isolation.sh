@@ -73,6 +73,11 @@ for crate in alpha beta gamma; do
     exit 1
   }
 done
+if [[ "${CHECK_SLOTS:-}" == 1 ]]; then
+  while IFS= read -r worker; do
+    [[ ! -e "$worker" ]] || { echo "worker survived into smoke"; exit 1; }
+  done < "$STATE_DIR/workers"
+fi
 # What the smoke starts beside: for each package job, whether the target
 # directory cargo was given for it is still there.
 : > "$STATE_DIR/package-dirs-at-smoke"
@@ -126,6 +131,21 @@ done
   exit 2
 }
 
+if [[ "${CHECK_SLOTS:-}" == 1 ]]; then
+  build="${CARGO_BUILD_BUILD_DIR:?}"
+  [[ "$build/package" -ef "$CARGO_TARGET_DIR/package" && -L "$build/package/meerkat-core" ]]
+  # Hold the worker until this invocation exits, including the barrier below.
+  mkdir "$build/busy"
+  trap 'rmdir "$build/busy"' EXIT
+  if [[ "$crate" == gamma ]]; then
+    [[ -f "$build/warm" ]]
+  fi
+  touch "$build/warm"
+  printf '%s\n' "$build" >> "$STATE_DIR/workers"
+elif [[ -n "${CHECK_NO_SLOT:-}" ]]; then
+  [[ -z "${MEERKAT_PACKAGE_SLOT:-}" && -z "${CARGO_BUILD_BUILD_DIR:-}" ]]
+fi
+
 # Archives already present when packaging starts were left by an earlier run.
 for existing in "$CARGO_TARGET_DIR/package/"*.crate; do
   if [[ -e "$existing" ]]; then
@@ -151,13 +171,19 @@ if [[ "$started" -lt "$EXPECTED_PACKAGES" ]]; then
   exit 90
 fi
 
-unique_targets="$(cut -d '|' -f 1 "$STATE_DIR"/calls/* | sort -u | wc -l | tr -d ' ')"
-unique_lanes="$(cut -d '|' -f 2 "$STATE_DIR"/calls/* | sort -u | wc -l | tr -d ' ')"
-if [[ "$unique_targets" -ne "$EXPECTED_PACKAGES" ]]; then
+# A later wave can join while these counts run. Compare one snapshot.
+calls=("$STATE_DIR"/calls/*)
+expected="$EXPECTED_PACKAGES"
+if [[ "${CHECK_SLOTS:-}" == 1 ]]; then
+  expected="${#calls[@]}"
+fi
+unique_targets="$(cut -d '|' -f 1 "${calls[@]}" | sort -u | wc -l | tr -d ' ')"
+unique_lanes="$(cut -d '|' -f 2 "${calls[@]}" | sort -u | wc -l | tr -d ' ')"
+if [[ "$unique_targets" -ne "$expected" ]]; then
   echo "error: concurrent package jobs share CARGO_TARGET_DIR" >&2
   exit 91
 fi
-if [[ "$unique_lanes" -ne "$EXPECTED_PACKAGES" ]]; then
+if [[ "$unique_lanes" -ne "$expected" ]]; then
   echo "error: concurrent package jobs share RUST_LANE_ID" >&2
   exit 92
 fi
@@ -919,6 +945,29 @@ run_checker_own_target() {
   printf '%s' "$status"
 }
 
+# Nightly uses GNU xargs. Two concurrent workers build three packages.
+# The third must reuse intermediates and still verify its own archive.
+if xargs --process-slot-var=slot -n1 true </dev/null 2>/dev/null; then
+  slots="$TEST_ROOT/slots"
+  slot_env=(MEERKAT_PACKAGE_BUILD_SLOTS=1 MEERKAT_RELEASE_PACKAGING_JOBS=2 EXPECTED_PACKAGES=2 CHECK_SLOTS=1)
+  status="$(run_checker_own_target "$CHECKER" "$slots" "$slots.log" "$slots.tmp" "${slot_env[@]}")"
+  [[ "$status" -eq 0 && -f "$slots/facade-target" ]] ||
+    fail "worker reuse failed" "$(cat "$slots.log")"
+  [[ "$(sort -u "$slots/workers" | wc -l)" -eq 2 && ! -e "$slots/preexisting-archives" ]] ||
+    fail "expected two private workers and no stale archives"
+  grep -q 'present' "$slots/package-dirs-at-smoke" && fail "worker targets survived until smoke"
+
+  status="$(run_checker_own_target "$CHECKER" "$slots-fail" "$slots-fail.log" "$slots-fail.tmp" \
+    "${slot_env[@]}" FAIL_CRATE=gamma)"
+  [[ "$status" -ne 0 && ! -e "$slots-fail/facade-target" ]] &&
+    grep -Fq 'intentional package failure for gamma' "$slots-fail.log" ||
+    fail "a warm worker hid a failed package" "$(cat "$slots-fail.log")"
+
+  status="$(run_checker "$CHECKER" "$slots-caller" "$slots-caller.log" \
+    MEERKAT_PACKAGE_BUILD_SLOTS=1 MEERKAT_PACKAGE_SLOT=7 CHECK_NO_SLOT=1)"
+  [[ "$status" -eq 0 ]] || fail "caller targets were not isolated" "$(cat "$slots-caller.log")"
+fi
+
 # The files below directory $1, each with its checksum.
 files_with_checksums() {
   (cd "$1" && find . -type f -exec cksum {} + | sort)
@@ -1429,8 +1478,8 @@ echo "release packaging rows: a package build that fails without a CARGO_TARGET_
 # workflow sets one for all its jobs, and with it the check keeps the
 # per-crate directories and their build output (the caller's row above): the
 # job's step unsets it on the line before the check, so there the
-# directories are the run's own, each crate's build output is removed as its
-# archive is written and the rest before the smoke (the rows above). The
+# directories belong to the run. Each worker reuses its own build output
+# until the check drops both directories before the link smoke. The
 # step runs the check through scripts/run-memory-limited, which runs its
 # command in the environment it was started in.
 nightly_packaging_job="$(awk '
@@ -1440,6 +1489,13 @@ nightly_packaging_job="$(awk '
 ' "$REPO_ROOT/.github/workflows/nightly.yml")"
 [[ -n "$nightly_packaging_job" ]] ||
   fail "nightly.yml has no release-packaging job"
+awk '
+  /^      - name:/ { packaging = ($0 == "      - name: Check Rust release packaging"); env = 0 }
+  packaging && /^        [^ ]/ { env = ($0 == "        env:") }
+  env && /^          MEERKAT_PACKAGE_BUILD_SLOTS: "1"$/ { found = 1 }
+  END { exit !found }
+' <<< "$nightly_packaging_job" ||
+  fail "Nightly does not enable temporary build slots"
 nightly_packaging_run="$(printf '%s\n' "$nightly_packaging_job" | awk '
   { line = $0; sub(/^[[:space:]]+/, "", line) }
   line == "bash scripts/run-memory-limited \"Release packaging\" make check-rust-release-packaging" { print last }

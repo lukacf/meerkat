@@ -180,7 +180,7 @@ on:
   # `Builder check` (builder-check.yml). For a pull request that changes
   # neither file the change classification plans no lane
   # (`--candidate-only`, scripts/ci-cargo-lanes.mjs): only the jobs that run
-  # on every event run (the classification, the stagger wait, Format +
+  # on every event run (the classification, Format +
   # governance, the three planner self-tests, the ratchets job, whose checks
   # are all conditional, and the gate), and local validation carries the
   # change. A candidate's pull request gets the pull-request plan. The xtask
@@ -568,17 +568,16 @@ jobs:
   stagger:
     name: Stagger the short rows
     needs: changes
-    # Long rows first (scripts/ci-cargo-lanes.mjs): the rest wave of each
-    # two-wave lane and the short lanes need this job, so they queue after
-    # the long rows; on a push it also waits 30 s while those take runners
-    # from the account's pool. A pull request does not wait.
+    # Pushes and dispatches give long rows a head start. On a PR even
+    # sleep 0 can queue behind other builds for half an hour. Skip this
+    # job before runner allocation. Its dependents use !cancelled() to
+    # override implicit success(), then check both results explicitly.
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Let the long rows take runners first
-        env:
-          STAGGER_SECONDS: ${{ github.event_name == 'pull_request' && '0' || '30' }}
-        run: sleep "${STAGGER_SECONDS}"
+        run: sleep 30
 
   fmt-governance:
     name: Format + governance
@@ -899,6 +898,7 @@ jobs:
   ratchets:
     name: Generation ratchets
     needs: [changes, stagger]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -1370,6 +1370,11 @@ jobs:
       # points SCCACHE_PATH at a pass-through; the lanes self-test holds
       # both Clippy jobs to this wrapper.
       RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
+      # The full Meta row can land in either wave. Measure its existing lint once.
+      META_CLIPPY_TIMINGS: >-
+        ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+            matrix.name == 'meta+2' && matrix.targets == '--all-targets' &&
+            matrix.packages == '-p meerkat-meta -p meta-extension-state -p meta-store-conformance' }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1521,8 +1526,12 @@ jobs:
             fi
             echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
+          timing_args=()
+          if [[ "${META_CLIPPY_TIMINGS:-false}" == "true" ]]; then
+            timing_args+=(--timings)
+          fi
           # shellcheck disable=SC2086
-          ./scripts/repo-cargo clippy ${PACKAGES} --no-deps ${TARGETS} --all-features -- -D warnings
+          ./scripts/repo-cargo clippy ${PACKAGES} "${timing_args[@]}" --no-deps ${TARGETS} --all-features -- -D warnings
 
       # Memory, swap and disk after the meerkat-meta row's lint (see main-unit).
       - name: Show memory after the lint (meerkat-meta rows)
@@ -1596,12 +1605,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+      - name: Upload Meta Clippy timings
+        if: ${{ success() && env.META_CLIPPY_TIMINGS == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: timings-${{ github.job }}-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CARGO_TARGET_DIR }}/cargo-timings/cargo-timing.html
+          if-no-files-found: warn
+          retention-days: 3
+
   clippy-rest:
     name: Clippy (${{ matrix.name }})
     needs: [changes, stagger]
     # The rest wave of `clippy` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
-    if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.shard_rest_count != '0' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.shard_rest_count != '0') }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
@@ -1609,6 +1628,11 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.shard_rest_matrix) }}
     env:
       RUSTC_WRAPPER: ${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper
+      # The full Meta row can land in either wave. Measure its existing lint once.
+      META_CLIPPY_TIMINGS: >-
+        ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+            matrix.name == 'meta+2' && matrix.targets == '--all-targets' &&
+            matrix.packages == '-p meerkat-meta -p meta-extension-state -p meta-store-conformance' }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1725,8 +1749,12 @@ jobs:
             fi
             echo "meerkat-meta row: ${CARGO_BUILD_JOBS} build job(s), by the runner's memory (${mem_kib:-not read} KiB)"
           fi
+          timing_args=()
+          if [[ "${META_CLIPPY_TIMINGS:-false}" == "true" ]]; then
+            timing_args+=(--timings)
+          fi
           # shellcheck disable=SC2086
-          ./scripts/repo-cargo clippy ${PACKAGES} --no-deps ${TARGETS} --all-features -- -D warnings
+          ./scripts/repo-cargo clippy ${PACKAGES} "${timing_args[@]}" --no-deps ${TARGETS} --all-features -- -D warnings
 
       # Memory, swap and disk after the meerkat-meta row's lint (see main-unit).
       - name: Show memory after the lint (meerkat-meta rows)
@@ -1797,6 +1825,16 @@ jobs:
           name: sccache-log-clippy-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: /home/runner/work/_temp/sccache.log
           if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Upload Meta Clippy timings
+        if: ${{ success() && env.META_CLIPPY_TIMINGS == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: timings-${{ github.job }}-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CARGO_TARGET_DIR }}/cargo-timings/cargo-timing.html
+          if-no-files-found: warn
           retention-days: 3
 
   unit:
@@ -2100,7 +2138,7 @@ jobs:
     # run 38859112297) unless it touches the lane's own inputs or changes its
     # definition (GUARD_LANE_INPUTS, GUARD_LANE_DEFINITIONS in
     # scripts/ci-cargo-lanes.mjs).
-    if: ${{ needs.changes.outputs.governed_jsonl == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.governed_jsonl == 'true') }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 40
     env:
@@ -2367,7 +2405,7 @@ jobs:
     # Selected by the row count alone: a suite or a reader row can be
     # selected by changed paths in a plan with no Rust change (xtask's
     # workflow pins, a docs edit).
-    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.integration_count != '0' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.integration_count != '0') }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A suite whose package compiles meerkat-mob runs on the push only, and
     # the first build of a tree that changes meerkat-core compiles that chain
@@ -2772,7 +2810,7 @@ jobs:
     needs: [changes, stagger]
     # The rest wave of `closure-tests` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
-    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.closure_test_rest_count != '0' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.closure_test_rest_count != '0') }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 180
     strategy:
@@ -3236,7 +3274,7 @@ jobs:
     needs: [changes, stagger]
     # The rest wave of `main-unit` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
-    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_unit_rest_count != '0' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.main_unit_rest_count != '0') }}
     # The runner variable of the rows that build meerkat-meta (see main-unit).
     runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
     timeout-minutes: 300
@@ -4053,7 +4091,7 @@ jobs:
     needs: [changes, stagger]
     # The rest wave of `feature-check` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
-    if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_rest_count != '0' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_rest_count != '0') }}
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     strategy:
@@ -4177,7 +4215,7 @@ jobs:
     # (examples/037-live-webrtc-web in Playwright Chromium and the examples
     # SDK suite) also run on pull requests that touch their inputs, without
     # the Rust build.
-    if: ${{ (github.event_name == 'push' && (needs.changes.outputs.core_changed == 'true' || needs.changes.outputs.sdk_host == 'true' || needs.changes.outputs.examples_browser == 'true')) || (github.event_name != 'push' && needs.changes.outputs.examples_browser == 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && ((github.event_name == 'push' && (needs.changes.outputs.core_changed == 'true' || needs.changes.outputs.sdk_host == 'true' || needs.changes.outputs.examples_browser == 'true')) || (github.event_name != 'push' && needs.changes.outputs.examples_browser == 'true')) }}
     runs-on: ubuntu-24.04
     # A push builds meerkat-rpc first, cold after a change below it, as
     # after a release version bump: 34m55s on main push 42463179911, and
@@ -4308,7 +4346,7 @@ jobs:
     # runtime's whole dependency closure cold, 1181 s of pull request
     # 39209102985's 1329 s lane, over the 1080 s lane budget. The push runs
     # the wasm build and the browser suites (deferred_to_push names them).
-    if: ${{ (github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && ((github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web == 'true') }}
     # A push or a dispatch can run the job on the push runner (the clippy
     # job's comment). On a hosted runner the cold wasm build after a release
     # version bump had run 49 minutes when the old cap cancelled the job
@@ -4480,7 +4518,7 @@ jobs:
     # workspace, leaves both to the push,
     # since this lane compiles the same closure for wasm32 (893 s cold at
     # opt-level 0 on pull request 39209102985).
-    if: ${{ (github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web_wasm == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && ((github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web_wasm == 'true') }}
     runs-on: ubuntu-24.04
     # Cold on a push: 17m44s and 18m46s of the old 20 minutes on main pushes
     # 42418024252 and 42497143053.
@@ -4563,7 +4601,7 @@ jobs:
     # the BUILD generator, the tools/ Bazel and remote-execution configs,
     # any Cargo manifest, or a moved or deleted Rust file. Every main push
     # runs it.
-    if: ${{ github.event_name == 'push' || needs.changes.outputs.bazel_graph == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (github.event_name == 'push' || needs.changes.outputs.bazel_graph == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -4612,7 +4650,7 @@ jobs:
     # reports and the job passes); required on the product's own release
     # branch (release/meta-*, release/connect-*) and in its release workflow.
     # The size check of the crates that step packaged is required everywhere.
-    if: ${{ needs.changes.outputs.floor_check_count != '0' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.floor_check_count != '0') }}
     runs-on: ubuntu-24.04
     # A floor is cold after a Core release: the registry copies of the new
     # version are in no cache until one floor has built them. On main push
@@ -4722,7 +4760,7 @@ jobs:
     # not run here: the monorepo builds with the root scripts/repo-cargo.
     # Meta's Python SDK comes from this tree (../meta/sdk/python), not from
     # a meerkat-meta release on PyPI.
-    if: ${{ needs.changes.outputs.connect_checks == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.connect_checks == 'true') }}
     runs-on: ubuntu-24.04
     # Sized from measurement (2026-11-13). The release gate tests, the step
     # after the package checks, are most of the job. The credential scan
@@ -5120,8 +5158,12 @@ jobs:
           require_success "Path classifier selftest" "${PATH_CLASSIFIER_SELFTEST_RESULT}"
           require_success "TLC lane selftest" "${TLC_LANE_SELFTEST_RESULT}"
           require_success "Generation ratchets" "${RATCHETS_RESULT}"
-          # The rest waves and the short lanes wait for the stagger job.
-          require_success "Stagger the short rows" "${STAGGER_RESULT}"
+          # Only PRs intentionally skip the wait. Still report failures.
+          if [[ "${IS_PULL_REQUEST}" == "true" ]]; then
+            forbid_failure "Stagger the short rows" "${STAGGER_RESULT}"
+          else
+            require_success "Stagger the short rows" "${STAGGER_RESULT}"
+          fi
           # A release-projection plan runs no Clippy, unit, check, wasm, SDK or
           # example lane: it reuses the parent's workspace-mode exact-main run,
           # which the next step verifies. The readers of the changed files

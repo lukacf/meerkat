@@ -16,8 +16,8 @@
 #     cargo invocation for every publishable library crate.
 # The tool then compares JSON to JSON (`--baseline-rustdoc`,
 # `--current-rustdoc`) in seconds per crate. Only when the baseline asset is
-# missing, or was built by a different rustc, does the gate check out the
-# baseline tag and run the generator there as well.
+# missing or incompatible does Core regenerate from the tag. Meta first
+# tries the tagged commit's main measurement, then uses crates.io.
 #
 # The baseline is the newest published release, except for a post-release
 # tree whose `## [Unreleased]` notes follow the stamped workspace version: those
@@ -46,6 +46,9 @@ cd "$ROOT"
 
 PYTHON="$("$ROOT/scripts/require-python" 3.11 "$(basename "${BASH_SOURCE[0]}")")" || exit 1
 
+# Only the optional reader needs Actions access.
+meta_baseline_token="${MEERKAT_META_BASELINE_TOKEN:-}"
+unset MEERKAT_META_BASELINE_TOKEN
 selftest_log="$(mktemp)"
 report_file="$(mktemp)"
 classification_file="$(mktemp)"
@@ -204,6 +207,14 @@ elif [[ -z "$baseline_rustdoc_dir" && ${#changed_crates[@]} -gt 0 ]]; then
         echo "semver-breaks: baseline rustdoc asset ${asset} downloaded"
     else
         baseline_rustdoc_note="no baseline rustdoc asset at ${asset_url}"
+        # Meta releases have a closed asset inventory. Reuse the exact
+        # main measurement when retained, otherwise keep the registry path.
+        if [[ "$semver_product" == meta && -n "$meta_baseline_token" ]] &&
+            GH_TOKEN="$meta_baseline_token" timeout 90s "$PYTHON" "$ROOT/scripts/meta_semver_baseline.py" \
+                "$baseline_version" "$local_rustc" "$rustdoc_download_dir/main" "${release_crates[@]}"; then
+            baseline_rustdoc_dir="$rustdoc_download_dir/main"
+            baseline_rustdoc_note="Meta main measurement of ${baseline_tag}"
+        fi
     fi
 fi
 if [[ -n "$baseline_rustdoc_dir" ]]; then
@@ -288,7 +299,7 @@ else
         baseline_rustdoc_dir="$baseline_dir/.semver-rustdoc"
         "$ROOT/scripts/semver-rustdoc-json.sh" --source-root "$baseline_dir" --out "$baseline_rustdoc_dir" >/dev/null
     else
-        echo "# baseline: published rustdoc JSON of ${baseline_tag}" >>"$report_file"
+        echo "# baseline: ${baseline_rustdoc_note:-published rustdoc JSON of ${baseline_tag}}" >>"$report_file"
     fi
 
     for crate in "${measured_crates[@]}"; do
@@ -339,5 +350,20 @@ if [[ "$analyser_exit" -ne 0 ]]; then
     echo >&2
     echo "cargo-semver-checks exited ${tool_exit}; last 40 report lines:" >&2
     tail -40 "$report_file" >&2
+fi
+# Transfer cleanup to the ephemeral main runner only on successful measurement.
+if [[ "$semver_product" == meta && "$analyser_exit" == 0 && -n "$current_rustdoc_dir" &&
+      "${MEERKAT_KEEP_META_RUSTDOC:-}" == true && -n "${GITHUB_OUTPUT:-}" ]]; then
+    if echo "rustdoc_dir=$current_rustdoc_dir" >>"$GITHUB_OUTPUT"; then
+        current_rustdoc_dir=""
+    fi
+fi
+# Core also needs the exact producer inputs for the tag's optional fast path.
+if [[ "$semver_product" == core && "$analyser_exit" == 0 && -n "$current_rustdoc_dir" &&
+      "${MEERKAT_KEEP_CORE_RUSTDOC:-}" == true && -n "${GITHUB_OUTPUT:-}" ]]; then
+    if "$PYTHON" "$ROOT/scripts/core_semver_baseline.py" record "$current_rustdoc_dir" &&
+        echo "rustdoc_dir=$current_rustdoc_dir" >>"$GITHUB_OUTPUT"; then
+        current_rustdoc_dir=""
+    fi
 fi
 exit "$analyser_exit"

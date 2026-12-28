@@ -228,7 +228,8 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
     assert.equal(datetime(dormant).active, undefined);
     assert.equal(datetime(dormant).usable, undefined);
   }
-  const next = await completed(timing === "immediate" ? immediate : await send(followUp, "continue-review"));
+  const continuation = timing === "immediate" ? immediate : await send(followUp, "continue-review");
+  const next = await completed(continuation);
   assert.equal(next.session_id, start.session_id);
   assert(next.run_id && next.run_id !== start.run_id);
   if (timing === "immediate") {
@@ -261,12 +262,25 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   assert.equal((await read("meta/identity/get", { name: "router:main" })).spec_digest, sibling.spec_digest);
 
   if (timing !== "idle") return;
+  // The activity timestamp can include the follow-up while idle progress
+  // still belongs to the preceding turn. Catching up during the check
+  // invalidates its answers, even when the session never changed.
+  const resumedRun = await event(continuation, "run_started");
+  assert.equal(resumedRun.run_id, next.run_id);
+  const settled = row => row?.session_id === start.session_id
+    && row.last_activity_ms >= next.timestamp_ms
+    && row.progress?.run_state === "idle" && row.progress.in_flight_work === 0
+    && row.progress.last_progress_at_ms >= resumedRun.timestamp_ms;
+  await eventually(async () => {
+    const response = await fetch(`${fixture.baseUrl}/console/experience?mobs=*`);
+    assert.equal(response.status, 200);
+    return (await response.json()).agent_sidebar.live_snapshot.agents
+      .some(row => row.identity === name && settled(row));
+  }, "the reviewer is idle after the follow-up turn");
   await openAgent(name);
   await page.getByTestId(`roster-detail:${name}`).getByRole("button", { name: "Details", exact: true }).click();
   const panel = page.getByTestId(`inspect-panel:${name}`);
-  // The direct gateway reads above can finish before the Console observes
-  // the completed turn. Refresh both roster and Details first. A change in
-  // either source intentionally invalidates a session check in flight.
+  // Refresh both Console sources against the settled turn before checking.
   const [experience] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === "/console/experience"),
     panel.getByTestId(`inspect-refresh:${name}`).click(),
@@ -275,7 +289,7 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   const roster = (await experience.json()).agent_sidebar.live_snapshot.agents;
   const reviewer = roster.find(row => row.identity === name);
   assert.equal(reviewer?.session_id, start.session_id);
-  assert(reviewer.last_activity_ms >= next.timestamp_ms, "the roster has observed the completed turn");
+  assert(settled(reviewer), "the roster has observed the completed turn and its idle progress");
   await panel.locator(`[data-testid="inspect-refresh:${name}"]:enabled`).waitFor();
   await panel.getByTestId(`inspect-check:${name}`).click();
   // Require all three settings in the same observation.

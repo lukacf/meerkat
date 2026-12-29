@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.41] - 2026-12-29
+
 ### Fixed
 
 - When the CLI retires a Mob member, it now keeps the latest saved
@@ -64748,7 +64750,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.40...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.41...HEAD
+[0.9.41]: https://github.com/lukacf/meerkat/compare/v0.9.40...v0.9.41
 [0.9.40]: https://github.com/lukacf/meerkat/compare/v0.9.39...v0.9.40
 [0.9.39]: https://github.com/lukacf/meerkat/compare/v0.9.38...v0.9.39
 [0.9.38]: https://github.com/lukacf/meerkat/compare/v0.9.37...v0.9.38

@@ -4,6 +4,12 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.38
+
+### Upgrade
+
+- Use the 0.9.38 SDK with the matching Meta gateway. The client API is unchanged.
+
 ## 0.9.37
 
 ### Upgrade

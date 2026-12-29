@@ -22,7 +22,7 @@ impl ContractVersion {
     pub const CURRENT: Self = Self {
         major: 0,
         minor: 9,
-        patch: 37,
+        patch: 38,
     };
     pub const PRERELEASE: Option<&'static str> = None;
 

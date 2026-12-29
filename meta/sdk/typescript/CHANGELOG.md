@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.9.41
+
+### Upgrade
+
+- Use the 0.9.41 SDK with the matching Meta gateway. The client API is unchanged.
+
 ## 0.9.40
 
 ### Upgrade

@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Meta checks thread safety when constructing runtime and work order hosts.
-- Forge uses the published 0.9.39 gateway, model catalog and Python SDK
-  for the Guide and agent teams.
+- Forge's release inputs now record the published 0.9.39 gateway, model
+  catalog and Python SDK. Packaging Forge with the 0.9.40 Guide requires
+  a separate update to those inputs after 0.9.40 is published.
 - The standalone installer recognizes 0.9.40 Python wheels. The set of
   supported native host pairs is unchanged.
 

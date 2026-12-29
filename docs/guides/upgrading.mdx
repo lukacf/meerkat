@@ -97,8 +97,10 @@ history before allowing new work.
 Pin the Rust crates to `=0.9.40` and install the matching SDKs and binaries.
 Upgrading from 0.9.39 requires no storage migration.
 
-The Forge Guide built from this source uses Core and Meta 0.9.40.
-The installer uses published 0.9.39 components for the Guide and agent teams.
+Forge ships separately. Upgrading Core and Meta leaves an installed Forge
+package unchanged. The Guide in this source tree requires 0.9.40, while
+the recorded Forge release inputs still select 0.9.39. To build a new Forge
+package, first record the matching 0.9.40 inputs after publication.
 [Check the installed runtime versions](/meta/forge/reference#version-and-runtimes)
 before deploying.
 

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.41] - 2026-12-29
+
 ### Changed
 
 - Forge ships separately. Its recorded inputs now select the published

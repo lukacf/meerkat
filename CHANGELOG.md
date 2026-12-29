@@ -35,6 +35,20 @@ them.
 
 ## [Unreleased]
 
+## [0.9.39] - 2026-12-29
+
+### Changed
+
+- The machine DSL shares generated schema code for adjacent transitions
+  with equivalent bodies. Each transition keeps its own name and source phase.
+- Meta release checks poll more frequently for the last Core crate when
+  the registry catches up. The publication deadline is unchanged.
+
+### Documentation
+
+- The Meta quickstart and Rust SDK guide pin the exact crate version.
+  Use the same patch version for all Meerkat crates.
+
 ## [0.9.38] - 2026-12-28
 
 ### Changed
@@ -64719,7 +64733,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.38...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.39...HEAD
+[0.9.39]: https://github.com/lukacf/meerkat/compare/v0.9.38...v0.9.39
 [0.9.38]: https://github.com/lukacf/meerkat/compare/v0.9.37...v0.9.38
 [0.9.37]: https://github.com/lukacf/meerkat/compare/v0.9.36...v0.9.37
 [0.9.36]: https://github.com/lukacf/meerkat/compare/v0.9.35...v0.9.36

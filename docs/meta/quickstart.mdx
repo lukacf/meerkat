@@ -4,7 +4,7 @@ description: "Start a Meta application runtime with a matching gateway and SDK, 
 icon: "rocket"
 ---
 
-*Mirrored from Meerkat Meta main at [9edc9f0f942d](https://github.com/lukacf/meerkat/commit/9edc9f0f942dc95961299896521aa0c0238d87bb) on 2026-12-28; Meta version 0.9.37 at that commit.*
+*Mirrored from Meerkat Meta main at [785dbefd7d73](https://github.com/lukacf/meerkat/commit/785dbefd7d73ba5b9b4b8d48a873d7ab43281010) on 2026-12-29; Meta version 0.9.38 at that commit.*
 
 This guide starts with the Meta application runtime. If you only need to run an
 agent or a mob, [Core's quickstart](https://docs.rkat.ai/quickstart) is enough.
@@ -57,9 +57,13 @@ for the same status check.
 
 Add the crate to `Cargo.toml` instead of installing a gateway:
 
+Pin `meerkat-meta` and any other Meerkat crates you use to the same exact
+version. A patch release can change the Rust API. If the version shown is
+not yet on crates.io, keep your current pins until the full set is available.
+
 ```toml
 [dependencies]
-meerkat-meta = "0.9.37"
+meerkat-meta = "=0.9.38"
 ```
 
 See the [native Google authentication findings for the inspected Meta 0.9.18 Linux x86-64 `meta_gateway` archive](https://docs.rkat.ai/guides/auth#native-google-authentication-in-the-meta-gateway-archive).

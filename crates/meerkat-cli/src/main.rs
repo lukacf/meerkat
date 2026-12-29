@@ -43447,6 +43447,17 @@ default_model = "gpt-5.4"
     #[cfg(all(feature = "mob", feature = "session-store"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_repair_blocked_mob_member_retires_on_the_cli_mob_host() {
+        retire_repair_blocked_mob_worker(false).await;
+    }
+
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_blocked_mob_member_retires_with_a_newer_durable_transcript() {
+        retire_repair_blocked_mob_worker(true).await;
+    }
+
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    async fn retire_repair_blocked_mob_worker(newer_transcript: bool) {
         let temp = tempfile::tempdir().expect("tempdir must be created");
         let session_store = sqlite_session_store(&temp);
         let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
@@ -43536,6 +43547,34 @@ default_model = "gpt-5.4"
         .await
         .expect("the degraded runtime loop exits");
 
+        // A late commit can advance the stored transcript after the live
+        // actor has lost its runtime registration. Place the two sides
+        // of that boundary explicitly so this test needs no timing race.
+        let stored_revision = if newer_transcript {
+            let before = runtime_store
+                .load_session_snapshot(&runtime_id)
+                .await
+                .expect("load the worker snapshot")
+                .expect("the worker has a durable body");
+            let mut successor =
+                Session::from_persisted_bytes(&before).expect("decode the worker snapshot");
+            successor.push(meerkat_core::types::Message::User(
+                meerkat_core::types::UserMessage::text("late committed input"),
+            ));
+            runtime_store
+                .commit_session_snapshot(
+                    &runtime_id,
+                    meerkat_runtime::SerializedSessionSnapshot {
+                        session_snapshot: serde_json::to_vec(&successor).unwrap().into(),
+                    },
+                )
+                .await
+                .expect("advance the stored transcript");
+            Some(successor.messages().len())
+        } else {
+            None
+        };
+
         let retired = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match handle.retire(identity.clone()).await {
@@ -43581,6 +43620,20 @@ default_model = "gpt-5.4"
             Some(meerkat_runtime::RuntimeState::Retired),
             "the worker's runtime is durably Retired"
         );
+        if let Some(expected) = stored_revision {
+            let after = runtime_store
+                .load_session_snapshot(&runtime_id)
+                .await
+                .expect("load the retired body")
+                .expect("retirement preserves the body");
+            let saved = Session::from_persisted_bytes(&after).expect("decode the retired body");
+            assert_eq!(saved.messages().len(), expected);
+            assert!(
+                matches!(saved.messages().last(), Some(meerkat_core::types::Message::User(m))
+                    if m.text_content() == "late committed input"),
+                "the committed input survived retirement",
+            );
+        }
     }
 
     /// A member retired on a mob state over rkat's persistent surface has a

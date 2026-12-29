@@ -2,10 +2,10 @@
   "schema_version": 1,
   "kind": "forge-release-inputs",
   "guide": {
-    "version": "0.9.39",
-    "core_version": "0.9.39",
-    "meta_source": "ed56065ff57c3d283a7f0790fc7753d358a0439e",
-    "core_source": "ed56065ff57c3d283a7f0790fc7753d358a0439e"
+    "version": "0.9.40",
+    "core_version": "0.9.40",
+    "meta_source": "c821ad360c0fd338c28b7d093494ff076d763292",
+    "core_source": "c821ad360c0fd338c28b7d093494ff076d763292"
   },
   "targets": {
     "linux-x86_64": {
@@ -236,12 +236,12 @@
           "sha256": "e411b67a9b45370468e04ca62584e1b34d6dd3e1ce14601f31db01ecf2ea6095"
         },
         "guide/rpc_gateway": {
-          "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.39/meta-rpc-gateway-0.9.39-x86_64-unknown-linux-gnu.tar.gz",
-          "archive_size": 149430875,
-          "archive_sha256": "55e4265bae8ecc6fb1420b3c0ef4ec39695ef58220471bf1afba972e3b835040",
+          "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.40/meta-rpc-gateway-0.9.40-x86_64-unknown-linux-gnu.tar.gz",
+          "archive_size": 149583020,
+          "archive_sha256": "cfc6b440fd868b832a3fdea928fe3af46007ab1bf5ee2534100497fdcf0e7c13",
           "member": "rpc_gateway",
-          "size": 641300888,
-          "sha256": "c4185fa8f6324482c9009812964da8f9afe25a218f5f72544b448a708528a273"
+          "size": 641427832,
+          "sha256": "b097231ae86beb7b01cc28bcfbd5c132989a6dbcf4c3a9588b6b4f6c782b31c0"
         },
         "ordinary/rpc_gateway": {
           "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.10/meta-rpc-gateway-0.9.10-x86_64-unknown-linux-gnu.tar.gz",
@@ -277,10 +277,10 @@
           "size": 10860,
           "sha256": "e102cf35dc101bce6c785c2f9c22efbc76be2703b1c645d1a2025c2c30674ba5"
         },
-        "guide/meerkat_meta-0.9.39-py3-none-any.whl": {
-          "url": "https://files.pythonhosted.org/packages/de/cf/743c51bb8a0d61b3785e5ac23c8d3c3f167eae295b6b964656ca64cd81cb/meerkat_meta-0.9.39-py3-none-any.whl",
-          "size": 366407,
-          "sha256": "24598c2a90fa5e6b59588b352d81530d405e059267709272bdf40b95b8d7566e"
+        "guide/meerkat_meta-0.9.40-py3-none-any.whl": {
+          "url": "https://files.pythonhosted.org/packages/11/5b/79acddab6fcb934af9abe5226e2356f2c20d2a925d92d5b5fd93bbc2850e/meerkat_meta-0.9.40-py3-none-any.whl",
+          "size": 366406,
+          "sha256": "bed240a3d9ca9310ac15f2dc85ab049671228e389c204dcdaba310888ef27407"
         }
       },
       "selection": {
@@ -1056,7 +1056,7 @@
         "source_manifest": "product/linux-x86_64/source-manifest.json"
       },
       "gateway": "guide/rpc_gateway",
-      "guide_sdk": "guide/meerkat_meta-0.9.39-py3-none-any.whl",
+      "guide_sdk": "guide/meerkat_meta-0.9.40-py3-none-any.whl",
       "ordinary_gateway": "ordinary/rpc_gateway",
       "native_programs": {
         "collection": {

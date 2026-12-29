@@ -165,20 +165,25 @@ pub(crate) enum WorkOrderHostPart {
 /// bound is the part, whatever was stated.
 #[derive(Default)]
 pub(crate) struct WorkOrderHostPartSlot {
-    part: std::sync::OnceLock<WorkOrderHost>,
+    // A runtime holds this slot. A bound host can reach the same runtime
+    // through its seats and the console. Check Send and Sync once when we
+    // bind, so each runtime future need not walk that cycle.
+    part: std::sync::OnceLock<Box<dyn std::borrow::Borrow<WorkOrderHost> + Send + Sync>>,
     stated: std::sync::OnceLock<WorkOrderHostPart>,
 }
 
 impl WorkOrderHostPartSlot {
     /// The part, where a launch bound one.
     pub(crate) fn get(&self) -> Option<&WorkOrderHost> {
-        self.part.get()
+        self.part
+            .get()
+            .map(|host| std::borrow::Borrow::borrow(host.as_ref()))
     }
 
     /// Bind the part. `true` when it was bound now; a second bind changes
     /// nothing.
     pub(crate) fn set(&self, part: WorkOrderHost) -> bool {
-        self.part.set(part).is_ok()
+        self.part.set(Box::new(part)).is_ok()
     }
 
     /// The builder's caller states whether a part will be bound. Stated

@@ -425,11 +425,34 @@ pub type UnifiedRuntimeBootstrapPhaseObserver =
 /// closes its admission, and only then does the existing awaited shutdown
 /// run. A composition with entered work keeps its lifetime.
 pub struct UnifiedRuntime {
-    core: Arc<UnifiedRuntimeCore>,
+    core: Arc<dyn RuntimeState>,
     public_owner: Option<MobRuntime>,
     /// False for the retained teardown's own view and for a value whose
     /// state was moved into a rebuilt runtime: neither hands anything over.
     hand_over_on_drop: bool,
+}
+
+// A live owner and its retained teardown share the same allocation. Check
+// the state graph's Send and Sync bounds here, once, instead of asking every
+// future borrowing a runtime to walk all the way through the mob graph.
+trait RuntimeState: Send + Sync {
+    fn state(&self) -> &UnifiedRuntimeCore;
+    fn state_mut(&mut self) -> &mut UnifiedRuntimeCore;
+    fn into_unique(self: Arc<Self>) -> Option<UnifiedRuntimeCore>;
+}
+
+impl RuntimeState for UnifiedRuntimeCore {
+    fn state(&self) -> &UnifiedRuntimeCore {
+        self
+    }
+
+    fn state_mut(&mut self) -> &mut UnifiedRuntimeCore {
+        self
+    }
+
+    fn into_unique(self: Arc<Self>) -> Option<UnifiedRuntimeCore> {
+        Arc::try_unwrap(self).ok()
+    }
 }
 
 /// The runtime state of a [`UnifiedRuntime`]. Not constructed or held on its
@@ -888,8 +911,8 @@ impl UnifiedRuntime {
             .expect("a live UnifiedRuntime has its public owner");
         let core = Arc::clone(&self.core);
         drop(self);
-        let core = Arc::try_unwrap(core)
-            .ok()
+        let core = core
+            .into_unique()
             .expect("a live UnifiedRuntime owns its runtime state alone");
         (core, public_owner)
     }
@@ -940,7 +963,7 @@ impl std::ops::Deref for UnifiedRuntime {
     type Target = UnifiedRuntimeCore;
 
     fn deref(&self) -> &UnifiedRuntimeCore {
-        &self.core
+        self.core.state()
     }
 }
 
@@ -950,7 +973,9 @@ impl std::ops::DerefMut for UnifiedRuntime {
         reason = "the state Arc is shared only with a retained teardown, which exists only after drop"
     )]
     fn deref_mut(&mut self) -> &mut UnifiedRuntimeCore {
-        Arc::get_mut(&mut self.core).expect("a live UnifiedRuntime owns its runtime state alone")
+        Arc::get_mut(&mut self.core)
+            .expect("a live UnifiedRuntime owns its runtime state alone")
+            .state_mut()
     }
 }
 
@@ -969,13 +994,14 @@ impl std::ops::DerefMut for UnifiedRuntime {
 /// task: if that executor is gone, nothing has been settled and nothing is
 /// claimed.
 struct RetainedTeardown {
-    core: Arc<UnifiedRuntimeCore>,
+    core: Arc<dyn RuntimeState>,
 }
 
 impl RetainedTeardown {
     async fn run(self) {
         let mut closed = self
             .core
+            .state()
             .default_mob()
             .mob_runtime
             .handle()
@@ -1026,6 +1052,7 @@ impl Drop for UnifiedRuntime {
         if !self.hand_over_on_drop
             || self
                 .core
+                .state()
                 .teardown_settled
                 .load(std::sync::atomic::Ordering::SeqCst)
         {

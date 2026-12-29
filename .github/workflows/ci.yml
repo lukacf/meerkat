@@ -907,6 +907,10 @@ jobs:
     timeout-minutes: 40
     env:
       RUSTC_WRAPPER: sccache
+      # This hosted job has a fresh checkout. Keep the drift builds in the
+      # same Cargo target directory as schema, poster and audit commands.
+      # Cargo still selects each command's features. No targets are cached.
+      XTASK_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

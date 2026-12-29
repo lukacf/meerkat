@@ -35,6 +35,18 @@ them.
 
 ## [Unreleased]
 
+### Changed
+
+- The machine DSL shares generated schema code for adjacent transitions
+  with equivalent bodies. Each transition keeps its own name and source phase.
+- Meta release checks poll more frequently for the last Core crate when
+  the registry catches up. The publication deadline is unchanged.
+
+### Documentation
+
+- The Meta quickstart and Rust SDK guide pin the exact crate version.
+  Use the same patch version for all Meerkat crates.
+
 ## [0.9.38] - 2026-12-28
 
 ### Changed

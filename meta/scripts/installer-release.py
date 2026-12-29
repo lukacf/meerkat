@@ -151,7 +151,17 @@ EVIDENCE_TREES = tuple(META_DIR + path for path in (
 # tree of the Guide's Meta release commit, whose published wheel a package carries.
 GUIDE_SDK_TREE = META_DIR + "sdk/python"
 WORKBOOK_ENCODER = "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs"
-EVIDENCE_FILES = (INSTALLER_CI, WORKBOOK_ENCODER, *(META_DIR + path for path in (
+# The backend tests read these from the same checkout as the installer.
+# See test_installer_record_release, test_portable_team and test_game_studio_guide.
+BACKEND_INPUTS = (
+    ".github/workflows/meta-installer-record.yml",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/briefing.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/paired.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/studio.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/team.json",
+    "connect/crates/meerkat-connect/tests/provisioning/studio.json",
+)
+EVIDENCE_FILES = (INSTALLER_CI, WORKBOOK_ENCODER, *BACKEND_INPUTS, *(META_DIR + path for path in (
     "console/package-lock.json", "installer/web/package-lock.json",
     # test_gateway_shutdown_horizon.py checks the gateway's advertised horizon.
     "crates/meerkat-meta/src/rpc_gateway.rs",
@@ -681,6 +691,14 @@ class GitObjects:
         return base64.b64decode(value["content"]).decode()
 
 
+class MissingForgeInput(ProtocolError):
+    """A historical dispatch may predate a required path."""
+
+    def __init__(self, member, message):
+        super().__init__(message)
+        self.member = member
+
+
 def evidence_tuple(objects, commit):
     """The Forge inputs at one commit, as git object IDs. The trees already
     contain the lockfiles, requirements and wheels; they are listed as well
@@ -688,11 +706,13 @@ def evidence_tuple(objects, commit):
     trees, files = {}, {}
     for path in EVIDENCE_TREES:
         found = objects.lookup(commit, path)
-        require(found is not None and found[0] == "tree", f"{path} is not a directory at {commit}")
+        if found is None or found[0] != "tree":
+            raise MissingForgeInput(f"trees:{path}", f"{path} is not a directory at {commit}")
         trees[path] = found[1]
     for path in EVIDENCE_FILES:
         found = objects.lookup(commit, path)
-        require(found is not None and found[0] == "blob", f"{path} is not a file at {commit}")
+        if found is None or found[0] != "blob":
+            raise MissingForgeInput(f"files:{path}", f"{path} is not a file at {commit}")
         files[path] = found[1]
     for name, (kind, sha) in objects.entries(trees[META_DIR + "installer"]).items():
         if kind == "blob" and re.fullmatch(r"requirements[A-Za-z0-9_.-]*\.txt", name):
@@ -817,8 +837,13 @@ def forge_ci_evidence(sha, work, objects=None):
                 and run.get("conclusion") == "success" and run["repository"]["full_name"] == rc.repository()]
         nearest = joined = None
         for run in sorted(runs, key=lambda run: (run["head_sha"] != sha, -run["id"])):
-            observed = evidence_tuple(objects, rc.digest(run["head_sha"], "Forge run SHA", 40))
-            differences = tuple_differences(wanted, observed)
+            try:
+                observed = evidence_tuple(objects, rc.digest(run["head_sha"], "Forge run SHA", 40))
+            except MissingForgeInput as error:
+                # The run cannot match. Keep looking, including on the next listing.
+                differences = [error.member]
+            else:
+                differences = tuple_differences(wanted, observed)
             if differences:
                 nearest = nearest or (run["id"], differences)
                 continue

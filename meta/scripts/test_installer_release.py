@@ -1962,7 +1962,17 @@ M = forge.META_DIR
 # The Guide's Meta release commit the inputs name: its sdk/python is the
 # source of the published client wheel a package carries.
 GUIDE_RELEASE = "9" * 40
+# Installer tests read these files outside the Meta source directories.
+BACKEND_FIXTURES = (
+    ".github/workflows/meta-installer-record.yml",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/briefing.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/paired.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/studio.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/team.json",
+    "connect/crates/meerkat-connect/tests/provisioning/studio.json",
+)
 BASE_TREE = {
+    **{path: "backend fixture" for path in BACKEND_FIXTURES},
     forge.INSTALLER_CI: "python-version: '3.12'\nnode-version: '22'\n"
                         "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]\n",
     ".github/workflows/ci.yml": "ci",
@@ -2128,6 +2138,7 @@ class EvidenceTests(unittest.TestCase):
             f"files:{M}installer/vendor/guide/meerkat_meta-0.9.2-py3-none-any.whl": (
                 M + "installer/vendor/guide/meerkat_meta-0.9.2-py3-none-any.whl", "changed wheel"),
         }
+        members.update({f"files:{path}": (path, "changed fixture") for path in BACKEND_FIXTURES})
         for member, (path, content) in members.items():
             with self.subTest(member):
                 github = self.github(run_files={**BASE_TREE, path: content})
@@ -2258,6 +2269,27 @@ class EvidenceTests(unittest.TestCase):
                 github.forge_run(FORGE_RUN, head, event="pull_request")
                 with self.assertRaisesRegex(forge.ProtocolError, "no green dispatched Forge run"):
                     self.evidence(github)
+
+    def test_dispatch_without_a_required_input_cannot_hide_an_older_complete_match(self):
+        for path in BACKEND_FIXTURES:
+            with self.subTest(path):
+                github = self.github(run_files={p: v for p, v in BASE_TREE.items() if p != path})
+                github.commit(THIRD, BASE_TREE)
+                github.forge_run(FORGE_RUN - 1, THIRD)
+                record = self.evidence(github)
+                self.assertEqual((record["run_id"], record["head_sha"]), (FORGE_RUN - 1, THIRD))
+                self.assertEqual(len(github.listings), 1)
+
+    def test_missing_bound_input_or_incomplete_manifest_still_refuses_publication(self):
+        github = self.github()
+        record = self.evidence(github)
+        manifest = {"source_sha": SHA, "forge_ci": record}
+        github.commit(OTHER, {p: v for p, v in BASE_TREE.items() if p != BACKEND_FIXTURES[0]})
+        with github.installed(), self.assertRaisesRegex(forge.ProtocolError, "is not a file at " + OTHER):
+            forge.recheck_forge_ci(manifest)
+        del record["tuple"]["files"][BACKEND_FIXTURES[0]]
+        with self.assertRaisesRegex(forge.ProtocolError, "incomplete Forge inputs tuple"):
+            forge.validate_forge_ci(record)
 
     def test_publication_rechecks_the_bound_run(self):
         github = self.github()
@@ -2660,6 +2692,55 @@ class RereadTests(unittest.TestCase):
         objects = [call for call in github.calls if call.startswith("git/")]
         self.assertEqual(len(objects), len(set(objects)))
         self.assertEqual(objects.count(f"git/commits/{THIRD}"), 1)
+
+    def test_dispatch_before_a_required_input_existed_cannot_mask_a_late_match(self):
+        for path in (forge.WORKBOOK_ENCODER, M + "console/"):
+            with self.subTest(path):
+                github = self.evidence_github()
+                github.commit(THIRD, {p: v for p, v in BASE_TREE.items() if not p.startswith(path)})
+                github.hidden = {FORGE_RUN: 1}
+                result, sleeps, _ = self.evidence(github)
+                self.assertEqual(sleeps, [15])
+                self.assertEqual((result["run_id"], result["head_sha"]), (FORGE_RUN, OTHER))
+
+    def test_missing_input_at_the_release_commit_still_refuses_before_listing(self):
+        github = self.evidence_github()
+        github.commit(SHA, {p: v for p, v in BASE_TREE.items() if p != forge.WORKBOOK_ENCODER})
+        result, sleeps, _ = self.evidence(github)
+        self.assertIsInstance(result, forge.ProtocolError)
+        self.assertIn(f"{forge.WORKBOOK_ENCODER} is not a file at {SHA}", str(result))
+        self.assertEqual((len(github.listings), sleeps), (0, []))
+
+    def test_failed_historical_tree_read_cannot_be_treated_as_an_absent_input(self):
+        for failure in ("listing truncated", "access denied"):
+            with self.subTest(failure):
+                github = self.evidence_github()
+                github.hidden = {FORGE_RUN: 1}
+                tree = f"git/trees/{github.commits[THIRD]}"
+                original = github.api
+
+                def api(endpoint, **kwargs):
+                    if endpoint.endswith(tree):
+                        if failure == "access denied":
+                            raise forge.ProtocolError(failure)
+                        return {"tree": [], "truncated": True}
+                    return original(endpoint, **kwargs)
+
+                with mock.patch.object(github, "api", api):
+                    result, sleeps, _ = self.evidence(github)
+                self.assertIsInstance(result, forge.ProtocolError)
+                self.assertIn(failure, str(result))
+                self.assertEqual((len(github.listings), sleeps), (1, []))
+
+    def test_incomplete_history_never_counts_as_green_evidence(self):
+        github = self.evidence_github()
+        github.commit(THIRD, {p: v for p, v in BASE_TREE.items() if p != forge.WORKBOOK_ENCODER})
+        github.hidden = {FORGE_RUN: 1000}
+        result, sleeps, _ = self.evidence(github)
+        self.assertIsInstance(result, forge.ProtocolError)
+        self.assertIn(f"files:{forge.WORKBOOK_ENCODER}", str(result))
+        self.assertIn("Dispatch meta-installer.yml", str(result))
+        self.assertEqual(len(sleeps), 39)
 
     def test_forge_evidence_never_listed_refuses_after_the_budget_with_the_text_of_one_read(self):
         github = self.evidence_github()

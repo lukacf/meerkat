@@ -14,6 +14,13 @@ on:
       # Shared launcher used by the macOS and Slack installer harnesses.
       - 'meta/scripts/colony-macos-live.py'
       - 'connect/crates/meerkat-connect/examples/workbook/xlsx.mjs'
+      # The backend checks the recording workflow and compares Connect exports.
+      - '.github/workflows/meta-installer-record.yml'
+      - 'connect/crates/meerkat-connect/tests/fixtures/portable/briefing.json'
+      - 'connect/crates/meerkat-connect/tests/fixtures/portable/paired.json'
+      - 'connect/crates/meerkat-connect/tests/fixtures/portable/studio.json'
+      - 'connect/crates/meerkat-connect/tests/fixtures/portable/team.json'
+      - 'connect/crates/meerkat-connect/tests/provisioning/studio.json'
       - 'meta/console/**'
       - 'meta/packages/console-core/**'
       - 'meta/packages/console-components/**'

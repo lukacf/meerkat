@@ -1,12 +1,12 @@
 {
   "format": "forge-public-meta-model-catalog-v1",
-  "version": "0.9.37",
+  "version": "0.9.38",
   "source": {
-    "release": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.37",
-    "archive": "meta-rpc-gateway-0.9.37-x86_64-unknown-linux-gnu.tar.gz",
-    "archive_sha256": "80cd42e6848cba09823694c2ec161f2b770f78d46c7f3121c1e9e90d1985acc0",
-    "sdk": "meerkat-meta==0.9.37",
-    "sdk_wheel_sha256": "6cbb7c1e3afa779063654faa907e53278974d1a20e90f0affbb7b55bf23a8576",
+    "release": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.38",
+    "archive": "meta-rpc-gateway-0.9.38-x86_64-unknown-linux-gnu.tar.gz",
+    "archive_sha256": "f55878048c71c313260f8a7b292ad519495cc3d60f7206c525e5c7d5c09d4676",
+    "sdk": "meerkat-meta==0.9.38",
+    "sdk_wheel_sha256": "b3c617b11142043230edf7b71a6006a7c9fc5a3995c049dd1ef09b93a5dfda2a",
     "method": "runtime.mob_handle().models_catalog()"
   },
   "models": [

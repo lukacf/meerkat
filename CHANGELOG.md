@@ -37,6 +37,11 @@ them.
 
 ## [0.9.38] - 2026-12-28
 
+### Changed
+
+- Linux CI runs command-hook confinement tests in parallel with MCP,
+  sandbox and shell confinement tests. All 52 cases remain required.
+
 ### Documentation
 
 - The Meta quickstart and Rust SDK guide now use the published

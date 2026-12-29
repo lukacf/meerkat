@@ -84,9 +84,20 @@ for (const [lane, spec] of Object.entries(LANE_JOBS)) {
 assert.equal(GATE_JOB, nameOf("gate"), "the gate job's name");
 // Every other job is a single job of known product, a TLC audit part or a
 // published-floor row: a new job needs a product before it can count.
+const jobNames = [];
 for (const [key] of jobs) {
-  if (covered.has(key)) continue;
   const name = nameOf(key);
+  if (key === "mcp-confinement-positive") {
+    assert.match(jobs.get(key), /^        group: \[native, hooks\]$/m);
+    for (const group of ["native", "hooks"]) {
+      const expanded = name.replace("${{ matrix.group }}", group);
+      assert.equal(SINGLE_JOBS[expanded], "core");
+      jobNames.push(expanded);
+    }
+    continue;
+  }
+  jobNames.push(name);
+  if (covered.has(key)) continue;
   const known =
     Object.hasOwn(SINGLE_JOBS, name) ||
     TLC_AUDITS.test(name.replace("${{ matrix.part }}", "audits-a")) ||
@@ -94,7 +105,7 @@ for (const [key] of jobs) {
   assert.ok(known, `ci.yml job ${key} (${name}) has no product in scripts/ci-product-evidence.mjs`);
 }
 for (const name of Object.keys(SINGLE_JOBS)) {
-  assert.ok([...jobs.keys()].some((key) => nameOf(key) === name), `SINGLE_JOBS names ${name}, which is no ci.yml job`);
+  assert.ok(jobNames.includes(name), `SINGLE_JOBS names ${name}, which is no ci.yml job`);
 }
 // Each single job's product, pinned: moving a job to another product changes
 // which releases its failure can block, so it changes this list too.
@@ -111,7 +122,8 @@ assert.deepEqual(
     "Typed governance gates": "core",
     "Typed governance gates (machine-authority docs)": "core",
     "Governed JSONL": "core",
-    "MCP confinement positive (Linux)": "core",
+    "MCP confinement positive (Linux native)": "core",
+    "MCP confinement positive (Linux hooks)": "core",
     "wasm32 check": "core",
     "Python + TypeScript SDK suites": "core",
     "Example web suites": "core",
@@ -156,7 +168,6 @@ assert.ok(checked.size >= 20, `the lane check names its lanes (${checked.size} f
 for (const lane of checked) {
   assert.ok(Object.hasOwn(GATE_LANES, lane), `the gate's lane ${lane} is not in GATE_LANES`);
 }
-const jobNames = [...jobs.keys()].map(nameOf);
 for (const [lane, spec] of Object.entries(GATE_LANES)) {
   for (const exact of spec.exact ?? []) assert.ok(jobNames.includes(exact), `GATE_LANES ${lane}: no job is named ${exact}`);
   for (const prefix of spec.prefix ?? []) {

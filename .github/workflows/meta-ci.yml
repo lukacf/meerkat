@@ -3347,7 +3347,7 @@ jobs:
           for entry in os.environ.get("GUARD_LANE_JOBS", "").split(","):
               lane_id, _, job_name = entry.partition("=")
               if lane_id and job_name:
-                  guard_jobs[lane_id] = job_name
+                  guard_jobs[lane_id] = job_name.split("|")
           exempt = {}
           if enforce:
               raw_reasons = os.environ.get("GUARD_LANE_REASONS", "")
@@ -3369,7 +3369,8 @@ jobs:
                       )
                       sys.exit(1)
                   if reasons and set(reasons) <= EXEMPT_REASONS:
-                      exempt[guard_jobs[lane_id]] = reasons
+                      for name in guard_jobs[lane_id]:
+                          exempt[name] = reasons
 
           def collect_lanes():
               # Start of every attempt so far; a carried-over job belongs to the

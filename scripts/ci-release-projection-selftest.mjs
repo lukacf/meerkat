@@ -1200,17 +1200,40 @@ process.stdout.write(JSON.stringify(fixture[path]));
     "${{ needs.changes.outputs.guard_lane_reasons }}",
     "the budget reads them from the plan",
   );
+  const confinementJobs = ["native", "hooks"].map((group) =>
+    jobName("mcp-confinement-positive").replace("${{ matrix.group }}", group),
+  );
   const guardJobs = Object.fromEntries(budgetEnv.GUARD_LANE_JOBS.split(",").map((entry) => entry.split("=")));
   assert.deepEqual(
     guardJobs,
-    { governed_jsonl: jobName("governed-jsonl"), mcp_confinement_positive: jobName("mcp-confinement-positive") },
+    { governed_jsonl: jobName("governed-jsonl"), mcp_confinement_positive: confinementJobs.join("|") },
     "the budget names each exact-profile lane's job exactly as ci.yml does",
   );
   const realRun = JSON.parse(readFileSync(resolve(root, "scripts/tests/fixtures/ci-budget/run-39919235188.json"), "utf8"));
   const realStarts = realRun.attempts.map((entry) => entry.run_started_at);
-  const confinement = guardJobs.mcp_confinement_positive;
-  const ranFor = (reasons) => ({ GUARD_LANE_REASONS: JSON.stringify({ mcp_confinement_positive: reasons }) });
+  const confinement = "MCP confinement positive (Linux)";
   const both = ["definition_changed", "inputs_changed"];
+  const matrixJobs = realRun.jobs.flatMap((entry) =>
+    entry.name === confinement ? confinementJobs.map((name) => ({ ...entry, name })) : [entry],
+  );
+  const matrixEnv = { GUARD_LANE_REASONS: JSON.stringify({ mcp_confinement_positive: both }) };
+  budget = runBudgetAt(realStarts, matrixJobs, matrixEnv);
+  assert.equal(budget.status, 0, budget.stdout + budget.stderr);
+  assert.deepEqual(JSON.parse(budget.outputs.guard_lanes_outside_budget).map((row) => row.job).sort(), [...confinementJobs].sort());
+  for (const name of confinementJobs) {
+    budget = runBudgetAt(realStarts, matrixJobs.filter((job) => job.name !== name), matrixEnv);
+    assert.equal(budget.status, 1, `missing ${name} must fail`);
+    assert.match(budget.stdout, /no completed job of that name/);
+    const failed = matrixJobs.map((job) => (job.name === name ? { ...job, conclusion: "failure" } : job));
+    budget = runBudgetAt(realStarts, failed, matrixEnv);
+    assert.equal(budget.status, 1, `failed ${name} must remain in the budget`);
+    assert.ok(!JSON.parse(budget.outputs.guard_lanes_outside_budget).some((row) => row.job === name));
+  }
+  // Replay the original single-job workflow with its original job names.
+  const ranFor = (reasons) => ({
+    GUARD_LANE_JOBS: `governed_jsonl=Governed JSONL,mcp_confinement_positive=${confinement}`,
+    GUARD_LANE_REASONS: JSON.stringify({ mcp_confinement_positive: reasons }),
+  });
   // Run 39919235188: the confinement lane ran 1760 s, so the pull request
   // failed both budgets with every lane green.
   budget = runBudgetAt(realStarts, realRun.jobs);

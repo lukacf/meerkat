@@ -172,12 +172,7 @@ pub fn generate(def: &MachineDef) -> TokenStream {
         "invariant",
         &gen_invariants(def),
     );
-    let transitions = chunk_schema_list(
-        &schema_crate,
-        "TransitionSchema",
-        "transition",
-        &gen_transitions(def),
-    );
+    let transitions = gen_transitions(def, &schema_crate);
     let dispositions = chunk_schema_list(
         &schema_crate,
         "EffectDispositionRule",
@@ -824,126 +819,155 @@ fn gen_invariants(def: &MachineDef) -> Vec<TokenStream> {
         .collect()
 }
 
-fn gen_transitions(def: &MachineDef) -> Vec<TokenStream> {
-    def.transitions
+// A per_phase declaration expands to adjacent transitions. The phase predicate
+// becomes `from` and is absent from the emitted guards. Compare the typed
+// bodies, never transition names or rendered Rust, before sharing code.
+fn same_schema_body(def: &MachineDef, left: &TransitionDef, right: &TransitionDef) -> bool {
+    left.trigger == right.trigger
+        && left.updates == right.updates
+        && left.effects == right.effects
+        && schema_guards(def, left).eq(schema_guards(def, right))
+}
+
+fn schema_guards<'a>(
+    def: &'a MachineDef,
+    t: &'a TransitionDef,
+) -> impl Iterator<Item = (&'a str, ExprDef)> {
+    t.guards
         .iter()
-        .map(|t| {
-            let name = t.name.to_string();
-            let name_id = typed_id("TransitionId", &name);
-            let to = t.to_phase.to_string();
-            let to_id = typed_id("PhaseId", &to);
-            let variant = t.trigger.variant.to_string();
-            let typed_bindings: Vec<TokenStream> = t
-                .trigger
-                .bindings
-                .iter()
-                .map(|b| typed_id("FieldId", &b.to_string()))
-                .collect();
+        .filter_map(|g| strip_phase_guards(def, &g.expr).map(|expr| (g.name.as_str(), expr)))
+}
 
-            // Guards — strip phase-field references (they're in `from` instead)
-            let guard_items: Vec<_> = t
-                .guards
-                .iter()
-                .filter_map(|g| {
-                    let stripped = strip_phase_guards(def, &g.expr);
-                    stripped.map(|remaining| {
-                        // An absent strict-read key refuses: conjoin the
-                        // lazy definedness predicate first (#1811).
-                        let remaining = match crate::strict_reads::definedness(&remaining) {
-                            Some(defined) => ExprDef::And(vec![defined, remaining]),
-                            None => remaining,
-                        };
-                        let expr = gen_schema_expr_for(def, &remaining);
-                        let guard_name_str = &g.name;
-                        quote! { Guard { name: #guard_name_str.into(), expr: #expr } }
-                    })
-                })
-                .collect();
-            let guards = quote! { vec![#(#guard_items),*] };
-
-            // Updates
-            let updates = gen_schema_updates(&t.updates);
-
-            // Effects
-            let effects: Vec<_> = t
-                .effects
-                .iter()
-                .map(|e| {
-                    let evariant = e.variant.to_string();
-                    let evariant_id = typed_id("EffectVariantId", &evariant);
-                    let fields: Vec<_> = e
-                        .fields
-                        .iter()
-                        .map(|(fname, fval)| {
-                            let fn_str = fname.to_string();
-                            let fid = typed_id("FieldId", &fn_str);
-                            let val = gen_schema_expr_for(def, fval);
-                            quote! { (#fid, #val) }
-                        })
-                        .collect();
-                    quote! {
-                        EffectEmit {
-                            variant: #evariant_id,
-                            fields: indexmap::IndexMap::from([#(#fields),*]),
-                        }
-                    }
-                })
-                .collect();
-
-            // T-b: emit the typed TriggerMatch sum. The macro knows the
-            // trigger kind at expansion time, so the compiler sees a typed
-            // `InputVariantId` or `SignalVariantId` discrimination in the
-            // emitted tokens — no stringly-typed fallthrough.
-            let trigger_match = match t.trigger.kind {
-                crate::ast::TriggerKindDef::Input => {
-                    let variant_id = typed_id("InputVariantId", &variant);
-                    quote! { TriggerMatch::Input {
-                        variant: #variant_id,
-                        bindings: vec![#(#typed_bindings),*],
-                    } }
+fn gen_transitions(def: &MachineDef, schema_crate: &TokenStream) -> ChunkedList {
+    let mut constructors = Vec::new();
+    let mut rows = Vec::with_capacity(def.transitions.len());
+    for group in def.transitions.chunk_by(|a, b| same_schema_body(def, a, b)) {
+        let body = gen_transition_fields(def, &group[0]);
+        let build = quote::format_ident!("__schema_transition_body_{}", rows.len());
+        if group.len() > 1 {
+            constructors.push(quote! {
+                #[inline(never)]
+                fn #build(
+                    name: #schema_crate::identity::TransitionId,
+                    from: ::std::vec::Vec<#schema_crate::identity::PhaseId>,
+                    to: #schema_crate::identity::PhaseId,
+                ) -> #schema_crate::TransitionSchema {
+                    #[allow(unused_imports)]
+                    use #schema_crate::*;
+                    #[allow(unused_imports)]
+                    use #schema_crate::identity::*;
+                    TransitionSchema { name, from, to, #body }
                 }
-                crate::ast::TriggerKindDef::Signal => {
-                    let variant_id = typed_id("SignalVariantId", &variant);
-                    quote! { TriggerMatch::Signal {
-                        variant: #variant_id,
-                        bindings: vec![#(#typed_bindings),*],
-                    } }
-                }
-            };
-
-            // Derive `from` phases from guard expressions. `validate` has
-            // already refused to compile the machine if any transition's
-            // guard is unanalyzable; this branch reflects that invariant
-            // via a `compile_error!` belt-and-suspenders for defense in
-            // depth if someone bypasses validate in the future.
-            match derive_from_phases(def, t) {
-                Ok(from_phases) => {
-                    let from_phase_ids: Vec<TokenStream> = from_phases
-                        .iter()
-                        .map(|phase| typed_id("PhaseId", phase))
-                        .collect();
-                    quote! {
-                        TransitionSchema {
-                            name: #name_id,
-                            from: vec![#(#from_phase_ids),*],
-                            on: #trigger_match,
-                            guards: #guards,
-                            updates: vec![#(#updates),*],
-                            to: #to_id,
-                            emit: vec![#(#effects),*],
-                        }
-                    }
+            });
+        }
+        for t in group {
+            let name = typed_id("TransitionId", &t.name.to_string());
+            let to = typed_id("PhaseId", &t.to_phase.to_string());
+            let from = match derive_from_phases(def, t) {
+                Ok(phases) => {
+                    let ids = phases.iter().map(|phase| typed_id("PhaseId", phase));
+                    quote! { vec![#(#ids),*] }
                 }
                 Err(msg) => {
                     let err = format!(
-                        "internal error: from-phase derivation failed at schema codegen \
-                         (validation should have caught this): {msg}"
+                        "internal error: from-phase derivation failed at schema codegen (validation should have caught this): {msg}"
                     );
-                    quote! { compile_error!(#err) }
+                    return ChunkedList {
+                        part_fns: vec![],
+                        vec_expr: quote! { compile_error!(#err) },
+                    };
+                }
+            };
+            rows.push(if group.len() == 1 {
+                quote! { TransitionSchema { name: #name, from: #from, to: #to, #body } }
+            } else {
+                quote! { Self::#build(#name, #from, #to) }
+            });
+        }
+    }
+    // Keep each row's ID parsing out of the large schema constructor.
+    let mut result = chunk_schema_list(schema_crate, "TransitionSchema", "transition", &rows);
+    result.part_fns.extend(constructors);
+    result
+}
+
+fn gen_transition_fields(def: &MachineDef, t: &TransitionDef) -> TokenStream {
+    let variant = t.trigger.variant.to_string();
+    let typed_bindings: Vec<TokenStream> = t
+        .trigger
+        .bindings
+        .iter()
+        .map(|b| typed_id("FieldId", &b.to_string()))
+        .collect();
+
+    // Guards — strip phase-field references (they're in `from` instead)
+    let guard_items = schema_guards(def, t).map(|(guard_name_str, remaining)| {
+        // An absent strict-read key refuses: conjoin the lazy definedness predicate first (#1811).
+        let remaining = match crate::strict_reads::definedness(&remaining) {
+            Some(defined) => ExprDef::And(vec![defined, remaining]),
+            None => remaining,
+        };
+        let expr = gen_schema_expr_for(def, &remaining);
+        quote! { Guard { name: #guard_name_str.into(), expr: #expr } }
+    });
+    let guards = quote! { vec![#(#guard_items),*] };
+
+    // Updates
+    let updates = gen_schema_updates(&t.updates);
+
+    // Effects
+    let effects: Vec<_> = t
+        .effects
+        .iter()
+        .map(|e| {
+            let evariant = e.variant.to_string();
+            let evariant_id = typed_id("EffectVariantId", &evariant);
+            let fields: Vec<_> = e
+                .fields
+                .iter()
+                .map(|(fname, fval)| {
+                    let fn_str = fname.to_string();
+                    let fid = typed_id("FieldId", &fn_str);
+                    let val = gen_schema_expr_for(def, fval);
+                    quote! { (#fid, #val) }
+                })
+                .collect();
+            quote! {
+                EffectEmit {
+                    variant: #evariant_id,
+                    fields: indexmap::IndexMap::from([#(#fields),*]),
                 }
             }
         })
-        .collect()
+        .collect();
+
+    // T-b: emit the typed TriggerMatch sum. The macro knows the
+    // trigger kind at expansion time, so the compiler sees a typed
+    // `InputVariantId` or `SignalVariantId` discrimination in the
+    // emitted tokens — no stringly-typed fallthrough.
+    let trigger_match = match t.trigger.kind {
+        crate::ast::TriggerKindDef::Input => {
+            let variant_id = typed_id("InputVariantId", &variant);
+            quote! { TriggerMatch::Input {
+                variant: #variant_id,
+                bindings: vec![#(#typed_bindings),*],
+            } }
+        }
+        crate::ast::TriggerKindDef::Signal => {
+            let variant_id = typed_id("SignalVariantId", &variant);
+            quote! { TriggerMatch::Signal {
+                variant: #variant_id,
+                bindings: vec![#(#typed_bindings),*],
+            } }
+        }
+    };
+
+    quote! {
+        on: #trigger_match,
+        guards: #guards,
+        updates: vec![#(#updates),*],
+        emit: vec![#(#effects),*],
+    }
 }
 
 fn gen_schema_updates(updates: &[crate::ast::UpdateDef]) -> Vec<TokenStream> {

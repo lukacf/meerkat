@@ -162,7 +162,7 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
         self.assertNotIn("crates/meta-store-conformance/BUILD.bazel", dirty)
         self.assertNotIn("crates/meerkat-meta/BUILD.bazel", dirty)
         self.assertIn(
-            'meerkat-meta = "0.8.1"',
+            'meerkat-meta = "=0.8.1"',
             (self.root / "docs/quickstart.mdx").read_text(),
         )
         # Meta Forge's Guide version and development pin move with Meta's.
@@ -694,10 +694,24 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
             result.stdout,
         )
 
+    def test_rust_install_docs_require_exact_pins_on_every_bump(self):
+        for _ in range(2):
+            self.run_command("scripts/bump-sdk-versions.sh", "0.8.1")
+            self.run_command("scripts/verify-version-parity.sh")
+        for name in ("quickstart.mdx", "sdks/rust.mdx"):
+            page = self.root / "docs" / name
+            pinned = page.read_text()
+            self.assertIn('meerkat-meta = "=0.8.1"', pinned)
+            page.write_text(pinned.replace('"=0.8.1"', '"0.8.1"'))
+            result = self.run_command("scripts/verify-version-parity.sh", check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"{name} install version mismatch", result.stdout)
+            page.write_text(pinned)
+
     def test_version_parity_rejects_stale_rust_install_docs(self):
         self.run_command("scripts/bump-sdk-versions.sh", "0.8.1")
         (self.root / "docs/sdks/rust.mdx").write_text(
-            'meerkat-meta = "0.7.39"\n'
+            'meerkat-meta = "=0.7.39"\n'
         )
 
         result = self.run_command(
@@ -707,7 +721,7 @@ class ReleaseVersionScriptsTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "docs/sdks/rust.mdx install version mismatch (0.7.39 != 0.8.1)",
+            "docs/sdks/rust.mdx install version mismatch (=0.7.39 != =0.8.1)",
             result.stdout,
         )
 

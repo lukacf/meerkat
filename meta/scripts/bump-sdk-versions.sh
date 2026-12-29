@@ -110,12 +110,10 @@ if [ -f "$ROOT/MODULE.bazel" ]; then
     echo "  Bazel MODULE.bazel version: $VERSION"
 fi
 
-# Installation docs are executable release inputs too: a stale 0.x Cargo
-# requirement never selects a newer minor line. Keep every canonical Rust
-# install snippet on the same version as the package surfaces above.
+# Keep the installation examples exact: patch releases can break the Rust API.
 for DOC in "$ROOT/docs/quickstart.mdx" "$ROOT/docs/sdks/rust.mdx"; do
     if [ -f "$DOC" ]; then
-        sedi -E 's/(meerkat-meta = ")[^"]*(")/\1'"$VERSION"'\2/g' "$DOC"
+        sedi -E 's/(meerkat-meta = ")[^"]*(")/\1='"$VERSION"'\2/g' "$DOC"
         echo "  Rust install docs ($(basename "$DOC")): $VERSION"
     fi
 done

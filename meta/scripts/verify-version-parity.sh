@@ -124,16 +124,15 @@ if [ -f "$LOCK_FILE" ]; then
     fi
 fi
 
-# 4. Canonical Rust installation docs. Cargo's 0.x caret semantics do not
-# cross minor versions, so an old snippet silently keeps users off the release.
+# 4. Require the exact Cargo pin, not a range starting at the same version.
 for DOC in "$ROOT/docs/quickstart.mdx" "$ROOT/docs/sdks/rust.mdx"; do
     if [ -f "$DOC" ]; then
         DOC_VERSIONS=$(sed -n 's/.*meerkat-meta = "\([^"]*\)".*/\1/p' "$DOC" | sort -u)
         if [ -z "$DOC_VERSIONS" ]; then
             red "FAIL: $DOC has no meerkat-meta installation version"
             FAIL=1
-        elif [ "$DOC_VERSIONS" != "$CARGO_VER" ]; then
-            red "FAIL: $DOC install version mismatch ($DOC_VERSIONS != $CARGO_VER)"
+        elif [ "$DOC_VERSIONS" != "=$CARGO_VER" ]; then
+            red "FAIL: $DOC install version mismatch ($DOC_VERSIONS != =$CARGO_VER)"
             FAIL=1
         else
             green "  $(basename "$DOC") Rust install version: OK"

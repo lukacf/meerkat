@@ -39,9 +39,9 @@ def release_url(version):
     return f"https://github.com/lukacf/meerkat/releases/download/meta-v{version}"
 
 
-VERSION = "0.9.37"
+VERSION = "0.9.38"
 SDK_DISTRIBUTION = "meerkat-meta"
-SDK_WHEEL_SHA256 = "6cbb7c1e3afa779063654faa907e53278974d1a20e90f0affbb7b55bf23a8576"
+SDK_WHEEL_SHA256 = "b3c617b11142043230edf7b71a6006a7c9fc5a3995c049dd1ef09b93a5dfda2a"
 RELEASE_URL = release_url(VERSION)
 CATALOG_FORMAT = "forge-public-meta-model-catalog-v1"
 MODEL_CATALOG = Path(__file__).with_name(f"meta_model_catalog_{VERSION.replace('.', '_')}.json")

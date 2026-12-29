@@ -2660,6 +2660,19 @@ const github = {
       seen(params, sent);
       const timeline = params.workflow_id === "ci.yml" ? scenario.ci : (scenario.meta[params.event] || [[]]);
       const entry = at(timeline);
+      if (entry && entry.fetch_error) {
+        // Model the pinned client's treatment of a rejected fetch. It keeps
+        // the request, drops the cause and supplies its own status of 500.
+        const transport = request.fetch || listRuns.endpoint.DEFAULTS.request.fetch;
+        try {
+          await transport("/runs", { signal: request.signal });
+        } catch (original) {
+          if (original.name === "AbortError") throw original;
+          const wrapped = failure({ status: 500, response: false, message: "fetch failed" });
+          wrapped.request = { request: entry.unrelated ? {} : { fetch: transport } };
+          throw wrapped;
+        }
+      }
       const runs = (behaviour) => (Array.isArray(entry) ? entry : behaviour.runs || []).map((run) => ({ ...run }));
       return respond(entry, (behaviour) => ({ data: { total_count: 0, workflow_runs: runs(behaviour) } }));
     },
@@ -2693,6 +2706,12 @@ const github = {
     }
   },
 };
+const listRuns = github.rest.actions.listWorkflowRuns;
+listRuns.endpoint = { DEFAULTS: { request: { fetch: async (path, options) => {
+  if (path !== "/runs" || !options.signal) throw new Error("lost request arguments");
+  const entry = at(scenario.ci);
+  throw failure(entry.fetch_error);
+} } } };
 const core = {
   debug: () => {}, notice: () => {}, error: () => {},
   info: (message) => result.infos.push(String(message)),
@@ -3318,6 +3337,30 @@ class MetaCiGateTests(unittest.TestCase):
                               result["failed"])
                 self.assertIn(f"240 {self.COUNTED}", result["failed"])
                 self.assertEqual((result["outputs"], result["elapsed_minutes"]), ({}, 120))
+
+    def test_lost_fetch_cause_only_counts_for_the_same_unanswered_request(self):
+        """Only an already allowed code on the underlying fetch can explain
+        the client's otherwise unclassified 500."""
+        for code in ("ECONNRESET", "EAI_AGAIN", "ETIMEDOUT"):
+            with self.subTest(cause=code):
+                result = self.gate([{"fetch_error": {"cause_code": code}}, [self.CI]])
+                self.accepted(result)
+                self.assertEqual((result["sleeps"], result["rounds"], len(result["warnings"])), (1, 2, 1))
+                self.assertIn(code, result["warnings"][0])
+        for entry in ({"fetch_error": {"cause_code": "ENOTFOUND"}},
+                      {"fetch_error": {"message": "read ECONNRESET"}},
+                      {"fetch_error": {"cause_code": "ETIMEDOUT"}, "unrelated": True},
+                      {"fetch_error": {"status": 403, "cause_code": "ECONNRESET"}}):
+            with self.subTest(entry=entry):
+                result = self.run_gate([entry, [self.CI]])
+                self.assertIn("fetch failed", result["error"] or "")
+                self.assertEqual((result["sleeps"], result["rounds"], result["warnings"], result["outputs"]),
+                                 (0, 1, [], {}))
+        # A good retry does not make a later unknown failure retryable.
+        result = self.run_gate([{"fetch_error": {"cause_code": "ECONNRESET"}},
+                                {"error": {"status": 500, "response": False}}, [self.CI]])
+        self.assertIn("request failed", result["error"] or "")
+        self.assertEqual((result["sleeps"], result["rounds"], result["outputs"]), (1, 2, {}))
 
     def test_any_other_failed_read_fails_the_wait_at_once(self):
         """The retried classes are a closed list: any other status, a status

@@ -5,6 +5,6 @@
     "start": "node main.mjs"
   },
   "dependencies": {
-    "@rkat/meta-sdk": "0.9.39"
+    "@rkat/meta-sdk": "0.9.40"
   }
 }

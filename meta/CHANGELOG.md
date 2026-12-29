@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.40] - 2026-12-29
+
 ### Changed
 
 - Meta checks thread safety when constructing runtime and work order hosts.

@@ -11216,7 +11216,7 @@ impl MobBuilder {
                 command_authority: crate::control_policy::CommandAuthority::principal(
                     crate::control_policy::MobControlPrincipal::Owner,
                 ),
-                command_tx: command_tx.clone(),
+                command_tx: command_tx.clone().into(),
                 roster: roster_state.clone(),
                 definition: definition.clone(),
                 events: storage.events.clone(),
@@ -13319,7 +13319,7 @@ impl MobBuilder {
                 command_authority: crate::control_policy::CommandAuthority::principal(
                     crate::control_policy::MobControlPrincipal::Owner,
                 ),
-                command_tx: command_tx.clone(),
+                command_tx: command_tx.clone().into(),
                 roster: roster.clone(),
                 definition: definition.clone(),
                 events: events.clone(),

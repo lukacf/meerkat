@@ -6858,6 +6858,48 @@ pub enum MemberLifecycleSettlement {
     StillInFlight,
 }
 
+type RoutedSender = mpsc::Sender<super::scope_gate::RoutedMobCommand>;
+
+// The message enum contains replies that lead back to the sender. Prove
+// Send + Sync once at construction so a future holding a MobHandle need
+// not traverse that graph. Clones retain the same strong sender until
+// the last handle drops. The original channel still owns every permit.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(super) struct HandleSender(Arc<dyn std::borrow::Borrow<RoutedSender> + Send + Sync>);
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+pub(super) struct HandleSender(RoutedSender);
+
+impl From<RoutedSender> for HandleSender {
+    fn from(sender: RoutedSender) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self(Arc::new(sender))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self(sender)
+        }
+    }
+}
+
+impl std::ops::Deref for HandleSender {
+    type Target = RoutedSender;
+
+    fn deref(&self) -> &Self::Target {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.0.as_ref().borrow()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            &self.0
+        }
+    }
+}
+
 /// Clone-cheap, thread-safe handle for interacting with a running mob.
 ///
 /// All mutation commands are sent through an mpsc channel to the actor.
@@ -6868,7 +6910,7 @@ pub enum MemberLifecycleSettlement {
 /// fallback after `Destroy`, when the actor has exited by contract.
 #[derive(Clone)]
 pub struct MobHandle {
-    pub(super) command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>,
+    pub(super) command_tx: HandleSender,
     /// The authority lane this handle's commands travel on (phase 5,
     /// DEC-P5E-2). `MobBuilder` binds the launched handle to the OWNER
     /// principal console (explicit launch-site mint, A16); surfaces rebind

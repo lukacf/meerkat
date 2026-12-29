@@ -29579,7 +29579,13 @@ mod tests {
             ),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("store.sqlite3");
+            // The hold is keyed by canonical pathname. A test temp directory
+            // can be reached through a symlink, e.g. /var on macOS.
+            let path = dir
+                .path()
+                .canonicalize()
+                .expect("resolve tempdir")
+                .join("store.sqlite3");
             let work: futures::future::BoxFuture<'static, ()> = match operation {
                 "council store listing" => {
                     let store = meerkat_mob::store::SqliteTemporaryCouncilStore::open(&path)
@@ -31777,7 +31783,11 @@ mod tests {
     fn every_begin_number_is_taken_from_the_sets_one_sequence() {
         let hosted = shipped_hosted_set_source();
         assert!(
-            hosted.contains("    stores: tokio::sync::RwLock<HostedStores>,"),
+            hosted.contains("    stores: StoreLock,")
+                && hosted.contains("type RecordLock = tokio::sync::RwLock<HostedStores>;")
+                && hosted.contains("    type Target = RecordLock;")
+                && hosted.contains("type StoreLock = RecordLock;")
+                && hosted.contains("            stores: StoreLock::new(HostedStores {"),
             "the stores are behind the set's lock"
         );
 

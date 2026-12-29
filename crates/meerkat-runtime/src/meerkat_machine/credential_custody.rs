@@ -390,7 +390,7 @@ mod native {
     use meerkat_core::handles::DslTransitionError;
     use std::sync::Weak;
 
-    pub(crate) struct NativeCredentialReleaseObserver {
+    struct NativeCredentialReleaseObserver {
         machine: Weak<MeerkatMachineShared>,
     }
 
@@ -479,15 +479,15 @@ mod native {
 
     impl MeerkatMachine {
         pub(crate) fn install_native_credential_observer(&self) -> Result<(), RuntimeDriverError> {
-            let observer = Arc::new(NativeCredentialReleaseObserver {
-                machine: Arc::downgrade(&self.shared),
-            });
+            let observer: Arc<dyn AuthLeaseReleaseObserver> =
+                Arc::new(NativeCredentialReleaseObserver {
+                    machine: Arc::downgrade(&self.shared),
+                });
             let authority = self.generated_auth_lease_handle();
             let actual = (authority.as_handle() as &dyn std::any::Any)
                 .downcast_ref::<crate::handles::RuntimeAuthLeaseHandle>()
                 .ok_or_else(|| unavailable(ControllerReadinessFailure::AuthorityUnavailable))?;
-            let erased: Arc<dyn AuthLeaseReleaseObserver> = observer.clone();
-            actual.add_release_observer(Arc::downgrade(&erased));
+            actual.add_release_observer(Arc::downgrade(&observer));
             self.credential_release_observer
                 .set(observer)
                 .map_err(|_| unavailable(ControllerReadinessFailure::AuthorityChanged))
@@ -527,16 +527,13 @@ mod native {
             // Transfer of populated owners needs a separate verified host protocol.
             replacement
                 .with_empty_authority(|| {
-                    let erased: Arc<dyn AuthLeaseReleaseObserver> = observer.clone();
-                    replacement.add_release_observer(Arc::downgrade(&erased));
+                    replacement.add_release_observer(Arc::downgrade(observer));
                     publish();
                 })
                 .map_err(unavailable)
         }
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::NativeCredentialReleaseObserver;
 
 #[cfg(target_arch = "wasm32")]
 impl super::MeerkatMachine {

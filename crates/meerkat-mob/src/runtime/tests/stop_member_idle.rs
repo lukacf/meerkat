@@ -587,7 +587,7 @@ async fn handle_with_scripted_actor(
     let (state_tx, state_rx) = tokio::sync::watch::channel(blocked);
     let (command_tx, commands) = mpsc::channel(8);
     let mut handle = real.clone();
-    handle.command_tx = command_tx;
+    handle.command_tx = command_tx.into();
     handle.machine_state_watch_rx = state_rx;
     (handle, commands, state_tx, drained)
 }

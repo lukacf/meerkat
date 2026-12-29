@@ -2719,10 +2719,45 @@ pub enum MobBeginRead<'a> {
     NoRecord,
 }
 
+type RecordLock = tokio::sync::RwLock<HostedStores>;
+
+// Check Send and Sync for the table of live mob handles once, here at
+// construction. Futures holding the host need not prove them again via
+// every handle, reply channel and command. Keep the original lock and
+// guards. The extra allocation is per host, independent of mob count.
+#[cfg(not(target_arch = "wasm32"))]
+struct StoreLock(Box<dyn std::borrow::BorrowMut<RecordLock> + Send + Sync>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StoreLock {
+    fn new(stores: HostedStores) -> Self {
+        Self(Box::new(RecordLock::new(stores)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::ops::Deref for StoreLock {
+    type Target = RecordLock;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().borrow()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::ops::DerefMut for StoreLock {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().borrow_mut()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+type StoreLock = RecordLock;
+
 /// The hosted set of one [`crate::MobMcpState`]: the records behind one
 /// lock, with the two change signals over them.
 pub(crate) struct HostedSet {
-    stores: tokio::sync::RwLock<HostedStores>,
+    stores: StoreLock,
     /// The state of the set as a whole ([`SetFacts`]; see the module doc
     /// for the facts it holds). Everything about one store is in its
     /// record. Shared with the records' side, whose registration of a
@@ -2741,7 +2776,7 @@ impl HostedSet {
         let changes = tokio::sync::watch::Sender::new(0);
         let set = Arc::new(std::sync::Mutex::new(SetFacts::new()));
         Self {
-            stores: tokio::sync::RwLock::new(HostedStores {
+            stores: StoreLock::new(HostedStores {
                 by_id: BTreeMap::new(),
                 set: Arc::clone(&set),
                 declared: None,

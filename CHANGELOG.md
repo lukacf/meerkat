@@ -35,6 +35,11 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- When the CLI retires a Mob member, it now keeps the latest saved
+  transcript even if the in-memory session missed a recent input.
+
 ## [0.9.40] - 2026-12-29
 
 ### Changed

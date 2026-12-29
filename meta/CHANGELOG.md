@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Forge ships separately. Its recorded inputs now select the published
+  0.9.40 gateway, model catalog and Python SDK. Packaging the 0.9.41 Guide
+  requires recording matching inputs after publication.
+- The standalone installer recognizes 0.9.41 Python wheels. The supported
+  native host pairs are unchanged.
+
 ## [0.9.40] - 2026-12-29
 
 ### Changed

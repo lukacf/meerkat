@@ -290,7 +290,7 @@ async function mountedAnimationRecovery(verify,{visualReview=false}={}) {
   }});
   const recoveryReads=()=>reads.filter(target=>/^\/api\/visualizations\/[a-f0-9]{64}$/.test(target));
   const reviewPosts=[];
-  const adoptionPosts=[];
+  const adoptionPosts=[],adoptionStarts=[];
   let latestSaved=null,latestReadStatus=null,allowForeignLatest=false;
   const rendererHash=(await import('./animation-review-renderer-hash.mjs')).ANIMATION_RENDERER_HASH;
   const replacements={window:dom.window,document:dom.window.document,navigator:dom.window.navigator,sessionStorage:dom.window.sessionStorage,crypto:observedCrypto,
@@ -317,6 +317,7 @@ async function mountedAnimationRecovery(verify,{visualReview=false}={}) {
       }
       if(target==='/api/visualizations/published/adopt'){
         const body=JSON.parse(options.body);adoptionPosts.push(body);
+        adoptionStarts.push({index:instances.length,code:latestSaved.artifact.code});
         assert.equal(body.publication.operation_id,latestSaved.id);
         assert.equal(body.publication.code_hash,latestSaved.artifact.code_hash);
         return {ok:true,json:async()=>structuredClone(latestSaved)};
@@ -419,13 +420,18 @@ async function mountedAnimationRecovery(verify,{visualReview=false}={}) {
     for(const deadline=performance.now()+5000;performance.now()<deadline && reviewPosts.length<count;)
       await realDelay(1);
   });
-  const waitForAdoption=async count=>settle(async()=>{
-    // Hash verification completes on native crypto workers, independently of
-    // how many setImmediate turns a busy runner can execute.
-    for(const deadline=performance.now()+5000;performance.now()<deadline && adoptionPosts.length<count;)
-      await realDelay(1);
+  const waitForAdoption=async count=>{
+    // The POST precedes verification of the returned receipt. Flush React
+    // until it mounts a new player, even on a retry with identical code.
+    const mounted=()=>{
+      const start=adoptionStarts[count-1];
+      return start && instances.slice(start.index).some(instance=>instance.alive && instance.options.code===start.code);
+    };
+    for(const deadline=performance.now()+5000;performance.now()<deadline && !mounted();)
+      await settle(()=>realDelay(1));
     assert.equal(adoptionPosts.length,count,'Checked saved-program adoption reaches the actual transport');
-  });
+    assert.ok(mounted(),'The verified saved program mounted a fresh player');
+  };
   const visible=()=>instances.filter(instance=>instance.alive && instance.layer.style.visibility==='visible');
   try {
     await mount();

@@ -4208,6 +4208,26 @@ class MetaFloorWaitTests(unittest.TestCase):
         self.assertIn("waiting for 1 of the 3 awaited Core crates at 0.8.31 in the crates.io index: meerkat-mob",
                       result.stdout)
 
+    def test_the_last_crate_after_progress_can_start_the_build_between_polls(self):
+        result, reads, sleeps = run_floor_wait(
+            self.CRATES, self.published(but={"meerkat-core", "meerkat-mob"}),
+            appear_after={"meerkat-core": 1030, "meerkat-mob": 1031}, needs=self.NEEDS,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sleeps, [30, 10])
+        self.assertEqual(reads[3:], ["me/er/meerkat-core", "me/er/meerkat-mob", "me/er/meerkat-mob"])
+
+    def test_a_stuck_final_crate_returns_to_normal_polling_and_times_out(self):
+        result, reads, sleeps = run_floor_wait(
+            self.CRATES, self.published(but={"meerkat-core", "meerkat-mob"}),
+            appear_after={"meerkat-core": 1030}, needs=self.NEEDS,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(sleeps, [30] + [10] * 18 + [30] * 113)
+        self.assertEqual(sum(sleeps), 3600)
+        self.assertEqual(set(reads[5:]), {"me/er/meerkat-mob"})
+        self.assertIn("after 60 minutes (meerkat-mob)", result.stderr)
+
     def test_a_crate_meta_depends_on_that_never_appears_fails_the_wait(self):
         """The count is of the crates the wait reads (3), not of the crates
         Core publishes (4)."""

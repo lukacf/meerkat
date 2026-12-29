@@ -1100,6 +1100,8 @@ jobs:
           }
           deadline=$(( $(date +%s) + 3600 ))
           pending=("${crates[@]}")
+          quick_polls=0
+          previous_missing=0
           while :; do
             missing=()
             for crate in "${pending[@]}"; do
@@ -1117,8 +1119,21 @@ jobs:
               exit 1
             fi
             echo "waiting for ${#missing[@]} of the ${#crates[@]} awaited Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
+            # In .33 through .35 the last crate arrived after several
+            # polls on its own. After a drop to one missing crate, check
+            # that one every ten seconds for three minutes at most (up to
+            # 12 extra reads). A stalled index goes back to normal cadence.
+            if (( previous_missing > 1 && ${#missing[@]} == 1 )); then
+              quick_polls=18
+            fi
+            previous_missing=${#missing[@]}
             pending=("${missing[@]}")
-            sleep 30
+            if (( quick_polls > 0 )); then
+              quick_polls=$((quick_polls - 1))
+              sleep 10
+            else
+              sleep 30
+            fi
           done
           echo "every awaited Core crate (${#crates[@]} of ${#listed[@]}) is on crates.io at ${CORE_VERSION}"
 

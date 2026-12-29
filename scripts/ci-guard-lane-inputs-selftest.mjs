@@ -16,7 +16,9 @@
 // substring).
 
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GUARD_LANE_DEFINITIONS, GUARD_LANE_INPUTS, touchesGuardLane } from "./ci-cargo-lanes.mjs";
@@ -143,6 +145,57 @@ let governedFiles = [];
         files: definingFiles(target.files, atom.path, atom.kind),
       });
     }
+  }
+}
+
+// Exercise the actual recipe without building Rust. A missing or mislabelled
+// suite must not disappear behind a successful matrix result.
+{
+  const recipe = definition("mcp_confinement_positive", "Makefile");
+  const job = definition("mcp_confinement_positive", ".github/workflows/ci.yml");
+  assert.match(job, /fail-fast: false\n +matrix:\n +group: \[native, hooks\]/);
+  assert.ok(job.includes("CONFINEMENT_GROUP: ${{ matrix.group }}"));
+  const dir = mkdtempSync(join(tmpdir(), "confinement-groups-"));
+  try {
+    mkdirSync(join(dir, "scripts"));
+    writeFileSync(join(dir, "scripts/mcp-test-server-fixture"), "#!/bin/sh\necho fixture\n", { mode: 0o700 });
+    writeFileSync(join(dir, "cargo-stub"), `#!/bin/sh
+set -eu
+test "$MEERKAT_MCP_TEST_SERVER" = fixture
+case "$6" in
+  meerkat-mcp) count=9 ;;
+  meerkat) count=2 ;;
+  meerkat-sandbox) count=35 ;;
+  meerkat-tools) count=6 ;;
+  *) exit 2 ;;
+esac
+if [ "$2" = list ]; then
+  if [ "$6" = "$SHORT" ]; then count=$((count - 1)); fi
+  seq "$count"
+else
+  echo "ran $6"
+  test "$6" != "$FAIL"
+fi
+`, { mode: 0o700 });
+    function check(group, expected, { short = "", fail = "", success = true } = {}) {
+      const env = { PATH: process.env.PATH, SHORT: short, FAIL: fail };
+      if (group !== undefined) env.CONFINEMENT_GROUP = group;
+      const result = spawnSync("make", ["-f", "-", "test-mcp-confinement-positive", "CARGO=./cargo-stub"], {
+        cwd: dir, env, encoding: "utf8", input: recipe + "\n",
+      });
+      assert.equal(result.status === 0, success, `${group}: ${result.stdout}${result.stderr}`);
+      assert.deepEqual([...result.stdout.matchAll(/^ran (.+)$/gm)].map((match) => match[1]), expected);
+    }
+    const native = ["meerkat-mcp", "meerkat-sandbox", "meerkat-tools"];
+    check(undefined, ["meerkat-mcp", "meerkat", "meerkat-sandbox", "meerkat-tools"]);
+    check("native", native);
+    check("hooks", ["meerkat"]);
+    check("native", native, { short: "meerkat-tools", success: false });
+    check("hooks", ["meerkat"], { fail: "meerkat", success: false });
+    check("unknown", [], { success: false });
+    check("", [], { success: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 

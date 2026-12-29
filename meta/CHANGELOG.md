@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for the Guide and agent teams.
 - The standalone installer recognizes 0.9.38 Python wheels. The set of
   supported native host pairs is unchanged.
+- The paired Core release checks all 52 Linux confinement cases across
+  two parallel jobs.
 
 ## [0.9.37] - 2026-12-28
 

@@ -96,7 +96,9 @@ CONFINEMENT_SHELL_POSITIVE_COUNT := 6
 
 test-mcp-confinement-positive:
 	@echo "$(GREEN)Running confinement positive acceptance lane...$(NC)"
-	@status=0; \
+	@group="$${CONFINEMENT_GROUP-all}"; \
+	case "$$group" in all|native|hooks) ;; *) echo "Invalid confinement group: $$group" >&2; exit 2 ;; esac; \
+	status=0; \
 	MEERKAT_MCP_TEST_SERVER="$$(scripts/mcp-test-server-fixture)" || { \
 		echo "confinement lane: mcp-test-server fixture setup failed" >&2; \
 		status=1; \
@@ -110,13 +112,14 @@ test-mcp-confinement-positive:
 		fi; \
 	}; \
 	suite() { \
+		[ "$$group" = all ] || [ "$$group" = "$$4" ] || return 0; \
 		exact_count "$$1" "$$2" "$$3" || status=1; \
 		$(CARGO) nextest run --locked --all-features $$1 --run-ignored all --no-tests=fail --no-fail-fast -E "$$2" || status=1; \
 	}; \
-	suite "-p meerkat-mcp --lib" '$(CONFINEMENT_MCP_POSITIVE)' $(CONFINEMENT_MCP_POSITIVE_COUNT); \
-	suite "-p meerkat --lib --test command_hook_confinement" '$(CONFINEMENT_HOOK_POSITIVE)' $(CONFINEMENT_HOOK_POSITIVE_COUNT); \
-	suite "-p meerkat-sandbox --test process_confinement --test compiled_confinement" '$(CONFINEMENT_SANDBOX_POSITIVE)' $(CONFINEMENT_SANDBOX_POSITIVE_COUNT); \
-	suite "-p meerkat-tools --lib" '$(CONFINEMENT_SHELL_POSITIVE)' $(CONFINEMENT_SHELL_POSITIVE_COUNT); \
+	suite "-p meerkat-mcp --lib" '$(CONFINEMENT_MCP_POSITIVE)' $(CONFINEMENT_MCP_POSITIVE_COUNT) native; \
+	suite "-p meerkat --lib --test command_hook_confinement" '$(CONFINEMENT_HOOK_POSITIVE)' $(CONFINEMENT_HOOK_POSITIVE_COUNT) hooks; \
+	suite "-p meerkat-sandbox --test process_confinement --test compiled_confinement" '$(CONFINEMENT_SANDBOX_POSITIVE)' $(CONFINEMENT_SANDBOX_POSITIVE_COUNT) native; \
+	suite "-p meerkat-tools --lib" '$(CONFINEMENT_SHELL_POSITIVE)' $(CONFINEMENT_SHELL_POSITIVE_COUNT) native; \
 	exit $$status
 
 .PHONY: test-macos-confinement

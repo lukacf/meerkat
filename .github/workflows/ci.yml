@@ -2267,7 +2267,7 @@ jobs:
           retention-days: 3
 
   mcp-confinement-positive:
-    name: MCP confinement positive (Linux)
+    name: MCP confinement positive (Linux ${{ matrix.group }})
     needs: changes
     # The Linux positive confinement cases (the MCP supported-native,
     # command-hook, sandbox and shell suites of
@@ -2295,6 +2295,13 @@ jobs:
     # budget" step); the 40 minutes here are then its runaway bound, and the
     # gate still requires it to succeed.
     if: ${{ needs.changes.outputs.mcp_confinement_positive == 'true' }}
+    # The facade's all-feature hook build alone took 24 minutes on
+    # 52413740278. Run it separately so the shell suite gets a verdict
+    # even on a cold build. Both groups must finish and pass.
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [native, hooks]
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || 50 }}
     env:
@@ -2370,6 +2377,8 @@ jobs:
 
       - name: MCP confinement positive acceptance
         shell: bash
+        env:
+          CONFINEMENT_GROUP: ${{ matrix.group }}
         run: make test-mcp-confinement-positive
 
       - name: Restore the AppArmor userns restriction
@@ -5507,7 +5516,7 @@ jobs:
           # Why the plan ran each exact-profile lane, and those lanes' job
           # names (exact matches).
           GUARD_LANE_REASONS: ${{ needs.changes.outputs.guard_lane_reasons }}
-          GUARD_LANE_JOBS: governed_jsonl=Governed JSONL,mcp_confinement_positive=MCP confinement positive (Linux)
+          GUARD_LANE_JOBS: governed_jsonl=Governed JSONL,mcp_confinement_positive=MCP confinement positive (Linux native)|MCP confinement positive (Linux hooks)
           # Seconds to wait before each retry of a GitHub API request that
           # answered with a server error (5xx). Any other failure, or a
           # server error after the last retry, still fails a measurement the
@@ -5580,7 +5589,7 @@ jobs:
           for entry in os.environ.get("GUARD_LANE_JOBS", "").split(","):
               lane_id, _, job_name = entry.partition("=")
               if lane_id and job_name:
-                  guard_jobs[lane_id] = job_name
+                  guard_jobs[lane_id] = job_name.split("|")
           exempt = {}
           if enforce:
               raw_reasons = os.environ.get("GUARD_LANE_REASONS", "")
@@ -5602,7 +5611,8 @@ jobs:
                       )
                       sys.exit(1)
                   if reasons and set(reasons) <= EXEMPT_REASONS:
-                      exempt[guard_jobs[lane_id]] = reasons
+                      for name in guard_jobs[lane_id]:
+                          exempt[name] = reasons
 
           def collect_lanes():
               # Start of every attempt so far; a carried-over job belongs to the

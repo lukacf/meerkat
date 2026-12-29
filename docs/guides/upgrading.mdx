@@ -91,6 +91,21 @@ email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
 
+## Upgrading to 0.9.40
+
+[Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).
+Pin the Rust crates to `=0.9.40` and install the matching SDKs and binaries.
+Upgrading from 0.9.39 requires no storage migration.
+
+Forge ships separately. Upgrading Core and Meta leaves an installed Forge
+package unchanged. The Guide in this source tree requires 0.9.40, while
+the recorded Forge release inputs still select 0.9.39. To build a new Forge
+package, first record the matching 0.9.40 inputs after publication.
+[Check the installed runtime versions](/meta/forge/reference#version-and-runtimes)
+before deploying.
+
+To roll back, restore your pre-upgrade backup with the 0.9.39 binaries and SDKs.
+
 ## Upgrading to 0.9.39
 
 [Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).

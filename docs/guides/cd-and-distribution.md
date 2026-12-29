@@ -590,10 +590,12 @@ pins whatever digests it then carries.
    [CI Shape](/reference/build-and-ci#ci-shape)): the release commit
    does, because it moves the version stamp
    (`artifacts/schemas/version.json`); any other head that needs a run
-   changes the one line of `ci/release-candidate` in the same change. That
-   is the release's parent that is to get a whole-workspace run, and a head
-   that lands after the release commit and is to be tagged, which
-   `require_ci_green` otherwise finds without a run. To keep the release
+   changes the one line of `ci/release-candidate` in the same change.
+   Either file also triggers Core and Meta semver readiness. A replacement
+   candidate needs fresh evidence even when both changelogs are unchanged.
+   Use `ci/release-candidate` for a whole-workspace run on the release's
+   parent and for any head to be tagged after the release commit.
+   Otherwise `require_ci_green` finds no run. To keep the release
    commit's CI short, merge the release notes and
    fixes first with the trailer `CI-Plan: workspace` (in the merge commit's
    message or on the merged branch's head commit) and that declaration, so that `main` commit gets

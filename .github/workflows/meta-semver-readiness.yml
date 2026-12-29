@@ -3,9 +3,9 @@ name: Meta release semver readiness
 # Meta's release line in the monorepo: the semver-breaks gate for
 # meta-extension-state and meerkat-meta (scripts/release-meta-crates.sh),
 # measured against Meta's newest crates.io release with the breaks named in
-# meta/CHANGELOG.md (`make semver-breaks-meta`). A workflow of its own, so
-# Core's release-semver-readiness.yml (and the contract test that pins it)
-# is unchanged, and each product's evidence names its own product. The
+# meta/CHANGELOG.md (`make semver-breaks-meta`). Both products measure
+# the same candidate markers as CI, even on a replacement candidate
+# with unchanged manifests. Each attestation names its own product. The
 # meta-release.yml semver gate trusts only the main-push artifact
 # `meta-semver-attestation-main-<tree_sha>` of this workflow.
 
@@ -14,6 +14,8 @@ on:
     branches:
       - main
     paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
       # Cargo.toml: the workspace dependency table carries the Core version
       # Meta's crates declare.
       - Cargo.toml
@@ -26,6 +28,8 @@ on:
       - reopened
       - ready_for_review
     paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
       # Cargo.toml: the workspace dependency table carries the Core version
       # Meta's crates declare.
       - Cargo.toml

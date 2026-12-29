@@ -1525,33 +1525,41 @@ def lint_steps(workflow, job_name):
 
 lint_steps("ci.yml", "fmt-governance")
 
-# The required check of a pull request: builder-check.yml's `format` job runs
-# the lint on every event, and the job a ruleset requires (`Builder check`)
-# passes only when `format` succeeded. A secret or another permission would
-# keep the steps from a fork's pull request: they use the job's token alone.
+# The required name belongs to the unconditional format job on a PR and
+# to the aggregate on main. A skipped job with the same name could mask a
+# failure. Verify both expressions, including the name of the skipped job.
 builder = lint_steps("builder-check.yml", "format")
+format_block = contract.job_block(builder, "format")
+format_job = contract.parse_mapping(format_block, 4)
+compile_job = contract.parse_mapping(contract.job_block(builder, "compile"), 4)
+if compile_job.get("if") != "${{ github.event_name == 'push' }}" or "continue-on-error" in compile_job:
+    print("builder-check.yml: require the product compiles on pushes only")
 gate_block = contract.job_block(builder, "gate")
 gate = contract.parse_mapping(gate_block, 4)
-if gate.get("name") != "Builder check":
-    print(f"builder-check.yml: the gate job is named `{gate.get('name')}`, not `Builder check`")
-if "format" not in re.findall(r"[A-Za-z_-]+", str(gate.get("needs", ""))):
-    print("builder-check.yml: the gate job does not need `format`")
+if format_job.get("name") != "${{ github.event_name == 'pull_request' && 'Builder check' || 'Format' }}":
+    print("builder-check.yml: the PR format job must report Builder check")
+if "needs" in format_job:
+    print("builder-check.yml: the required PR job must run independently")
+fmt = [step for step in contract.job_steps(format_block) if step.run.strip() == "make fmt-check"]
+if len(fmt) != 1 or any(key in fmt[0].fields for key in ("if", "continue-on-error")):
+    print("builder-check.yml: the format job must require make fmt-check")
+if gate.get("name") != "${{ github.event_name == 'push' && 'Builder check' || 'Main build summary' }}":
+    print("builder-check.yml: only a push may use Builder check for the summary")
+if set(re.findall(r"[A-Za-z_-]+", str(gate.get("needs", "")))) != {"format", "compile"}:
+    print("builder-check.yml: the push summary must require format and compile")
 gate_steps = contract.job_steps(gate_block)
 requires = [
     step
     for step in gate_steps
-    if step.env.get("FORMAT", "") == "${{ needs.format.result }}" and '"${FORMAT}" == "success"' in step.run
+    if step.env.get("FORMAT") == "${{ needs.format.result }}"
+    and step.env.get("COMPILE") == "${{ needs.compile.result }}"
 ]
 if len(requires) != 1:
     print("builder-check.yml: the gate job does not require the result of `format` to be success")
-# The gate reports on every run, and its result is the comparison's. Without
-# `if: always()` a failed `format` would skip the gate, and a skipped required
-# check counts as passed. `continue-on-error` on the job or the step, a
-# condition on the step, or anything after the comparison in the step's
-# script (`|| true`, say) would let a failed comparison pass.
-COMPARISON = '[[ "${FORMAT}" == "success" && "${COMPILE}" == "${COMPILE_EXPECTED}" ]]'
-if gate.get("if") != "${{ always() }}":
-    print(f"builder-check.yml: the gate job runs with `if: {gate.get('if')}`, not `if: ${{{{ always() }}}}`, so a failed format could skip the required check")
+# The push summary must still run after either dependency fails.
+COMPARISON = '[[ "${FORMAT}" == "success" && "${COMPILE}" == "success" ]]'
+if gate.get("if") != "${{ always() && github.event_name == 'push' }}":
+    print("builder-check.yml: the summary must run on every push and only on a push")
 if "continue-on-error" in gate:
     print("builder-check.yml: the gate job has `continue-on-error`, so a failed comparison could pass the required check")
 for step in requires:

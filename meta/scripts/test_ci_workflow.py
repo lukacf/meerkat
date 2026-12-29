@@ -3102,6 +3102,31 @@ class CiWorkflowTests(unittest.TestCase):
         result = self.run_gate({"rust-unit": "failure"}, every, "push")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
 
+    def test_each_release_candidate_triggers_both_semver_measurements(self):
+        # A replacement candidate can leave both manifests and changelogs
+        # untouched. Its push still needs both products' own attestations.
+        for ci, name in (
+            (ROOT_CI_WORKFLOW, "release-semver-readiness.yml"),
+            (CI_WORKFLOW, "meta-semver-readiness.yml"),
+        ):
+            # Root CI runs on every PR and classifies changes inside
+            # the workflow. Its push filter names the candidate files.
+            candidates = triggers(load(ci))
+            markers = set(candidates["push"]["paths"])
+            on = triggers(load(WORKFLOWS / name))
+            self.assertIn("main", on["push"]["branches"])
+            self.assertLessEqual(
+                set(candidates["pull_request"]["types"]),
+                set(on["pull_request"]["types"]),
+            )
+            for event in ("push", "pull_request"):
+                with self.subTest(workflow=name, event=event):
+                    self.assertLessEqual(
+                        markers,
+                        set(on[event]["paths"]),
+                        f"{name} misses a release candidate on {event}",
+                    )
+
     def test_every_job_builds_the_commit_its_event_names(self):
         """No dispatch input and no checkout ref can point a job at another
         commit, and no step fetches or moves to one: reading the base

@@ -730,7 +730,7 @@ async fn a_spawn_still_waiting_for_admission_at_the_deadline_expires_unadmitted(
     let (saturated_tx, mut saturated_rx) = tokio::sync::mpsc::channel(1);
     let reserved = saturated_tx.reserve().await.expect("reserve the only slot");
     let mut saturated = handle.clone();
-    saturated.command_tx = saturated_tx.clone();
+    saturated.command_tx = saturated_tx.clone().into();
     let error = tokio::time::timeout(
         STEP,
         saturated.spawn_held_until(

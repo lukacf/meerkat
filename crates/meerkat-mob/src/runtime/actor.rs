@@ -18492,7 +18492,7 @@ impl MobActor {
             // re-binds only non-agent handles defensively; this initial
             // binding keeps direct in-crate consumers honest.
             command_authority: CommandAuthority::agent_lane(),
-            command_tx: self.command_tx.clone(),
+            command_tx: self.command_tx.clone().into(),
             roster: self.roster.clone(),
             definition: self.definition.clone(),
             events: self.events.clone(),

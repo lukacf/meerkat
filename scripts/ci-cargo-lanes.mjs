@@ -386,11 +386,14 @@ export const UNIT_SOLO_PACKAGES = ["xtask"];
 // over the gate. One tree's build so varies by a factor of two between runners,
 // while the model's minute (35,000 lines) stands for 11-20 s of the crate's
 // own compile on the eleven: the lines the cap counts are not what moves a
-// row across the gate. 24 holds the crate up to 654,749 lines at its
-// closure of 19 (20% above the measured trees; it grew about 1,500 lines a
-// day from 0.9.11 to 0.9.19). If its own compile scales with its lines, an
-// inference, the slowest of the eleven then takes about 890 s on a path of
-// about 935 s. When the lane models above its cap, measure the rows again
+// row across the gate. With a closure of 19, 24 holds up to 654,749
+// lines. On 9edc9f0f942d the package had 654,742, including 58,222 in
+// separate integration targets absent from both --lib builds. Charge the
+// dedicated rows for the remaining 596,520 lines plus the full closure.
+// PR run 52348785896 took 48 + 668/915 s and main run 52355694452 took
+// 56 + 472/495 s. Runner variance still matters: PR run 52238247761
+// took 29 + 818/1169 s, over the execution gate on the second row.
+// When the lane models above its cap, measure the rows again
 // before raising it. When the measured path has no room, split the crate's
 // unit-test modules into parts built apart (UNIT_SPLIT_PACKAGES), which
 // lowers each row's build; another hash partition does not.
@@ -1965,6 +1968,26 @@ function rustFileLines(path) {
   return count;
 }
 
+// Only subtract standalone Cargo integration targets under tests/. Keep
+// inline tests, build.rs and shared helpers in both hash partitions. Count
+// each regular source once even when several targets use the same path.
+function integrationTargetLines(pkg) {
+  const dir = resolve(root, packageDir(pkg));
+  const tests = new Set(
+    pkg.targets
+      .filter((target) => target.kind.includes("test") && normalizePath(relative(dir, target.src_path)).startsWith("tests/"))
+      .map((target) => target.src_path),
+  );
+  for (const target of pkg.targets) {
+    if (!target.kind.includes("test")) tests.delete(target.src_path);
+  }
+  let lines = 0;
+  for (const file of rustSourceFiles(dir)) {
+    if (tests.has(file)) lines += rustFileLines(file) ?? 0;
+  }
+  return lines;
+}
+
 const LINE_COUNT_CACHE_VERSION = 1;
 
 // The file that keeps this checkout's line counts between plans.
@@ -3465,6 +3488,19 @@ function plan(args) {
     (row.partition !== undefined ? unitLaneBudgets.get(row.packages[0]) : undefined) ?? PR_UNIT_BUDGET_MINUTES;
   result.pr_unit_lane_budget_minutes = Object.fromEntries(unitLaneBudgets);
 
+  // A dedicated unit budget models the lib/bin build. Keep the original
+  // package totals for packing, integration, feature and hook-parity rows.
+  const soloLines = new Map(lineCounts);
+  const soloWeights = new Map(weights);
+  for (const name of unitLaneBudgets.keys()) {
+    const lines = lineCounts.get(name) - integrationTargetLines(byName.get(name));
+    const cost = lines + LINK_COST_PER_DEP * closures.get(name).size;
+    soloLines.set(name, lines);
+    soloWeights.set(name, cost);
+    result.package_model[name].unit_lines = lines;
+    result.package_model[name].unit_estimated_minutes = estimatedMinutes(cost);
+  }
+
   if (releaseProjection) {
     result.mode = RELEASE_PROJECTION_MODE;
     result.reason =
@@ -3654,7 +3690,10 @@ function plan(args) {
         unitRowsSplit(unitRowsApart(packWithinBudget(names, weights, Math.max(1, shardCap - soloUnits.length), model), weights, model), weights, model).map((shard) => withProduct(shard, product)),
       ),
       ...soloUnits.flatMap((name) =>
-        partitionRows(withProduct(packShards([name], weights, 1, model)[0], productOf.get(name)), partitionedUnits.get(name)),
+        partitionRows(
+          withProduct(packShards([name], soloWeights, 1, { lines: soloLines, closures })[0], productOf.get(name)),
+          partitionedUnits.get(name),
+        ),
       ),
     ];
     for (const shard of result.unit_shards) {

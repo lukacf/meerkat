@@ -21379,9 +21379,7 @@ async fn test_actor_task_watch_reports_the_destroyed_actors_return() {
 async fn test_a_command_reserved_before_the_actor_exits_still_settles() {
     let (handle, _service) = create_test_mob(sample_definition()).await;
     let mut watch = handle.actor_task_watch();
-    let permit = handle
-        .command_tx
-        .clone()
+    let permit = tokio::sync::mpsc::Sender::clone(&handle.command_tx)
         .reserve_owned()
         .await
         .expect("reserve capacity while the actor runs");
@@ -75221,7 +75219,7 @@ async fn test_explicit_resume_terminal_survives_observer_drop_and_is_shared() {
     let (command_tx, mut command_rx) =
         tokio::sync::mpsc::channel::<super::scope_gate::RoutedMobCommand>(4);
     let shared_handle = MobHandle {
-        command_tx,
+        command_tx: command_tx.into(),
         explicit_resume_operations: Arc::new(super::handle::ResumeOperationRegistry::default()),
         ..handle
     };
@@ -75300,7 +75298,7 @@ async fn lift_over_a_kept_resume_answer(
     let (command_tx, mut command_rx) =
         tokio::sync::mpsc::channel::<super::scope_gate::RoutedMobCommand>(4);
     let shared_handle = MobHandle {
-        command_tx,
+        command_tx: command_tx.into(),
         explicit_resume_operations: Arc::new(super::handle::ResumeOperationRegistry::default()),
         ..handle
     };
@@ -75409,7 +75407,7 @@ async fn test_explicit_resume_host_materialization_uses_typed_host_terminality()
     let (command_tx, mut command_rx) =
         tokio::sync::mpsc::channel::<super::scope_gate::RoutedMobCommand>(4);
     let shared_handle = MobHandle {
-        command_tx,
+        command_tx: command_tx.into(),
         explicit_resume_operations: Arc::new(super::handle::ResumeOperationRegistry::default()),
         ..handle
     };
@@ -75565,7 +75563,7 @@ async fn test_explicit_resume_progress_stall_names_member_and_remains_joinable()
     let (command_tx, mut command_rx) =
         tokio::sync::mpsc::channel::<super::scope_gate::RoutedMobCommand>(4);
     let shared_handle = MobHandle {
-        command_tx,
+        command_tx: command_tx.into(),
         explicit_resume_operations: Arc::new(super::handle::ResumeOperationRegistry::default()),
         ..handle
     };
@@ -84117,7 +84115,7 @@ async fn test_member_reads_bypass_saturated_actor_command_queue() {
         ))
         .expect("test command channel should accept first command");
     let blocked_handle = MobHandle {
-        command_tx: blocked_tx,
+        command_tx: blocked_tx.into(),
         ..handle.clone()
     };
 
@@ -84237,7 +84235,7 @@ async fn test_retire_saturated_actor_queue_reports_not_admitted_without_authorit
         ))
         .expect("saturate the replacement command channel");
     let blocked_handle = MobHandle {
-        command_tx: blocked_tx,
+        command_tx: blocked_tx.into(),
         ..handle.clone()
     };
 
@@ -90394,7 +90392,7 @@ async fn test_shutdown_level_triggers_owned_runtime_unregister_pending() {
     let state = handle.machine_state_watch_rx.borrow().clone();
     let (state_tx, state_rx) = tokio::sync::watch::channel(state.clone());
     let retrying_handle = MobHandle {
-        command_tx,
+        command_tx: command_tx.into(),
         machine_state_watch_rx: state_rx,
         ..handle.clone()
     };

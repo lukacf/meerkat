@@ -771,8 +771,24 @@ if (section()) {
   assert.deepEqual(plan.unit_deferred, [], "runtime unit tests are not deferred");
   assert.ok(!plan.unit_deferred_chain.includes("meerkat-runtime"), "runtime remains outside the mob build chain");
   const runtimeRows = unitOf(plan).shards.filter((shard) => shard.packages.includes("meerkat-runtime"));
-  assert.ok(runtimeRows.length > 0, "runtime's unit lane has rows");
+  assert.equal(runtimeRows.length, 2, "runtime retains both hash partitions");
+  const runtime = plan.package_model["meerkat-runtime"];
+  const pkg = WORKSPACE_BY_NAME.get("meerkat-runtime");
+  const tests = join(dirname(pkg.manifest_path), "tests", "/");
+  const roots = new Set(pkg.targets.filter((target) => target.kind.includes("test")).map((target) => target.src_path));
+  let integrationLines = 0;
+  for (const file of roots) {
+    if (file.startsWith(tests) && !pkg.targets.some((target) => target.src_path === file && !target.kind.includes("test"))) {
+      integrationLines += readFileSync(file, "utf8").split("\n").length;
+    }
+  }
+  assert.ok(integrationLines > 0, "the runtime has independent integration binaries");
+  assert.equal(runtime.unit_lines, runtime.lines - integrationLines, "exclude only the integration target roots");
+  const cost = runtime.unit_lines + 8000 * runtime.dependency_closure;
+  assert.equal(runtime.unit_estimated_minutes, Math.round((1 + cost / 35000) * 10) / 10);
   for (const row of runtimeRows) {
+    assert.equal(row.estimated_cost, cost, "each partition builds the entire unit target with its dependencies");
+    assert.equal(row.estimated_minutes, runtime.unit_estimated_minutes);
     assert.equal(unitRowBudget(plan, row), 24, `${row.name}: a partition row has the lane's own cap`);
     assert.ok(row.estimated_minutes <= 24, `${row.name}: runtime's unit lane fits its cap`);
   }
@@ -944,7 +960,8 @@ if (section()) {
   for (const [name, model] of Object.entries(plan.package_model)) {
     if (!model.heavy_chain) {
       const budget = plan.pr_unit_lane_budget_minutes[name] ?? plan.pr_unit_budget_minutes;
-      assert.ok(model.estimated_minutes <= budget, `${name} models ${model.estimated_minutes} min alone, over its ${budget} min budget`);
+      const minutes = model.unit_estimated_minutes ?? model.estimated_minutes;
+      assert.ok(minutes <= budget, `${name} models ${minutes} min alone, over its ${budget} min budget`);
     }
   }
   for (const row of plan.unit_shards) {

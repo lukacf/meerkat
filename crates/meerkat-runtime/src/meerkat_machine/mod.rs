@@ -12472,6 +12472,42 @@ impl Drop for RunStartHoldInFlightForTest<'_> {
     }
 }
 
+// Session entries and pending publications can point back at their own
+// machine. Check their thread bounds once at construction so async callers
+// need not walk the recursive graph to prove each of their futures Send.
+// The same locks are borrowed in place, including during exclusive teardown.
+#[cfg(not(target_arch = "wasm32"))]
+struct MachineField<T>(Box<dyn std::borrow::BorrowMut<T> + Send + Sync>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn machine_field<T: Send + Sync + 'static>(value: T) -> MachineField<T> {
+    MachineField(Box::new(value))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: 'static> std::ops::Deref for MachineField<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().borrow()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: 'static> std::ops::DerefMut for MachineField<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().borrow_mut()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+type MachineField<T> = T;
+
+#[cfg(target_arch = "wasm32")]
+fn machine_field<T>(value: T) -> MachineField<T> {
+    value
+}
+
 /// Session-scoped execution kernel for the Meerkat runtime.
 ///
 /// Owns per-session runtime state (driver, ops registry, completion waiters,
@@ -12519,10 +12555,10 @@ pub struct MeerkatMachineShared {
     /// refused a session this one hosts.
     hosting_owner: meerkat_core::session_hosting::HostingOwner,
     /// Per-session entries.
-    sessions: RwLock<HashMap<SessionId, RuntimeSessionEntry>>,
+    sessions: MachineField<RwLock<HashMap<SessionId, RuntimeSessionEntry>>>,
     #[cfg(not(target_arch = "wasm32"))]
     credential_release_observer:
-        std::sync::OnceLock<Arc<credential_custody::NativeCredentialReleaseObserver>>,
+        std::sync::OnceLock<Arc<dyn crate::handles::AuthLeaseReleaseObserver>>,
     /// Once-per-distinct-payload panic log gate for the attachment
     /// `catch_unwind` boundaries (executor factory, surface activation,
     /// surface publication). See `crate::panic_boundary` for the 2026-07-29
@@ -12542,7 +12578,7 @@ pub struct MeerkatMachineShared {
     /// Keys are stable Arc identities for driver incarnations; values retain
     /// that Arc, preventing address reuse while a dispatch remains pending.
     pending_runless_terminal_publications:
-        StdMutex<HashMap<usize, PendingRunlessTerminalPublicationDispatch>>,
+        MachineField<StdMutex<HashMap<usize, PendingRunlessTerminalPublicationDispatch>>>,
     /// Per-session single-flight for process-owned archive lease preparation.
     /// Followers wait on the leader's completion instead of accumulating tasks
     /// behind a wedged registration transaction or injected RuntimeStore read.
@@ -14847,7 +14883,7 @@ impl MeerkatMachine {
                 #[cfg(not(target_arch = "wasm32"))]
                 idle_pass_membership: idle_pass::Membership::default(),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
-                sessions: RwLock::new(HashMap::new()),
+                sessions: machine_field(RwLock::new(HashMap::new())),
                 unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(not(target_arch = "wasm32"))]
                 credential_release_observer: std::sync::OnceLock::new(),
@@ -14855,7 +14891,7 @@ impl MeerkatMachine {
                 ),
                 attachment_commits: crate::tokio::sync::watch::Sender::new(0),
                 registration_transaction_slots: StdRwLock::new(HashMap::new()),
-                pending_runless_terminal_publications: StdMutex::new(HashMap::new()),
+                pending_runless_terminal_publications: machine_field(StdMutex::new(HashMap::new())),
                 pending_session_archive_lease_preparations: StdMutex::new(HashMap::new()),
                 pending_predecessor_settlements: StdMutex::new(HashMap::new()),
                 pending_direct_member_bind_admissions: StdMutex::new(HashMap::new()),
@@ -15148,7 +15184,7 @@ impl MeerkatMachine {
                 #[cfg(not(target_arch = "wasm32"))]
                 idle_pass_membership: idle_pass::Membership::default(),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
-                sessions: RwLock::new(HashMap::new()),
+                sessions: machine_field(RwLock::new(HashMap::new())),
                 unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(not(target_arch = "wasm32"))]
                 credential_release_observer: std::sync::OnceLock::new(),
@@ -15156,7 +15192,7 @@ impl MeerkatMachine {
                 ),
                 attachment_commits: crate::tokio::sync::watch::Sender::new(0),
                 registration_transaction_slots: StdRwLock::new(HashMap::new()),
-                pending_runless_terminal_publications: StdMutex::new(HashMap::new()),
+                pending_runless_terminal_publications: machine_field(StdMutex::new(HashMap::new())),
                 pending_session_archive_lease_preparations: StdMutex::new(HashMap::new()),
                 pending_predecessor_settlements: StdMutex::new(HashMap::new()),
                 pending_direct_member_bind_admissions: StdMutex::new(HashMap::new()),

@@ -3306,12 +3306,18 @@ class InstallerWorkflowTests(unittest.TestCase):
         on = triggers(workflow)
         self.assertEqual(sorted(on), ["pull_request", "workflow_dispatch"])
         paths = on["pull_request"]["paths"]
-        # Forge imports Connect's workbook encoder directly. A change to
-        # that shared file must exercise the installer, even outside meta/.
+        # Forge imports the workbook encoder. Its tests check the recording
+        # workflow and read Connect fixtures. Changes outside meta/ count too.
         self.assertCountEqual(
             [path for path in paths if not path.startswith(ci_changes.MONOREPO_ROOT)],
             [
                 "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs",
+                "connect/crates/meerkat-connect/tests/fixtures/portable/briefing.json",
+                "connect/crates/meerkat-connect/tests/fixtures/portable/paired.json",
+                "connect/crates/meerkat-connect/tests/fixtures/portable/studio.json",
+                "connect/crates/meerkat-connect/tests/fixtures/portable/team.json",
+                "connect/crates/meerkat-connect/tests/provisioning/studio.json",
+                ".github/workflows/meta-installer-record.yml",
                 ".github/workflows/meta-installer.yml",
             ],
         )

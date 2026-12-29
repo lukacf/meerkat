@@ -155,6 +155,11 @@ binding covers:
 - `meta/scripts/colony-macos-live.py`, the launcher shared by the macOS and
   Slack installer tests, and `connect/crates/meerkat-connect/examples/workbook/xlsx.mjs`,
   the Excel writer used by the installer tests;
+- `.github/workflows/meta-installer-record.yml`, the recording workflow the
+  tests check, and five Connect files under `connect/crates/meerkat-connect/tests/`.
+  The portable team and studio tests use `fixtures/portable/briefing.json`,
+  `fixtures/portable/paired.json`, `fixtures/portable/studio.json`,
+  `fixtures/portable/team.json` and `provisioning/studio.json`.
 - a recorded toolchain that fits `meta-installer.yml`'s declared Python and
   Node versions.
 
@@ -175,6 +180,16 @@ job's. Publication checks
 the bound run again on the attempt the candidate bound, so a later rerun of
 that run changes nothing it reads; a candidate that should use the newer
 attempt is a new candidate.
+
+An older dispatch that predates a required input cannot match. The search
+continues through the other runs and checks the listing again if needed.
+A missing input at the candidate commit or in the selected evidence still
+stops publication. A read error or a truncated Git tree cannot establish
+that a path is absent.
+
+Already published releases stay available. If a manifest predates the expanded
+set of inputs, collect fresh passing evidence and build a new candidate
+before publishing again. The old manifest cannot supply the missing files.
 
 If no run qualifies, the candidate refuses and names the members that changed.
 Dispatch `meta-installer.yml` on main for the commit

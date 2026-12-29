@@ -35,6 +35,12 @@ them.
 
 ## [Unreleased]
 
+### Changed
+
+- Runtime and Mob builds check thread safety at construction. This reduces
+  repeated compiler work when building applications that use both.
+- CI excludes separate integration tests from runtime unit build estimates.
+
 ## [0.9.39] - 2026-12-29
 
 ### Changed

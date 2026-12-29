@@ -8451,76 +8451,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         position: LiveStalenessPosition,
     ) -> Result<bool, SessionError> {
-        self.discard_stale_live_session_if_needed_with_kept_base(
-            id,
-            position,
-            KeptLiveActorBase::RebasedWhenItDiffers,
-        )
-        .await
-    }
-
-    /// [`Self::discard_stale_live_session_if_needed`], with what happens to
-    /// the checkpoint base of an actor the verdict keeps given by the caller.
-    async fn discard_stale_live_session_if_needed_with_kept_base(
-        &self,
-        id: &SessionId,
-        position: LiveStalenessPosition,
-        kept_base: KeptLiveActorBase,
-    ) -> Result<bool, SessionError> {
-        let cause = match self.live_session_authority(id).await? {
-            LiveSessionAuthority::DurableAuthoritative { reason } => {
-                // A live actor that continues the store's standing provisional
-                // tail of a run the runtime holds open is ahead of the
-                // committed boundary by construction, never behind it,
-                // wherever the caller stands: kept. An actor whose run
-                // compacted can trail the boundary's row count and classify
-                // as diverged rather than uncommitted, so the proof is asked
-                // for either; an archived session is never kept.
-                if reason != LiveSessionAuthorityReason::StoredArchived
-                    && self.live_actor_continues_open_run_tail(id).await?
-                {
-                    return Ok(false);
-                }
-                match reason {
-                    // A run may be between its apply and its boundary commit:
-                    // its actor and checkpoint receipt are what that commit
-                    // promotes.
-                    LiveSessionAuthorityReason::LiveUncommittedTranscript
-                        if !self.uncommitted_live_transcript_is_stale(id, position) =>
-                    {
-                        return Ok(false);
-                    }
-                    LiveSessionAuthorityReason::LiveUncommittedTranscript
-                    | LiveSessionAuthorityReason::StoredArchived
-                    | LiveSessionAuthorityReason::StoredTranscriptRevisionDiverged => {}
-                }
-                LiveSessionSyncCause::Authority(reason)
-            }
-            // The verdict compares transcripts. A run's closing save that the
-            // runtime alone promotes as it is (its settle of a cancelled or
-            // settled run) moves the WholeBlob store's committed authority
-            // and leaves the transcript the actor's own, so the verdict keeps
-            // the actor while its checkpoint base names the former authority,
-            // and the next run's first checkpoint would be refused. Holding
-            // the turn boundary, no boundary commit stands between its store
-            // write and its acknowledgement here, so a base that differs is
-            // one this layer was never told of: the actor is rebased on the
-            // committed document, as the runtime's settle relies on. Outside
-            // the boundary a commit and its acknowledgement are legitimately
-            // apart, and nothing is compared. Nor for a caller that ends the
-            // actor (`KeptLiveActorBase::LeftAsItIs`).
-            LiveSessionAuthority::LiveAuthoritative { .. } => {
-                if kept_base != KeptLiveActorBase::RebasedWhenItDiffers
-                    || position != LiveStalenessPosition::TurnBoundaryHeld
-                    || !self.live_whole_blob_base_differs_from_store(id).await?
-                {
-                    return Ok(false);
-                }
-                LiveSessionSyncCause::WholeBlobBaseDiffersFromStore
-            }
-            LiveSessionAuthority::NoLive => return Ok(false),
+        let Some(cause) = self
+            .live_session_sync_cause(id, position, KeptLiveActorBase::RebasedWhenItDiffers)
+            .await?
+        else {
+            return Ok(false);
         };
-
         if self
             .synchronize_runtime_backed_live_from_durable_authority(id, cause)
             .await?
@@ -8547,6 +8483,71 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // stops hosting the session here.
         self.discard_live_session_unfenced(id).await?;
         Ok(true)
+    }
+
+    /// A staleness verdict is shared by resume and archive. Only a caller
+    /// that will use the live actor needs to bring it up to date.
+    async fn live_session_sync_cause(
+        &self,
+        id: &SessionId,
+        position: LiveStalenessPosition,
+        kept_base: KeptLiveActorBase,
+    ) -> Result<Option<LiveSessionSyncCause>, SessionError> {
+        let cause = match self.live_session_authority(id).await? {
+            LiveSessionAuthority::DurableAuthoritative { reason } => {
+                // A live actor that continues the store's standing provisional
+                // tail of a run the runtime holds open is ahead of the
+                // committed boundary by construction, never behind it,
+                // wherever the caller stands: kept. An actor whose run
+                // compacted can trail the boundary's row count and classify
+                // as diverged rather than uncommitted, so the proof is asked
+                // for either; an archived session is never kept.
+                if reason != LiveSessionAuthorityReason::StoredArchived
+                    && self.live_actor_continues_open_run_tail(id).await?
+                {
+                    return Ok(None);
+                }
+                match reason {
+                    // A run may be between its apply and its boundary commit:
+                    // its actor and checkpoint receipt are what that commit
+                    // promotes.
+                    LiveSessionAuthorityReason::LiveUncommittedTranscript
+                        if !self.uncommitted_live_transcript_is_stale(id, position) =>
+                    {
+                        return Ok(None);
+                    }
+                    LiveSessionAuthorityReason::LiveUncommittedTranscript
+                    | LiveSessionAuthorityReason::StoredArchived
+                    | LiveSessionAuthorityReason::StoredTranscriptRevisionDiverged => {}
+                }
+                LiveSessionSyncCause::Authority(reason)
+            }
+            // The verdict compares transcripts. A run's closing save that the
+            // runtime alone promotes as it is (its settle of a cancelled or
+            // settled run) moves the WholeBlob store's committed authority
+            // and leaves the transcript the actor's own, so the verdict keeps
+            // the actor while its checkpoint base names the former authority,
+            // and the next run's first checkpoint would be refused. Holding
+            // the turn boundary, no boundary commit stands between its store
+            // write and its acknowledgement here, so a base that differs is
+            // one this layer was never told of: the actor is rebased on the
+            // committed document, as the runtime's settle relies on. Outside
+            // the boundary a commit and its acknowledgement are legitimately
+            // apart, and nothing is compared. Nor for a caller that ends the
+            // actor (`KeptLiveActorBase::LeftAsItIs`).
+            LiveSessionAuthority::LiveAuthoritative { .. } => {
+                if kept_base != KeptLiveActorBase::RebasedWhenItDiffers
+                    || position != LiveStalenessPosition::TurnBoundaryHeld
+                    || !self.live_whole_blob_base_differs_from_store(id).await?
+                {
+                    return Ok(None);
+                }
+                LiveSessionSyncCause::WholeBlobBaseDiffersFromStore
+            }
+            LiveSessionAuthority::NoLive => return Ok(None),
+        };
+
+        Ok(Some(cause))
     }
 
     /// Whether this service's live WholeBlob actor of `id` checkpoints from a
@@ -20512,7 +20513,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // lease is revalidated after that gate is acquired. If durable or live
         // runtime authority appeared, drop the recovery gate and retry from the
         // top; never acquire runtime mutation while holding recovery.
-        let (mut archive_lease, recovery_gate, recovery_guard, stored_only_publication_handle) = loop {
+        let (
+            mut archive_lease,
+            recovery_gate,
+            recovery_guard,
+            stored_only_publication_handle,
+            use_stored_body,
+        ) = loop {
             let mut candidate_lease = machine_archive.prepare_archive_lease(id, deadline).await?;
             let pending_dispatch = machine_archive
                 .archive_lease_has_pending_terminal_dispatch(candidate_lease.as_ref());
@@ -20568,8 +20575,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             // recovery gate, so it settles that tail and observes once more;
             // a held or refused tail ends the archive typed. An actor the
             // verdict keeps is left as it is: this archive ends it.
-            match self
-                .discard_stale_live_session_if_needed_with_kept_base(
+            // A stale actor can already have lost its runtime tool scope.
+            // If the store wins, take its body without attempting to install
+            // it back into the actor this archive is about to end. Keep the
+            // actor for terminal publication and the usual teardown.
+            let use_stored_body = match self
+                .live_session_sync_cause(
                     id,
                     LiveStalenessPosition::TurnBoundaryHeld,
                     KeptLiveActorBase::LeftAsItIs,
@@ -20585,18 +20596,16 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         deadline,
                     )
                     .await?;
-                    let _ = self
-                        .discard_stale_live_session_if_needed_with_kept_base(
-                            id,
-                            LiveStalenessPosition::TurnBoundaryHeld,
-                            KeptLiveActorBase::LeftAsItIs,
-                        )
-                        .await?;
+                    self.live_session_sync_cause(
+                        id,
+                        LiveStalenessPosition::TurnBoundaryHeld,
+                        KeptLiveActorBase::LeftAsItIs,
+                    )
+                    .await?
                 }
-                observed => {
-                    let _ = observed?;
-                }
+                observed => observed?,
             }
+            .is_some();
             let stored_only_publication_handle: Option<Arc<dyn CoreExecutorPublicationHandle>> =
                 if self.inner.has_live_session(id).await? {
                     None
@@ -20648,6 +20657,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 recovery_gate,
                 recovery_guard,
                 stored_only_publication_handle,
+                use_stored_body,
             );
         };
         let mut recovery_guard = Some(recovery_guard);
@@ -20676,10 +20686,19 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // work it left running is ended below, after the gates are released.
         let mut durably_archived_session: Option<Session> = None;
         let archive_result = async {
-            let archived_snapshot = match self.export_session_with_labels(id).await {
-                Ok(session) => Some(session),
-                Err(SessionError::NotFound { .. }) => {
-                    // The same durable tail, met with no live actor: settle
+            let live_body = if use_stored_body {
+                None
+            } else {
+                match self.export_session_with_labels(id).await {
+                    Ok(session) => Some(session),
+                    Err(SessionError::NotFound { .. }) => None,
+                    Err(err) => return Err(err),
+                }
+            };
+            let archived_snapshot = match live_body {
+                Some(session) => Some(session),
+                None => {
+                    // The same durable tail, met on the stored body: settle
                     // it under the held gates and read once more.
                     match self.load_persisted_session_for_archive(id).await {
                         Err(conflict) if Self::is_transcript_revision_conflict_error(&conflict) => {
@@ -20696,7 +20715,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         loaded => loaded?,
                     }
                 }
-                Err(err) => return Err(err),
             };
             // A committed cross-run routing handoff the durable log still owes
             // must not survive this archive: after a restart it would still read

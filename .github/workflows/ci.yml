@@ -374,7 +374,7 @@ jobs:
     # the pool already serving that push. It must be available as soon
     # as the workflow queues. Stagger still runs on a hosted runner so
     # it never queues behind the first wave of builds in the push pool.
-    runs-on: "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'chore: release v') && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}"
+    runs-on: "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release Core and Meta ') && contains(github.event.head_commit.message, 'CI-Plan: workspace') && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}"
     # A main push of a release projection waits up to 40 minutes for its
     # parent's CI run to complete before it can reuse it.
     timeout-minutes: 50

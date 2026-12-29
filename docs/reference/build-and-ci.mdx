@@ -490,13 +490,17 @@ targets, the console backends and fixtures, the flow editor and the cache
 warm-up; `meta/scripts/test_ci_workflow.py` names them), so one variable moves
 the long jobs of both workflows.
 
-On a push to `main` whose head commit message contains `chore: release v`,
-the root workflow's change classification uses the same runner selector.
-Every compile waits for this job. Have the push pool ready at workflow
-admission, or scale it from queued jobs before classification finishes.
-The selector alone starts no runners. With the variable unset, or on any
-other event, classification runs on `ubuntu-24.04`. The stagger job stays
-on a hosted runner so it can start while the first wave fills the pool.
+For paired releases, including replacement candidates, start the squash
+title with `Release Core and Meta ` followed by the version and include
+`CI-Plan: workspace` in the commit message. On a push to `main` with both
+markers, Core and Meta queue their change classifiers on the same push
+pool. Each workflow waits for its classifier before compiling.
+
+Have the pool ready when the workflows start or scale it from the queued
+classifiers. The selector alone starts no runners. If the variable is
+unset or the push condition is false, both classifiers run on
+`ubuntu-24.04`. The stagger job stays on a hosted runner so it can start
+while the first wave fills the pool.
 
 Two more repository variables name runners. Each holds one JSON string, each
 is the repository owner's decision, and unset each leaves its jobs on

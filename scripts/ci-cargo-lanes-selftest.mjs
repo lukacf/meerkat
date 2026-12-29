@@ -2671,7 +2671,7 @@ if (section()) {
     .split("\n")
     .filter((line) => line.includes("vars.MEERKAT_CI_PUSH_RUNNER") && !line.trim().startsWith("#"));
   const releaseClassifier =
-    "    runs-on: \"${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'chore: release v') && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\\\"ubuntu-24.04\\\"') || 'ubuntu-24.04' }}\"";
+    "    runs-on: \"${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release Core and Meta ') && contains(github.event.head_commit.message, 'CI-Plan: workspace') && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\\\"ubuntu-24.04\\\"') || 'ubuntu-24.04' }}\"";
   assert.deepEqual(
     jobLines(workflow, "changes").filter((line) => line.startsWith("    runs-on:")),
     [releaseClassifier],

@@ -167,7 +167,8 @@ jobs:
   # Meta's runs none: meta=false, and every other job is skipped.
   changes:
     name: changes
-    runs-on: ubuntu-24.04
+    # Queue the two classifiers together before the first wave of Cargo jobs.
+    runs-on: "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release Core and Meta ') && contains(github.event.head_commit.message, 'CI-Plan: workspace') && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}"
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.classify.outputs.rust }}

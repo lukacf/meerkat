@@ -276,7 +276,15 @@ RELEASE_BUILD_MATRIX = "${{ fromJSON(needs.resolve_release.outputs.build_matrix)
 PUSH_RUNNER_RUNS_ON = ("${{ github.event_name != 'pull_request' && "
                        "fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}")
 PUSH_RUNNER_FALLBACK = "ubuntu-24.04"
-# The jobs of meta-ci.yml that carry it: every job that compiles Rust on a
+# Only the two change classifiers share this narrower selector. A manual
+# dispatch never depends on a pool that starts for a paired main push.
+PAIRED_CLASSIFIER = (
+    "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+    "startsWith(github.event.head_commit.message, 'Release Core and Meta ') && "
+    "contains(github.event.head_commit.message, 'CI-Plan: workspace') && "
+    "fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}"
+)
+# The jobs of meta-ci.yml that carry the push runner expression: every job that compiles Rust on a
 # push or a dispatch. The jobs a pull request alone runs keep the hosted
 # image, since a pull request never reads the variable.
 PUSH_RUNNER_JOBS = ["console-backends", "console-fixtures", "flow-editor", "rust-examples",
@@ -321,6 +329,8 @@ def runner_problems(root: Path) -> tuple[list[str], list[str]]:
                                if isinstance(entry, dict) and "runs-on" in entry]
                 if not values:
                     problems.append(f"{where}: runs-on {value} names no matrix label this check can read")
+            elif path == CI_WORKFLOW and name == "changes" and value == PAIRED_CLASSIFIER:
+                values = [PUSH_RUNNER_FALLBACK]
             elif value == PUSH_RUNNER_RUNS_ON:
                 values = [PUSH_RUNNER_FALLBACK]
             elif "${{" in value:
@@ -653,6 +663,14 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertGreater(len(labels), 20)
 
+    def test_paired_classifiers_use_the_same_push_condition(self):
+        for workflow in (ROOT_CI_WORKFLOW, CI_WORKFLOW):
+            with self.subTest(workflow=workflow.name):
+                jobs = load(workflow)["jobs"]
+                self.assertEqual(jobs["changes"]["runs-on"], PAIRED_CLASSIFIER)
+                self.assertEqual([key for key, job in jobs.items()
+                                  if job.get("runs-on") == PAIRED_CLASSIFIER], ["changes"])
+
     def test_the_jobs_that_compile_rust_on_a_push_take_the_named_runner(self):
         """The jobs of meta-ci.yml that compile Rust on a push or a dispatch
         carry ci.yml's push-runner line, so one repository variable moves the
@@ -773,6 +791,9 @@ class CiWorkflowTests(unittest.TestCase):
             "a runner expression of its own": (".github/workflows/own-runner.yml",
                                                "jobs:\n  a:\n    runs-on: ${{ vars.ANY_RUNNER || 'ubuntu-24.04' }}\n"
                                                "    steps: []\n"),
+            "a paired classifier on a different workflow": (
+                ".github/workflows/other.yml",
+                f"jobs:\n  changes:\n    runs-on: {json.dumps(PAIRED_CLASSIFIER)}\n    steps: []\n"),
             "an unreadable container expression": (".github/workflows/expr.yml",
                                                    "jobs:\n  a:\n    runs-on: ubuntu-24.04\n"
                                                    "    container: ${{ inputs.image }}\n    steps: []\n"),

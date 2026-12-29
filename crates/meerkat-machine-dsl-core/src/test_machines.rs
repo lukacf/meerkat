@@ -662,6 +662,15 @@ machine StrictReadProbe {
         let mut def = parse(TRAFFIC_LIGHT);
         let render = |def: &crate::ast::MachineDef| crate::gen_schema::generate(def).to_string();
         let shared = render(&def);
+        // Adding rows and a shared body must not add wildcard import scopes.
+        let (helpers, _) = shared.split_once("fn schema_uncached").unwrap();
+        assert_eq!(helpers.matches(":: identity :: *").count(), 1);
+        assert_eq!(helpers.matches(":: *").count(), 2);
+        let owner = helpers
+            .find("type __SchemaOwner = TrafficLightState")
+            .unwrap();
+        assert!(owner < helpers.find("use ").unwrap());
+        assert!(helpers.contains("impl __SchemaOwner"));
         assert_eq!(shared.matches("fn __schema_transition_body_").count(), 1);
         assert_eq!(
             shared.matches("Self :: __schema_transition_body_").count(),

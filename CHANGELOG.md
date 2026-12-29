@@ -41,6 +41,8 @@ them.
 
 - The machine DSL shares generated schema code for adjacent transitions
   with equivalent bodies. Each transition keeps its own name and source phase.
+  Generated constructors also share imports to reduce peak memory use when
+  building schema documentation.
 - Meta release checks poll more frequently for the last Core crate when
   the registry catches up. The publication deadline is unchanged.
 

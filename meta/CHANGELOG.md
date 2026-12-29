@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for the Guide and agent teams.
 - The standalone installer recognizes 0.9.39 Python wheels. The set of
   supported native host pairs is unchanged.
+- The gateway restart test now waits for cleanup to finish before checking
+  that the gateway refuses to release a member of a removed mob.
 
 ## [0.9.38] - 2026-12-28
 

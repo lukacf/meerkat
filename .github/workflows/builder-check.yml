@@ -1,7 +1,7 @@
 name: Builder check
 
 # The required check on a pull request: the workflow files pass the workflow
-# lint and the code is formatted. It takes under two minutes. A pull
+# lint and the code is formatted. A pull
 # request compiles nothing here, because a whole-product compile does not
 # fit a required check: on the hosted runners
 # it took 32 minutes for Core, 34 for Meta and over 45 for Connect (run
@@ -22,8 +22,12 @@ name: Builder check
 #              targets, one job per product (Core, Meta, Connect), each in
 #              its own Cargo invocation because Cargo unifies features per
 #              invocation
-#   gate     - "Builder check", the one context a ruleset requires: format
-#              succeeded, and on a push the compile did too
+#   gate     - main pushes only. Report the result of format and all products.
+#
+# Each event has exactly one Builder check. On a pull request the format
+# job itself reports it. In run 52466069203 a second job waited 929 seconds
+# for a runner and then spent four seconds reading the result.
+# A skipped push summary must never share the required name on a PR.
 #
 # A push is the only event on which sccache writes the shared bucket
 # (.github/actions/setup-sccache-ci), so each main run starts from the
@@ -71,7 +75,7 @@ env:
 
 jobs:
   format:
-    name: Format
+    name: ${{ github.event_name == 'pull_request' && 'Builder check' || 'Format' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -183,20 +187,18 @@ jobs:
         run: sccache --show-stats
 
   gate:
-    name: Builder check
+    name: ${{ github.event_name == 'push' && 'Builder check' || 'Main build summary' }}
     needs: [format, compile]
-    if: ${{ always() }}
+    if: ${{ always() && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require the jobs of this event to have succeeded
+      - name: Require formatting, workflow lint and every product build to pass
         env:
           FORMAT: ${{ needs.format.result }}
           COMPILE: ${{ needs.compile.result }}
-          # A pull request skips the compile. A push must have run it.
-          COMPILE_EXPECTED: ${{ github.event_name == 'push' && 'success' || 'skipped' }}
         run: |
           set -euo pipefail
           echo "format: ${FORMAT}"
-          echo "compile: ${COMPILE} (expected ${COMPILE_EXPECTED})"
-          [[ "${FORMAT}" == "success" && "${COMPILE}" == "${COMPILE_EXPECTED}" ]]
+          echo "compile: ${COMPILE}"
+          [[ "${FORMAT}" == "success" && "${COMPILE}" == "success" ]]

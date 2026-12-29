@@ -2659,11 +2659,10 @@ if (section()) {
       assert.fail(`${job}: the rest wave differs from the job in ${JSON.stringify(line)} / ${JSON.stringify(twin)}`);
     });
   }
-  // The push runner: a runs-on line that reads MEERKAT_CI_PUSH_RUNNER is one
-  // of two exact lines. A pull request evaluates either to ubuntu-24.04 or
-  // to the Meta unit runner, never to the push runner, so code from a fork
-  // never reaches a runner that variable names. The only other read is the
-  // record the attestation keeps of it.
+  // Only the release classifier may use the main-push form. All other
+  // reads in runs-on must match one of the two Cargo forms. A pull
+  // request resolves to ubuntu-24.04 or the Meta unit runner. This keeps
+  // fork code off the push pool. The attestation records the selector.
   const pushRunnerLines = new Set([
     "    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}",
     "    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04') }}",
@@ -2671,8 +2670,18 @@ if (section()) {
   const pushRunnerReads = workflow
     .split("\n")
     .filter((line) => line.includes("vars.MEERKAT_CI_PUSH_RUNNER") && !line.trim().startsWith("#"));
-  const pushRunnerJobs = pushRunnerReads.filter((line) => line.startsWith("    runs-on: "));
-  assert.equal(pushRunnerJobs.length, 17, "seventeen jobs choose the push runner");
+  const releaseClassifier =
+    "    runs-on: \"${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release Core and Meta ') && contains(github.event.head_commit.message, 'CI-Plan: workspace') && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\\\"ubuntu-24.04\\\"') || 'ubuntu-24.04' }}\"";
+  assert.deepEqual(
+    jobLines(workflow, "changes").filter((line) => line.startsWith("    runs-on:")),
+    [releaseClassifier],
+    "only a release push to main can route change classification to the push runner",
+  );
+  const pushRunnerJobs = pushRunnerReads.filter(
+    (line) => line.startsWith("    runs-on: ") && line !== releaseClassifier,
+  );
+  assert.equal(pushRunnerReads.filter((line) => line === releaseClassifier).length, 1);
+  assert.equal(pushRunnerJobs.length, 17, "seventeen Cargo jobs choose the push runner");
   for (const line of pushRunnerJobs) {
     assert.ok(pushRunnerLines.has(line), `a runs-on line reads the push runner outside its two bound forms: ${line}`);
   }

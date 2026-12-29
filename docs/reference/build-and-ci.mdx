@@ -439,7 +439,7 @@ need the unbounded verification set.
 Every pull request and every push to `main` also runs
 `.github/workflows/builder-check.yml`. On a pull request it lints the workflow
 files (the [workflow lint](#workflow-lint), about ten seconds) and checks
-formatting, and nothing else, in under two minutes. On a push to `main` it also
+formatting. On a push to `main` it also
 compiles the library and binary targets of each product (Core, Meta, Connect)
 with `cargo check`, one job per product, so a change that breaks the build
 shows as a failed run on `main` after its merge. That compile takes 30 to 50
@@ -448,8 +448,10 @@ it. For changes confined to existing `.mdx` pages and `_source.json` under
 `docs/meta/` or existing MDX pages under `meta/docs/`, each job can reuse a
 successful main push where all three products actually compiled. It checks
 every intervening change, including pushes that never ran. Missing history or evidence keeps the full build.
-The `Builder check` job succeeds when the jobs of its event did. It runs
-no test and no CI self-test.
+On a pull request the job that runs workflow lint and formatting reports
+`Builder check` directly. It needs one runner. On a main push the
+`Format` and compile jobs run in parallel. Their summary reports
+`Builder check` only after both have finished, including when either failed.
 
 `Builder check` is the one status check the rulesets on `main` require of a
 pull request (since 4 December 2026; before that it was `CI gate`). Two
@@ -487,6 +489,18 @@ build, the examples, the feature checks, the voice and extension-state
 targets, the console backends and fixtures, the flow editor and the cache
 warm-up; `meta/scripts/test_ci_workflow.py` names them), so one variable moves
 the long jobs of both workflows.
+
+For paired releases, including replacement candidates, start the squash
+title with `Release Core and Meta ` followed by the version and include
+`CI-Plan: workspace` in the commit message. On a push to `main` with both
+markers, Core and Meta queue their change classifiers on the same push
+pool. Each workflow waits for its classifier before compiling.
+
+Have the pool ready when the workflows start or scale it from the queued
+classifiers. The selector alone starts no runners. If the variable is
+unset or the push condition is false, both classifiers run on
+`ubuntu-24.04`. The stagger job stays on a hosted runner so it can start
+while the first wave fills the pool.
 
 Two more repository variables name runners. Each holds one JSON string, each
 is the repository owner's decision, and unset each leaves its jobs on
@@ -1016,7 +1030,7 @@ indented under a `uses` that is written like that key and its value is
 reported as one.
 
 When the lint fails on a pull request, the step "Workflow files pass the
-linter" of the `Format` job fails, and with it `Builder check`. The step's
+linter" fails in the required `Builder check` job. The step's
 log names each finding as `path:line:column: message [rule]`, the linter's
 own with the source line and a mark under the place, and ends with
 "workflow-lint: the findings above fail the check". GitHub shows no

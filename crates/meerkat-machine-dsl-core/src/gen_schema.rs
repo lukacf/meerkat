@@ -79,10 +79,6 @@ fn chunk_schema_list(
             #[doc(hidden)]
             #[inline(never)]
             fn #name() -> #schema_crate::#ty {
-                #[allow(unused_imports)]
-                use #schema_crate::*;
-                #[allow(unused_imports)]
-                use #schema_crate::identity::*;
                 #elem
             }
         });
@@ -214,19 +210,35 @@ pub fn generate(def: &MachineDef) -> TokenStream {
     let disposition_fns = &dispositions.part_fns;
     let dispositions_expr = &dispositions.vec_expr;
 
+    // Give all private constructors one import scope per machine. Expanding
+    // both globs inside every helper makes the compiler resolve the same
+    // names thousands of times. The anonymous constant keeps these imports
+    // local to the expansion. Public accessors stay in the outer impl.
     quote! {
+        const _: () = {
+            // Resolve the generated type outside the globs. For example,
+            // CompositionWitnessState can also name a schema export.
+            type __SchemaOwner = #state_name;
+            {
+                #[allow(unused_imports)]
+                use #schema_crate::*;
+                #[allow(unused_imports)]
+                use #schema_crate::identity::*;
+                impl __SchemaOwner {
+                    #(#phase_variant_fns)*
+                    #(#state_field_fns)*
+                    #(#init_field_fns)*
+                    #(#input_variant_fns)*
+                    #(#signal_variant_fns)*
+                    #(#effect_variant_fns)*
+                    #(#helper_fns)*
+                    #(#invariant_fns)*
+                    #(#transition_fns)*
+                    #(#disposition_fns)*
+                }
+            }
+        };
         impl #state_name {
-            #(#phase_variant_fns)*
-            #(#state_field_fns)*
-            #(#init_field_fns)*
-            #(#input_variant_fns)*
-            #(#signal_variant_fns)*
-            #(#effect_variant_fns)*
-            #(#helper_fns)*
-            #(#invariant_fns)*
-            #(#transition_fns)*
-            #(#disposition_fns)*
-
             /// Construct the schema from scratch. Every typed identifier in
             /// the machine re-validates through `identity::parse` and every
             /// list re-allocates, so this walk must run at most once per
@@ -852,10 +864,6 @@ fn gen_transitions(def: &MachineDef, schema_crate: &TokenStream) -> ChunkedList 
                     from: ::std::vec::Vec<#schema_crate::identity::PhaseId>,
                     to: #schema_crate::identity::PhaseId,
                 ) -> #schema_crate::TransitionSchema {
-                    #[allow(unused_imports)]
-                    use #schema_crate::*;
-                    #[allow(unused_imports)]
-                    use #schema_crate::identity::*;
                     TransitionSchema { name, from, to, #body }
                 }
             });

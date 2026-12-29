@@ -2949,14 +2949,22 @@ fn a_release_of_the_seating_member_refuses_its_survivor_the_same_after_a_kill_of
     the_seating_members_release_holds_over_a_restart("released-kill", GatewayEnd::Kill);
 }
 
-/// The state `meta/mobs/list` gives the created mob's entry; `None` when the
-/// mob is not listed.
-fn created_mob_state(mobs: &Value) -> Option<String> {
-    mobs["result"]["mobs"]
+/// A failed or malformed list cannot establish that recovery removed the mob.
+fn lists_created_mob(response: &Value) -> bool {
+    assert!(response["error"].is_null(), "mob list failed: {response}");
+    let mobs = response["result"]["mobs"]
         .as_array()
-        .and_then(|mobs| mobs.iter().find(|mob| mob["mob_id"] == CREATED_MOB))
-        .and_then(|mob| mob["state"].as_str())
-        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("invalid mob list: {response}"));
+    assert!(
+        mobs.iter()
+            .all(|mob| mob["mob_id"].as_str().is_some_and(|id| !id.is_empty())),
+        "invalid mob id in list: {response}"
+    );
+    assert!(
+        mobs.iter().any(|mob| mob["mob_id"] == LAUNCH_MOB),
+        "launch mob missing from list: {response}"
+    );
+    mobs.iter().any(|mob| mob["mob_id"] == CREATED_MOB)
 }
 
 /// The member that created the mob is retired, and the gateway is shut down
@@ -2990,11 +2998,17 @@ fn a_restart_of_the_gateway_before_any_release_ends_the_mob_and_the_survivors_re
         operator,
         viewer,
     };
-    let listed = row.gateway.stdio("meta/mobs/list", json!({}));
-    let (by_stdio, _) = row.release_when_idle(Door::Stdio, "", Row::survivor());
+    // On-demand recovery sweeps dormant mobs in the background. Observe
+    // its completion with reads alone before testing each release once.
+    let mut listed = Value::Null;
+    let removed = eventually(SETTLE_TIMEOUT, || {
+        listed = row.gateway.stdio("meta/mobs/list", json!({}));
+        !lists_created_mob(&listed)
+    });
+    assert!(removed, "recovery did not remove the created mob: {listed}");
+    let by_stdio = row.release(Door::Stdio, "", Row::survivor());
     let operator = row.operator.clone();
-    let (by_console, _) =
-        row.release_when_idle(Door::Console, &operator, Row::survivor_by_one_string());
+    let by_console = row.release(Door::Console, &operator, Row::survivor_by_one_string());
     let refused_again = row.dispatch(WORK_H);
     thread::sleep(QUIET_WINDOW);
     let asked_while_refused = (
@@ -3041,19 +3055,10 @@ fn a_restart_of_the_gateway_before_any_release_ends_the_mob_and_the_survivors_re
         (0, 0),
         "a refused dispatch reached the model"
     );
-    for (when, mobs) in [
-        ("after the restart", &listed),
-        ("after the refused requests", &listed_after),
-    ] {
-        let state = created_mob_state(mobs);
-        assert!(
-            !matches!(
-                state.as_deref(),
-                Some("creating" | "running" | "dormant" | "held" | "quarantined")
-            ),
-            "{when} the mob no release kept is listed as {state:?}: {mobs}"
-        );
-    }
+    assert!(
+        !lists_created_mob(&listed_after),
+        "the refused requests brought the created mob back: {listed_after}"
+    );
 }
 
 /// The release is served on a launch that gives an identity policy, where

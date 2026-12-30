@@ -7,7 +7,7 @@ import sys
 import httpx
 import pytest
 
-from launchkit import deployment_application_bootstrap, deployment_worker as worker
+from launchkit import deployment, deployment_application_bootstrap, deployment_worker as worker
 
 
 ROOT = Path(worker.__file__).parent
@@ -51,7 +51,7 @@ asyncio.run(run())
 def runtime(tmp_path, monkeypatch):
     (tmp_path / "app.py").write_text(APP)
     (tmp_path / ".mobkit").mkdir()
-    (tmp_path / ".env").write_text("MOBKIT_PORT=18186\n")
+    deployment.write_private_settings(tmp_path, {"MOBKIT_PORT": "18186"})
     monkeypatch.setenv("FORGE_TEST_SECRET", "never forward")
     monkeypatch.setattr(worker, "_WINDOWS", True)
     receipt = {"deployment_id": "local", "destination": str(tmp_path), "package_sha256": "fixture"}
